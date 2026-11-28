@@ -1,16 +1,22 @@
 import pytest
 
 from runornot import (
+    SPEEDS_MPS,
     Crosswalk,
+    Signal,
     decide,
     eta_one_stop_away,
     exclude_reason,
     find_stop,
     manhattan_m,
+    measure_cycle,
     message,
     parse_stops,
+    pick_time,
     time_to_stop,
+    times_by_speed,
     wait_at_arrival,
+    wait_range_at_arrival,
 )
 
 # 노선정보조회(getStaionByRoute)의 실제 응답에서 753번의 세 줄을 가져왔다. (2026-11-28에 받음)
@@ -48,7 +54,36 @@ def test_find_stop_tells_same_name_stops_apart_by_id():
     assert find_stop(stops, "000000000") is None
 
 
+def test_parse_stops_skips_broken_rows_and_keeps_the_rest():
+    # 항목이 빠진 줄, 숫자가 아닌 줄, 좌표가 범위 밖인 줄은 건너뛰고 나머지는 그대로 쓴다.
+    broken = [
+        {"seq": "54"},                                   # 항목이 빠졌다
+        dict(ITEMS[0], seq="55", gpsY="위도"),            # 숫자가 아니다
+        dict(ITEMS[0], seq="56", gpsY="137.5"),          # 위도가 90을 넘는다
+        dict(ITEMS[0], seq="57", sectSpd="nan"),         # 수가 아닌 값
+    ]
+    assert [s.seq for s in parse_stops(ITEMS + broken)] == [51, 52, 53]
+    assert parse_stops([]) == []
+
+
 # ---------------------------------------------------------------- 3·4. 버스 쪽
+def test_exclude_reason_does_not_trust_a_strange_age():
+    # 나이가 글자이거나 수가 아니면 모르는 것으로 보고 쓰지 않는다.
+    assert exclude_reason({"isRunning": True, "dataAgeSec": "16"}) == "위치가 오래됐다"
+    assert exclude_reason({"isRunning": True, "dataAgeSec": float("nan")}) == "위치가 오래됐다"
+    # 기준을 따로 주면 그 값을 쓴다.
+    assert exclude_reason({"isRunning": True, "dataAgeSec": 16}, max_age_sec=10) == "위치가 오래됐다"
+
+
+def test_eta_one_stop_away_handles_strange_values():
+    stop = find_stop(parse_stops(ITEMS), "119000076")
+    # 나이가 음수(시계가 어긋남)이면 0으로 본다. 버스를 더 멀리 보내지 않는다.
+    assert eta_one_stop_away(stop.lat + 0.002, stop.lng, stop, -5) == pytest.approx(22.2, abs=0.2)
+    # 좌표나 나이를 모르면 계산하지 않는다.
+    assert eta_one_stop_away(None, stop.lng, stop, 0) is None
+    assert eta_one_stop_away(stop.lat, stop.lng, stop, None) is None
+
+
 def test_exclude_reason():
     assert exclude_reason({"isRunning": True, "dataAgeSec": 16}) is None
     assert exclude_reason({"isRunning": False, "dataAgeSec": 16}) == "운행 중이 아니다"
@@ -103,6 +138,80 @@ def test_wait_at_arrival(is_green, remain, after, expected):
     assert wait_at_arrival(is_green, remain, green_sec=30, red_sec=60, after_sec=after) == expected
 
 
+def test_wait_at_arrival_needs_enough_green_to_cross():
+    # 초록이 10초 남았고 5초 뒤에 닿는다 → 닿았을 때 초록이 5초 남아 있다.
+    # 건너는 데 4초면 건넌다. 6초면 못 건너고, 남은 초록 5초 + 빨강 60초를 기다린다.
+    assert wait_at_arrival(True, 10, 30, 60, after_sec=5, need_green_sec=4) == 0
+    assert wait_at_arrival(True, 10, 30, 60, after_sec=5, need_green_sec=6) == 65
+    # 건너는 데 초록 시간(30초)보다 오래 걸리는 사람도 초록이 켜지는 순간에 닿으면 건넌다고 본다.
+    assert wait_at_arrival(False, 20, 30, 60, after_sec=20, need_green_sec=40) == 0
+
+
+def test_wait_at_arrival_tolerates_remaining_time_longer_than_the_phase():
+    # 자료에는 빨강이 60초인데 실시간이 "빨강 75초 남음"이라고 하면, 빨강이 막 켜진 것으로 본다(60초 남음).
+    assert wait_at_arrival(False, 75, 30, 60, after_sec=10) == 50
+    # 음수로 온 남은 시간은 0으로 본다. 초록이 막 끝난 것이므로 빨강 60초를 기다린다.
+    assert wait_at_arrival(True, -3, 30, 60, after_sec=0) == 60
+
+
+def test_wait_at_arrival_rejects_impossible_cycle():
+    with pytest.raises(ValueError):
+        wait_at_arrival(True, 10, green_sec=0, red_sec=0, after_sec=5)
+    with pytest.raises(ValueError):
+        wait_at_arrival(True, 10, green_sec=30, red_sec=-1, after_sec=5)
+
+
+def test_wait_range_sees_the_worst_moment_between_the_ends():
+    # 빨강이 20초 남았을 때 찍힌 신호(위치 70). 10초 뒤 ~ 60초 뒤 사이에 닿는다.
+    # 양 끝만 보면 10초 뒤는 위치 80(10초 대기), 60초 뒤는 위치 40(50초 대기)이다.
+    # 하지만 그 사이에 초록이 켜졌다 꺼진다. 가장 좋을 때는 0초, 가장 나쁠 때는 빨강이 막 켜진 60초다.
+    assert wait_range_at_arrival(False, 20, 30, 60, 10, 60) == (0, 60)
+
+
+def test_wait_range_without_a_change_between_the_ends():
+    # 5초 뒤 ~ 15초 뒤: 위치 75 ~ 85, 계속 빨강이다. 늦게 닿을수록 덜 기다린다.
+    assert wait_range_at_arrival(False, 20, 30, 60, 5, 15) == (5, 15)
+    # 범위의 폭이 0이면 wait_at_arrival과 같다.
+    assert wait_range_at_arrival(False, 20, 30, 60, 5, 5) == (15, 15)
+    # 한 주기보다 넓은 범위면 무엇이든 될 수 있다.
+    assert wait_range_at_arrival(False, 20, 30, 60, 0, 200) == (0, 60)
+    with pytest.raises(ValueError):
+        wait_range_at_arrival(False, 20, 30, 60, 15, 5)
+
+
+# ---------------------------------------------------------------- 실시간으로 주기 재기
+def test_measure_cycle_from_three_samples():
+    # 0초에 빨강(20초 남음) → 빨강은 20초에 끝난다.
+    # 25초에 초록(25초 남음) → 초록은 50초에 끝난다. 초록 시간 = 50 − 20 = 30
+    # 60초에 빨강(50초 남음) → 빨강은 110초에 끝난다. 빨강 시간 = 110 − 50 = 60
+    samples = [Signal(0, False, 20), Signal(25, True, 25), Signal(60, False, 50)]
+    assert measure_cycle(samples) == (30, 60)
+
+
+def test_measure_cycle_uses_last_sample_of_each_color_and_any_order():
+    # 같은 색일 때 두 번 받았으면 뒤의 값을 쓴다. 순서가 섞여 있어도 시각대로 본다.
+    samples = [
+        Signal(60, False, 50), Signal(25, True, 25), Signal(0, False, 20),
+        Signal(40, True, 10.5),  # 초록이 50.5초에 끝난다고 다시 알려 줌 → 초록 30.5초, 빨강 59.5초
+    ]
+    assert measure_cycle(samples) == (30.5, 59.5)
+
+
+def test_measure_cycle_averages_several_cycles():
+    samples = [
+        Signal(0, False, 20), Signal(25, True, 25), Signal(60, False, 50),   # 초록 30, 빨강 60
+        Signal(115, True, 27), Signal(150, False, 56),                       # 초록 32, 빨강 64
+    ]
+    assert measure_cycle(samples) == (31, 62)
+
+
+def test_measure_cycle_needs_both_colors():
+    assert measure_cycle([]) is None
+    assert measure_cycle([Signal(0, False, 20)]) is None
+    # 색이 한 번만 바뀌면 초록 시간만 알 수 있다. 빨강 시간을 모르므로 None이다.
+    assert measure_cycle([Signal(0, False, 20), Signal(25, True, 25)]) is None
+
+
 def test_time_to_stop_without_crosswalk_is_exit_plus_walk():
     # 240 m를 1.2 m/s로 걸으면 200초. 건물을 나오는 데 40초.
     assert time_to_stop(240, 1.2, exit_sec=40) == (240, 240)
@@ -117,7 +226,7 @@ def test_time_to_stop_adds_zero_to_red_when_signal_unknown():
 def test_time_to_stop_uses_realtime_signal():
     # 120 m 앞의 횡단보도에 100초 뒤에 닿는다. 출발할 때 빨강이 20초 남았다.
     # 위치 70에서 100초 → 170 % 90 = 80 (빨강) → 10초 기다린다.
-    crosswalk = Crosswalk(at_m=120, green_sec=30, red_sec=60, signal=(False, 20))
+    crosswalk = Crosswalk(at_m=120, green_sec=30, red_sec=60, signal=Signal(0, False, 20))
     assert time_to_stop(240, 1.2, crosswalks=[crosswalk]) == (210, 210)
     # 같은 길을 2.4 m/s로 뛰면 50초 뒤에 닿는다. 위치 120 % 90 = 30 (빨강이 막 켜짐) → 60초 기다린다.
     assert time_to_stop(240, 2.4, crosswalks=[crosswalk]) == (160, 160)
@@ -125,8 +234,108 @@ def test_time_to_stop_uses_realtime_signal():
 
 def test_time_to_stop_counts_exit_time_before_the_crosswalk():
     # 건물을 나오는 30초도 횡단보도에 닿는 시각에 들어간다. 130초 뒤 → 위치 200 % 90 = 20 (초록) → 0초
-    crosswalk = Crosswalk(at_m=120, green_sec=30, red_sec=60, signal=(False, 20))
+    crosswalk = Crosswalk(at_m=120, green_sec=30, red_sec=60, signal=Signal(0, False, 20))
     assert time_to_stop(240, 1.2, exit_sec=30, crosswalks=[crosswalk]) == (230, 230)
+
+
+def test_time_to_stop_waits_when_green_is_too_short_to_cross():
+    # 출발할 때 초록이 20초 남았다(위치 10). 100초 뒤에 닿으면 위치 110 % 90 = 20 → 초록이 10초 남았다.
+    # 건너는 시간은 걷는 속도가 아니라 뛰는 속도(2.2 m/s)로 구한다. 걸어가던 사람도 뛰어서 건넌다고 본다.
+    # 길이 18 m: 뛰면 약 8.2초 → 10초 안에 건넌다 → 기다리지 않는다. (걷는 속도라면 15초라 못 건넜다)
+    short = Crosswalk(at_m=120, green_sec=30, red_sec=60, signal=Signal(0, True, 20), length_m=18)
+    assert time_to_stop(240, 1.2, crosswalks=[short]) == (200, 200)
+    # 길이 24 m: 뛰어도 약 10.9초 → 10초로는 모자란다 → 남은 초록 10초 + 빨강 60초를 기다린다.
+    long = Crosswalk(at_m=120, green_sec=30, red_sec=60, signal=Signal(0, True, 20), length_m=24)
+    assert time_to_stop(240, 1.2, crosswalks=[long]) == (270, 270)
+    # 건너는 속도를 따로 주면 그 값을 쓴다. 3 m/s면 24 m를 8초에 건넌다.
+    assert time_to_stop(240, 1.2, crosswalks=[long], cross_speed_mps=3) == (200, 200)
+
+
+def test_time_to_stop_crosses_at_own_speed_when_faster_than_running():
+    # 전속력(3.5 m/s)으로 가는 사람은 건널 때도 그 속도다.
+    # 280 m 앞의 횡단보도에 80초 뒤에 닿는다. 위치 10 + 80 = 90 → 0 (초록이 막 켜짐). 초록 30초.
+    # 길이 98 m는 3.5 m/s로 28초 → 건넌다. 뛰는 속도(2.2 m/s)였다면 44.5초라 초록 시간으로 맞춰졌을 것이다.
+    crosswalk = Crosswalk(at_m=280, green_sec=30, red_sec=60, signal=Signal(0, True, 20), length_m=98)
+    assert time_to_stop(350, 3.5, crosswalks=[crosswalk]) == (100, 100)
+
+
+def test_time_to_stop_unknown_signal_adds_crossing_time_to_worst_case():
+    # 실시간 신호가 없는 횡단보도(빨강 50초, 길이 11 m): 뛰어서 건너는 데 5초 → 0초 ~ 55초를 더한다.
+    crosswalk = Crosswalk(at_m=120, green_sec=30, red_sec=50, length_m=11)
+    low, high = time_to_stop(240, 1.2, crosswalks=[crosswalk])
+    assert low == 200
+    assert high == pytest.approx(255)
+
+
+def test_time_to_stop_uses_the_time_the_signal_was_stamped():
+    # 실시간 응답은 몇 초 전에 찍힌 값이다. 출발 5초 전(t = −5)에 "빨강 20초 남음"이었다면
+    # 출발할 때는 15초 남은 것이다. 100초 뒤에 닿으면 위치 (70 + 105) % 90 = 85 → 5초 기다린다.
+    crosswalk = Crosswalk(at_m=120, green_sec=30, red_sec=60, signal=Signal(-5, False, 20))
+    assert time_to_stop(240, 1.2, crosswalks=[crosswalk]) == (205, 205)
+
+
+def test_time_to_stop_unknown_crosswalk_before_a_realtime_one():
+    # 첫 횡단보도(60 m 앞)는 신호를 모른다: 0 ~ 50초.
+    # 그래서 둘째 횡단보도(120 m 앞)에는 100초 뒤 ~ 150초 뒤 사이에 닿는다.
+    # 둘째의 신호는 위치 70에서 찍혔다 → 닿는 위치는 80부터 50초 동안. 그 사이에 초록이 켜졌다 꺼진다 → 0 ~ 60초.
+    first = Crosswalk(at_m=60, green_sec=30, red_sec=50)
+    second = Crosswalk(at_m=120, green_sec=30, red_sec=60, signal=Signal(0, False, 20))
+    assert time_to_stop(240, 1.2, crosswalks=[second, first]) == (200, 310)
+
+
+def test_time_to_stop_rejects_values_it_cannot_compute():
+    with pytest.raises(ValueError):
+        time_to_stop(240, 0)                      # 속도 0
+    with pytest.raises(ValueError):
+        time_to_stop(-1, 1.2)                     # 음수 거리
+    with pytest.raises(ValueError):
+        time_to_stop(240, 1.2, exit_sec=-5)       # 음수 시간
+    with pytest.raises(ValueError):
+        time_to_stop(240, 1.2, cross_speed_mps=0)
+    with pytest.raises(ValueError):               # 실시간 신호가 있는데 초록 시간이 0이면 계산할 수 없다
+        time_to_stop(240, 1.2, crosswalks=[Crosswalk(120, 0, 60, signal=Signal(0, True, 5))])
+
+
+def test_times_by_speed_gives_one_time_per_speed():
+    # 횡단보도가 없으면 거리 ÷ 속도다. 설정값의 속도 셋을 그대로 쓴다.
+    times = times_by_speed(231)
+    assert set(times) == {"walk", "run", "sprint"}
+    assert times["walk"] == pytest.approx(231 / SPEEDS_MPS["walk"])
+    assert times["run"] == pytest.approx(231 / SPEEDS_MPS["run"])
+    assert times["sprint"] == pytest.approx(231 / SPEEDS_MPS["sprint"])
+    assert times["walk"] > times["run"] > times["sprint"]
+
+
+def test_times_by_speed_follows_the_policy():
+    # 신호를 모르는 횡단보도(빨강 50초)가 있으면 방식에 따라 값이 달라진다.
+    crosswalk = Crosswalk(at_m=120, green_sec=30, red_sec=50)
+    worst = times_by_speed(240, crosswalks=[crosswalk], policy="worst")
+    middle = times_by_speed(240, crosswalks=[crosswalk], policy="middle")
+    assert worst["walk"] == pytest.approx(250)
+    assert middle["walk"] == pytest.approx(225)
+    # 방식을 주지 않으면 설정값(지금은 가장 길 때)을 따른다.
+    assert times_by_speed(240, crosswalks=[crosswalk]) == worst
+
+
+def test_settings_are_read_when_called(monkeypatch):
+    # 설정값을 바꾸면 다시 불러올 필요 없이 바로 따른다. 시연 뒤에 값을 고치기 쉽게 하려는 것이다.
+    import runornot
+
+    crosswalk = Crosswalk(at_m=120, green_sec=30, red_sec=50)
+    monkeypatch.setattr(runornot, "WAIT_POLICY", "middle")
+    assert times_by_speed(240, crosswalks=[crosswalk])["walk"] == pytest.approx(225)
+    monkeypatch.setattr(runornot, "MARGIN_SEC", 0)
+    assert decide(300, {"walk": 300, "run": 160, "sprint": 100}) == "walk"
+    monkeypatch.setattr(runornot, "MAX_DATA_AGE_SEC", 10)
+    assert exclude_reason({"isRunning": True, "dataAgeSec": 16}) == "위치가 오래됐다"
+
+
+def test_pick_time_chooses_one_value_from_the_range():
+    assert pick_time((200, 250)) == 250             # 따로 정하지 않으면 가장 길 때
+    assert pick_time((200, 250), "worst") == 250
+    assert pick_time((200, 250), "middle") == 225
+    with pytest.raises(ValueError):
+        pick_time((200, 250), "best")
 
 
 # ---------------------------------------------------------------- 9·10. 판정과 알리는 말
@@ -151,6 +360,18 @@ def test_decide_picks_first_speed_that_beats_the_bus(bus_eta, expected):
 def test_decide_margin_makes_the_answer_stricter():
     assert decide(310, MY_SEC, margin_sec=0) == "walk"
     assert decide(310, MY_SEC, margin_sec=30) == "run"
+
+
+def test_decide_refuses_when_bus_time_is_unknown():
+    # 버스가 언제 올지 모르는데 "못 탑니다"라고 답하면 틀린 말이 된다. 모른다는 것을 알린다.
+    for unknown in (None, float("nan"), "190"):
+        with pytest.raises(ValueError):
+            decide(unknown, MY_SEC)
+
+
+def test_message_ignores_a_strange_next_bus_time():
+    assert message("run", -30) == "뛰면 탑니다."
+    assert message("run", float("nan")) == "뛰면 탑니다."
 
 
 def test_message_adds_next_bus_except_when_walking():
