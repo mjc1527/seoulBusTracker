@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import MapView from "./MapView.jsx";
 import RunOrNot from "./RunOrNot.jsx";
 import { fetchBuses, ROUTE_ID, USE_MOCK, REFRESH_MS } from "./api.js";
+import { fetchStops } from "./runornot.js";
 
 export default function App() {
   // useQuery: fetchBuses를 부르고, REFRESH_MS(15초)마다 다시 부른다.
@@ -42,10 +43,13 @@ export default function App() {
 // 지도 위쪽 상태 줄: 노선, 버스 수, 마지막 갱신 시각, 오류와 지연 안내
 function StatusBar({ isPending, error, data, count, updatedAt }) {
   const time = updatedAt ? new Date(updatedAt).toLocaleTimeString("ko-KR") : "-";
+  // 사람들이 쓰는 노선 번호("753"). 달릴지 말지 카드가 받는 정류소 목록에 들어 있어서 그것을 같이 쓴다(한 번만 받는다).
+  const routeName = useQuery({ queryKey: ["stops", ROUTE_ID], queryFn: () => fetchStops(ROUTE_ID), staleTime: Infinity, retry: 1 })
+    .data?.routeName;
 
   return (
     <div className="status">
-      <span>노선 {ROUTE_ID}</span>
+      <span>{routeName ? `${routeName}번` : `노선 ${ROUTE_ID}`}</span>
       {USE_MOCK && <span className="badge">MOCK 데이터</span>}
       {isPending && <span>불러오는 중…</span>}
       {data && (

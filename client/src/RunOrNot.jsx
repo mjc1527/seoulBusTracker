@@ -55,6 +55,8 @@ export default function RunOrNot() {
     retry: 1,
   });
   const stops = stopsQuery.data?.stops ?? [];
+  const routeName = stopsQuery.data?.routeName; // 사람들이 쓰는 노선 번호 ("753")
+  const label = stopLabeler(stops);
 
   const [selected, setSelected] = useState(loadStopKey); // 고른 정류소 ("정류소ID:순번")
   const [busy, setBusy] = useState(false); // 묻는 중
@@ -143,6 +145,8 @@ export default function RunOrNot() {
 
   return (
     <section className="ron" aria-label="달릴지 말지">
+      <div className="ron-where">
+        {routeName && <span className="ron-route">{routeName}번</span>}
       <select
         className="ron-stop"
         aria-label="탈 정류소"
@@ -156,10 +160,11 @@ export default function RunOrNot() {
         {canLocate() && <option value={NEAREST}>가장 가까운 정류소 찾기</option>}
         {stops.map((s) => (
           <option key={stopKey(s)} value={stopKey(s)}>
-            {s.name} ({s.direction} 방면)
+            {label(s)}
           </option>
         ))}
       </select>
+      </div>
 
       {stopsQuery.error && <p className="ron-warn">정류소 목록을 받지 못했습니다. 잠시 뒤에 다시 열어 주세요.</p>}
       {!canLocate() && <p className="ron-warn">이 브라우저는 위치 기능을 쓸 수 없습니다.</p>}
@@ -267,6 +272,21 @@ function Facts({ result }) {
       </p>
     </>
   );
+}
+
+// 목록에 쓸 정류소의 이름을 만드는 함수를 돌려준다. "숭실대중문앞 (상도동 방면)"
+// 이름과 방면이 같은 정류소가 둘 있으면(회차하는 곳에서 그렇다) 정류소 번호를 붙여 가린다.
+// 정류소 번호는 정류소 표지판에 적혀 있어서, 서 있는 곳이 어느 쪽인지 보고 고를 수 있다.
+function stopLabeler(stops) {
+  const count = new Map();
+  for (const s of stops) {
+    const key = `${s.name}|${s.direction}`;
+    count.set(key, (count.get(key) ?? 0) + 1);
+  }
+  return (s) => {
+    const same = count.get(`${s.name}|${s.direction}`) > 1;
+    return same ? `${s.name} (${s.direction} 방면, ${s.arsId})` : `${s.name} (${s.direction} 방면)`;
+  };
 }
 
 // 초를 "2분 10초"처럼 쓴다.

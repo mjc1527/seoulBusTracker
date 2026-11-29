@@ -6,7 +6,7 @@
     받는 것     {"answer": "run", "headline": "뛰세요", "detail": ["버스 3분 뒤", "다음 버스 17분 뒤"], ...}
 
     GET /api/stops/{노선 ID}
-    받는 것     {"routeId": ..., "stops": [{"seq": 51, "id": "119000076", "name": "숭실대중문앞", "lat": ..., "lng": ..., ...}]}
+    받는 것     {"routeId": ..., "routeName": "753", "stops": [{"seq": 51, "id": "119000076", "name": "숭실대중문앞", "lat": ..., "lng": ..., ...}]}
                 화면이 정류소를 고르는 목록을 만들 때 쓴다
 
 이 파일이 하는 일은 값을 받아 오고, 이미 있는 계산 함수에 넣고, 답을 정리하는 것뿐이다.
@@ -420,7 +420,9 @@ async def stops_of_route(route_id: str) -> dict:
         items = await fetch_stops(client, route_id)
     if items is None:
         raise HTTPException(503, "Stop list unavailable")
-    return {"routeId": route_id,
+    # 사람들이 쓰는 노선 번호("753"). 9자리 노선 ID는 화면에 보여 줄 이름이 아니다. 응답의 줄마다 같은 값이 들어 있다.
+    name = next((str(i["busRouteNm"]) for i in items if isinstance(i, dict) and i.get("busRouteNm")), None)
+    return {"routeId": route_id, "routeName": name,
             "stops": [{"seq": s.seq, "id": s.stop_id, "arsId": s.ars_id, "name": s.name, "lat": s.lat, "lng": s.lng,
                        "direction": s.direction} for s in parse_stops(items)]}
 

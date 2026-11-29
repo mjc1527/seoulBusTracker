@@ -43,12 +43,30 @@
   }
 }
 
+/* 노선 번호와 정류소를 한 줄에 둔다. */
+.ron-where {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: -8px;
+}
+
+.ron-route {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: #e8f0fc;
+  color: var(--ron-blue);
+  font-size: 14px;
+  font-weight: 700;
+}
+
 /* 정류소: 회색 작은 글자. 누르면 목록이 열린다. 답이 주인공이라 정류소는 한 발 물러나 있다. */
 .ron-stop {
-  display: block;
-  max-width: 100%;
+  flex: 1;
+  min-width: 0;
   height: 44px;
-  margin: -8px 0 0 -6px;
+  margin: 0 0 0 -4px;
   padding: 0 6px;
   border: 0;
   border-radius: 8px;

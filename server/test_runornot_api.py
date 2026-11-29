@@ -14,7 +14,7 @@ from test_walkroute import GATE, NO_SIGNAL, ROUTE, SIGNAL, TWO_REDS, measured, t
 KST = runornot_api.KST
 # 일요일 낮. 도착 예측이 만들어진 지 10초 뒤에 출발한다.
 NOW = datetime(2026, 11, 29, 13, 22, 17, tzinfo=KST).timestamp()
-STOP_ITEMS = [{"seq": "51", "station": "119000076", "arsId": "20169", "stationNm": "숭실대중문앞",
+STOP_ITEMS = [{"busRouteNm": "753", "seq": "51", "station": "119000076", "arsId": "20169", "stationNm": "숭실대중문앞",
                "gpsX": "126.957055", "gpsY": "37.49515", "fullSectDist": "448", "direction": "상도동", "sectSpd": "36"}]
 STOP = find_stop(parse_stops(STOP_ITEMS), "119000076")
 START = (37.49620, 126.95750)   # 지어낸 출발 위치 (ROUTE의 첫 점)
@@ -404,7 +404,7 @@ def test_build_answer_is_careful_when_the_bus_is_in_the_last_section():
 def test_stops_endpoint_lists_the_stops_of_a_route(client, monkeypatch):
     got = client.get("/api/stops/100100118")
     assert got.status_code == 200
-    assert got.json() == {"routeId": "100100118", "stops": [
+    assert got.json() == {"routeId": "100100118", "routeName": "753", "stops": [
         {"seq": 51, "id": "119000076", "arsId": "20169", "name": "숭실대중문앞", "lat": 37.49515, "lng": 126.957055,
          "direction": "상도동"}]}
     # 노선 ID의 모양이 다르면 서울시를 부르지 않고 거절한다. 목록을 못 받으면 503이다.
