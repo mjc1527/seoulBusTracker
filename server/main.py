@@ -104,8 +104,8 @@ app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
-    allow_methods=["GET"],
-    allow_headers=[],
+    allow_methods=["GET", "POST"],     # POST는 /api/run-or-not이 쓴다 (내 위치를 주소에 넣지 않으려고)
+    allow_headers=["Content-Type"],    # 그 요청이 JSON을 보내므로 필요하다
 )
 
 
@@ -618,3 +618,10 @@ async def buses(route_id: str, response: Response):
 @app.get("/favicon.ico", include_in_schema=False)
 async def favicon():
     return Response(status_code=204)
+
+
+# ---------------------------------------------------------------- 달릴지 말지 (이슈 #14)
+# 주소(POST /api/run-or-not)와 코드는 runornot_api.py에 있다. 여기서는 붙이기만 하고, 요청 횟수 제한을 같이 건다.
+from runornot_api import router as runornot_router  # noqa: E402
+
+app.include_router(runornot_router, dependencies=[Depends(rate_limit)])

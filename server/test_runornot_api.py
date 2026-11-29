@@ -1,0 +1,429 @@
+from datetime import datetime
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+import runornot_api
+from runornot import find_stop, parse_stops
+from runornot_api import build_answer, router
+from signals import load_intersections
+from test_arrivals import stop_row
+from test_walkroute import GATE, NO_SIGNAL, ROUTE, SIGNAL, TWO_REDS, measured, tdata_row
+
+KST = runornot_api.KST
+# 일요일 낮. 도착 예측이 만들어진 지 10초 뒤에 출발한다.
+NOW = datetime(2026, 11, 29, 13, 22, 17, tzinfo=KST).timestamp()
+STOP_ITEMS = [{"busRouteNm": "753", "seq": "51", "station": "119000076", "arsId": "20169", "stationNm": "숭실대중문앞",
+               "gpsX": "126.957055", "gpsY": "37.49515", "fullSectDist": "448", "direction": "상도동", "sectSpd": "36"}]
+STOP = find_stop(parse_stops(STOP_ITEMS), "119000076")
+START = (37.49620, 126.95750)   # 지어낸 출발 위치 (ROUTE의 첫 점)
+
+
+def store_at(now):
+    return measured(TWO_REDS, measured_at=now - 3600)
+
+
+# ---------------------------------------------------------------- 답 만들기 (계산만)
+def test_build_answer_with_everything_available():
+    # 이번 버스 460초 뒤(470초 예측이 10초 묵었다), 다음 버스 1,047초 뒤.
+    # 걷는 길 190 m, 152 m 지점에 횡단보도. 출발할 때 "빨강, 50초 남음"(4초 전에 만들어진 값).
+    row = tdata_row(NOW - 4, nt=("stop-And-Remain", 500), st=("stop-And-Remain", 500))
+    answer = build_answer(STOP, START, [stop_row()], ROUTE, [SIGNAL, NO_SIGNAL], [GATE], store_at(NOW),
+                          {"2589": (NOW - 1, row)}, NOW)
+    assert answer["busEtaSec"] == 460 and answer["nextBusSec"] == 1047
+    assert answer["walkM"] == 190 and answer["walkSource"] == "tmap"
+    assert answer["crosswalks"] == [{"atM": 152, "lengthM": 20, "signal": "live"}]
+    assert answer["unknownSignals"] == 0
+    # 걷기: 190 ÷ 1.2 = 158초 + 횡단보도 대기 60초 = 218초. 버스는 460초 뒤, 여유 30초 → 걸어도 된다.
+    assert answer["mySec"]["walk"] == 218
+    assert answer["answer"] == "walk"
+    assert (answer["headline"], answer["detail"]) == ("걸으세요", ["버스 7분 뒤"])
+    assert answer["message"] == "걸으세요. 버스 7분 뒤."
+    assert answer["stop"] == {"id": "119000076", "seq": 51, "name": "숭실대중문앞"}
+
+
+def test_build_answer_changes_with_the_bus_time():
+    row = tdata_row(NOW - 4, nt=("stop-And-Remain", 500), st=("stop-And-Remain", 500))
+
+    def ask(seconds):
+        items = [stop_row(traTime1=str(seconds + 10), arrmsg1="곧")]
+        return build_answer(STOP, START, items, ROUTE, [SIGNAL], [GATE], store_at(NOW), {"2589": (NOW - 1, row)}, NOW)
+
+    walk, run, sprint = (ask(10_000)["mySec"][k] for k in ("walk", "run", "sprint"))
+    assert walk > run > sprint
+    # 응답의 시간은 초로 반올림돼 있으므로, 경계에서 2초씩 떨어진 값으로 본다. (여유는 30초다)
+    assert ask(walk + 32)["answer"] == "walk"
+    assert ask(walk + 28)["answer"] == "run"      # 걷기로는 조금 모자란다
+    assert ask(run + 28)["answer"] == "sprint"
+    late = ask(sprint + 28)
+    assert late["answer"] == "miss"
+    assert (late["headline"], late["detail"]) == ("다음 버스를 타세요", ["다음 버스 17분 뒤"])
+
+
+def test_build_answer_says_unknown_without_a_bus_time():
+    # 도착 예측을 못 받았거나 오는 버스가 없으면 "못 탑니다"가 아니라 "알 수 없다"고 답한다.
+    waiting = stop_row(arrmsg1="출발대기", vehId1="0", arrmsg2="출발대기", vehId2="0")
+    for items in (None, [], [waiting]):
+        answer = build_answer(STOP, START, items, ROUTE, [SIGNAL], [], {}, {}, NOW)
+        assert answer["answer"] == "unknown"
+        assert (answer["headline"], answer["detail"]) == ("버스 정보가 없어요", ["잠시 뒤에 다시 눌러 주세요"])
+        assert answer["busEtaSec"] is None
+        assert answer["mySec"]["walk"] > 0    # 내가 걸리는 시간은 그래도 알려 준다
+
+
+def test_build_answer_falls_back_to_straight_distance_without_a_route():
+    # 걷는 길을 못 받으면 남북 + 동서 거리로 대신한다. 횡단보도는 알 수 없다.
+    for walk_json in (None, {}, {"error": "x"}):
+        answer = build_answer(STOP, START, [stop_row()], walk_json, [SIGNAL], [GATE], store_at(NOW), {}, NOW)
+        assert answer["walkSource"] == "straight"
+        assert answer["crosswalks"] == [] and answer["unknownSignals"] is None
+        assert answer["walkM"] == pytest.approx(116 + 39, abs=2)   # 북쪽으로 약 116 m, 동쪽으로 약 39 m 떨어져 있다
+        assert answer["answer"] in ("walk", "run", "sprint", "miss")
+
+
+def test_build_answer_uses_the_data_file_when_there_is_no_live_signal():
+    answer = build_answer(STOP, START, [stop_row()], ROUTE, [SIGNAL], [GATE], {}, {}, NOW)
+    assert answer["crosswalks"] == [{"atM": 152, "lengthM": 20, "signal": "range"}]
+    # 횡단보도 자료도 없고 신호도 못 받았으면, 모르는 횡단보도가 1곳 있다고 알려 준다.
+    assert build_answer(STOP, START, [stop_row()], ROUTE, [], [GATE], {}, {}, NOW)["unknownSignals"] == 1
+
+
+def test_build_answer_adds_a_wait_for_each_crosswalk_with_an_unknown_signal(monkeypatch):
+    # 신호를 알 수 없는 횡단보도가 1곳이면, 속도마다 걸리는 시간에 30초를 더한다. 0초로 두면 답이 실제보다 빠르게 나온다.
+    known = build_answer(STOP, START, [stop_row()], ROUTE, [NO_SIGNAL], [], {}, {}, NOW)    # 신호등이 없는 횡단보도
+    unknown = build_answer(STOP, START, [stop_row()], ROUTE, [], [GATE], {}, {}, NOW)       # 신호를 모르는 횡단보도
+    assert (known["unknownSignals"], known["unknownWaitSec"]) == (0, 0)
+    assert (unknown["unknownSignals"], unknown["unknownWaitSec"]) == (1, 30)
+    for name in ("walk", "run", "sprint"):
+        assert unknown["mySec"][name] == known["mySec"][name] + 30
+    # 더하는 시간은 설정값을 따른다.
+    monkeypatch.setattr(runornot_api.runornot, "UNKNOWN_SIGNAL_WAIT_SEC", 50.0)
+    assert build_answer(STOP, START, [stop_row()], ROUTE, [], [GATE], {}, {}, NOW)["mySec"]["walk"] == known["mySec"]["walk"] + 50
+    # 걷는 길을 못 받았으면 횡단보도가 몇 곳인지 몰라서 더하지 않는다.
+    assert build_answer(STOP, START, [stop_row()], None, [], [GATE], {}, {}, NOW)["unknownWaitSec"] == 0
+
+
+def test_build_answer_adds_the_time_to_leave_the_building():
+    base = build_answer(STOP, START, [stop_row()], ROUTE, [], [], {}, {}, NOW)
+    slow = build_answer(STOP, START, [stop_row()], ROUTE, [], [], {}, {}, NOW, exit_sec=45)
+    assert slow["mySec"]["walk"] == base["mySec"]["walk"] + 45
+
+
+# ---------------------------------------------------------------- 주소 (바깥 API는 가짜로 바꿔 끼운다)
+@pytest.fixture
+def client(monkeypatch):
+    calls = []
+
+    async def stops(_client, route_id):
+        calls.append(("stops", route_id))
+        return STOP_ITEMS if route_id == "100100118" else None
+
+    async def arrivals(_client, route_id):
+        calls.append(("arrive", route_id))
+        return [stop_row(mkTm=datetime.fromtimestamp(runornot_api.time.time() - 10, KST).strftime("%Y-%m-%d %H:%M:%S.0"))]
+
+    async def walk(_client, start, end):
+        calls.append(("tmap", start, end))
+        return ROUTE
+
+    async def signal(_client, itst_id, fresh=False):
+        calls.append(("tdata", itst_id))
+        now = runornot_api.time.time()
+        return now - 1, tdata_row(now - 4, nt=("stop-And-Remain", 500), st=("stop-And-Remain", 500))
+
+    monkeypatch.setattr(runornot_api, "fetch_stops", stops)
+    monkeypatch.setattr(runornot_api, "fetch_arrivals", arrivals)
+    monkeypatch.setattr(runornot_api, "fetch_walk", walk)
+    monkeypatch.setattr(runornot_api, "fetch_signal", signal)
+    monkeypatch.setattr(runornot_api, "signal_intersections", lambda: [GATE])
+    monkeypatch.setattr(runornot_api, "signal_store", lambda: {})
+    monkeypatch.setattr(runornot_api, "crosswalks_near", lambda stop_id, lat, lng: [SIGNAL, NO_SIGNAL])
+    monkeypatch.delenv("ALLOWED_ROUTES", raising=False)
+    app = FastAPI()
+    app.include_router(router)
+    test_client = TestClient(app)
+    test_client.calls = calls
+    return test_client
+
+
+BODY = {"routeId": "100100118", "stopId": "119000076", "lat": START[0], "lng": START[1]}
+
+
+def test_endpoint_answers(client):
+    r = client.post("/api/run-or-not", json=BODY)
+    assert r.status_code == 200
+    data = r.json()
+    assert data["answer"] == "walk" and data["message"] == "걸으세요. 버스 7분 뒤."
+    assert data["busEtaSec"] == pytest.approx(460, abs=2)
+    assert data["stop"]["name"] == "숭실대중문앞"
+    # 걷는 길은 내 위치에서 정류소까지로 묻고, 신호는 횡단보도 곁의 교차로만 받는다.
+    assert ("tmap", START, (37.49515, 126.957055)) in client.calls
+    assert ("tdata", "2589") in client.calls
+
+
+def test_endpoint_does_not_take_the_location_in_the_address(client):
+    # 내 위치가 주소(URL)에 남지 않게 GET은 받지 않는다.
+    assert client.get("/api/run-or-not", params=BODY).status_code == 405
+
+
+@pytest.mark.parametrize("change", [
+    {"routeId": "10010011"}, {"routeId": "abc"}, {"stopId": ""}, {"stopId": "1; drop"},
+    {"lat": 91}, {"lat": 12.0}, {"lng": 200}, {"exitSec": -1}, {"exitSec": 5000}, {"seq": 0},
+])
+def test_endpoint_rejects_bad_input_before_calling_anything(client, change):
+    assert client.post("/api/run-or-not", json={**BODY, **change}).status_code == 422
+    assert client.calls == []
+
+
+def test_endpoint_unknown_stop_and_route(client, monkeypatch):
+    assert client.post("/api/run-or-not", json={**BODY, "stopId": "999"}).status_code == 404
+    assert client.post("/api/run-or-not", json={**BODY, "seq": 52}).status_code == 404      # 순번이 다르면 다른 정류소다
+    assert client.post("/api/run-or-not", json={**BODY, "routeId": "100100999"}).status_code == 503   # 정류소 목록을 못 받음
+    monkeypatch.setenv("ALLOWED_ROUTES", "100100118")
+    assert client.post("/api/run-or-not", json=BODY).status_code == 200
+    assert client.post("/api/run-or-not", json={**BODY, "routeId": "100100999"}).status_code == 403
+
+
+def test_endpoint_survives_failing_upstreams(client, monkeypatch):
+    async def nothing(*_args):
+        return None
+
+    async def no_wait(seconds):
+        pass
+
+    monkeypatch.setattr(runornot_api.asyncio, "sleep", no_wait)   # 신호를 다시 받으려고 기다리는 시간을 없앤다
+    monkeypatch.setattr(runornot_api, "fetch_walk", nothing)
+    monkeypatch.setattr(runornot_api, "fetch_signal", nothing)
+    data = client.post("/api/run-or-not", json=BODY).json()
+    assert data["walkSource"] == "straight" and data["answer"] in ("walk", "run", "sprint", "miss")
+    monkeypatch.setattr(runornot_api, "fetch_arrivals", nothing)
+    assert client.post("/api/run-or-not", json=BODY).json()["answer"] == "unknown"
+
+
+# ---------------------------------------------------------------- 쓸 수 없는 신호는 한 번 더 받는다
+def test_usable_signal_asks_again_when_the_reading_is_about_to_change(monkeypatch):
+    import asyncio
+
+    waits, asked = [], []
+    now = runornot_api.time.time()
+    changing = (now, tdata_row(now - 3, nt=("stop-And-Remain", 5), st=("stop-And-Remain", 5)))      # 0.5초 남음: 버려지는 값
+    settled = (now + 3, tdata_row(now, nt=("protected-Movement-Allowed", 195), st=("protected-Movement-Allowed", 195)))
+    answers = [changing, settled]
+
+    async def fake_fetch(_client, itst_id, fresh=False):
+        asked.append(fresh)
+        return answers.pop(0)
+
+    async def fake_sleep(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr(runornot_api, "fetch_signal", fake_fetch)
+    monkeypatch.setattr(runornot_api.asyncio, "sleep", fake_sleep)
+    assert asyncio.run(runornot_api.usable_signal(None, "2589")) == settled
+    assert waits == [runornot_api.SIGNAL_RETRY_WAIT_SEC]
+    assert asked == [False, True]   # 두 번째는 기억해 둔 것을 쓰지 않고 새로 받는다
+
+
+def test_usable_signal_does_not_wait_when_the_first_reading_is_fine(monkeypatch):
+    import asyncio
+
+    now = runornot_api.time.time()
+    fine = (now, tdata_row(now - 3, nt=("stop-And-Remain", 300), st=("stop-And-Remain", 300)))
+    calls = []
+
+    async def fake_fetch(_client, itst_id, fresh=False):
+        calls.append(fresh)
+        return fine
+
+    async def no_sleep(seconds):
+        raise AssertionError("기다리면 안 된다")
+
+    monkeypatch.setattr(runornot_api, "fetch_signal", fake_fetch)
+    monkeypatch.setattr(runornot_api.asyncio, "sleep", no_sleep)
+    assert asyncio.run(runornot_api.usable_signal(None, "2589")) == fine
+    assert calls == [False]
+
+
+def test_usable_signal_gives_up_after_one_more_try(monkeypatch):
+    import asyncio
+
+    async def nothing(_client, itst_id, fresh=False):
+        return None
+
+    async def fake_sleep(seconds):
+        pass
+
+    monkeypatch.setattr(runornot_api, "fetch_signal", nothing)
+    monkeypatch.setattr(runornot_api.asyncio, "sleep", fake_sleep)
+    assert asyncio.run(runornot_api.usable_signal(None, "2589")) is None
+
+
+# ---------------------------------------------------------------- 자체 호출 상한과 파일 읽기
+def test_daily_limit_stops_calls(monkeypatch):
+    monkeypatch.setattr(runornot_api, "DAILY_LIMITS", {"tmap": 2})
+    monkeypatch.setattr(runornot_api, "_calls", {})
+    monkeypatch.setattr(runornot_api, "_calls_day", None)
+    assert [runornot_api._take("tmap") for _ in range(3)] == [True, True, False]
+    assert runornot_api._take("tdata") is True   # 상한을 두지 않은 종류는 막지 않는다
+
+
+def test_load_intersections(tmp_path):
+    path = tmp_path / "itst.csv"
+    path.write_text("itstId,itstNm,lat,lon\n2589,숭실대정문,37.4953501,126.9566382\n9,좌표없음,,\n10,범위밖,137,126\n",
+                    encoding="utf-8-sig")
+    items = load_intersections(str(path))
+    assert [(i.itst_id, i.name) for i in items] == [("2589", "숭실대정문")]
+    assert items[0].lat == 37.4953501
+    other = tmp_path / "other.csv"
+    other.write_text("이름,주소\n가,나\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_intersections(str(other))
+
+
+# ---------------------------------------------------------------- 검토에서 찾아 고친 것
+def test_usable_signal_asks_again_when_only_one_direction_was_dropped(monkeypatch):
+    import asyncio
+
+    now = runornot_api.time.time()
+    # 북은 쓸 수 있고 남만 0.5초 남아 버려졌다. 버려진 것이 내가 건널 방향일 수 있으므로 다시 받는다.
+    partly = (now, tdata_row(now - 3, nt=("stop-And-Remain", 400), st=("stop-And-Remain", 5)))
+    settled = (now + 3, tdata_row(now, nt=("stop-And-Remain", 370), st=("protected-Movement-Allowed", 300)))
+    answers, asked = [partly, settled], []
+
+    async def fake_fetch(_client, itst_id, fresh=False):
+        asked.append(fresh)
+        return answers.pop(0)
+
+    async def fake_sleep(seconds):
+        pass
+
+    monkeypatch.setattr(runornot_api, "fetch_signal", fake_fetch)
+    monkeypatch.setattr(runornot_api.asyncio, "sleep", fake_sleep)
+    assert asyncio.run(runornot_api.usable_signal(None, "3082")) == settled
+    assert asked == [False, True]
+
+
+def test_seoul_calls_are_shared_and_failures_are_remembered_briefly(monkeypatch):
+    import asyncio
+
+    calls = []
+
+    async def fake_json(_client, kind, method, url, **kwargs):
+        calls.append(kind)
+        await asyncio.sleep(0)   # 다른 물음이 끼어들 틈을 준다
+        return {"msgHeader": {"headerCd": "0"}, "msgBody": {"itemList": [{"stId": "1"}]}} if kind == "arrive" else None
+
+    monkeypatch.setattr(runornot_api, "_json", fake_json)
+    monkeypatch.setattr(runornot_api, "_cache", {})
+    monkeypatch.setattr(runornot_api, "_locks", {})
+    monkeypatch.setenv("SEOUL_BUS_KEY", "test-key")
+
+    async def many():
+        return await asyncio.gather(*[runornot_api.fetch_arrivals(None, "100100118") for _ in range(5)])
+
+    results = asyncio.run(many())
+    assert all(r == [{"stId": "1"}] for r in results)
+    assert calls == ["arrive"]              # 다섯 사람이 동시에 물어도 한 번만 부른다
+
+    async def failing():
+        first = await runornot_api.fetch_stops(None, "100100118")
+        second = await runornot_api.fetch_stops(None, "100100118")
+        return first, second
+
+    assert asyncio.run(failing()) == (None, None)
+    assert calls.count("stops") == 1        # 방금 실패한 것은 잠깐 동안 다시 부르지 않는다
+
+
+def test_crosswalk_file_is_read_once_and_a_failed_read_is_retried_later(monkeypatch, tmp_path):
+    reads = []
+
+    def fake_load(path):
+        reads.append(path)
+        if path.endswith("missing.csv"):
+            raise OSError("없음")
+        return [SIGNAL, NO_SIGNAL]
+
+    monkeypatch.setattr(runornot_api, "load_crosswalks", fake_load)
+    monkeypatch.setattr(runornot_api, "_all_crosswalks", None)
+    monkeypatch.setattr(runornot_api, "_crosswalks", {})
+    monkeypatch.setattr(runornot_api, "_file_failed_at", {})
+    # 읽지 못하면 빈 목록이고, 곧바로 다시 읽지 않는다. 하지만 빈 목록을 영영 기억하지도 않는다.
+    monkeypatch.setenv("CROSSWALK_CSV", str(tmp_path / "missing.csv"))
+    assert runornot_api.crosswalks_near("119000076", 37.49515, 126.957055) == []
+    assert runornot_api.crosswalks_near("119000076", 37.49515, 126.957055) == []
+    assert len(reads) == 1
+    assert "119000076" not in runornot_api._crosswalks
+    # 파일이 생기고 시간이 지나면 다시 읽는다. 그 뒤로는 정류소가 달라도 파일을 또 읽지 않는다.
+    monkeypatch.setenv("CROSSWALK_CSV", str(tmp_path / "xw.csv"))
+    monkeypatch.setattr(runornot_api, "_file_failed_at", {"crosswalks": runornot_api.time.monotonic() - 1000})
+    assert runornot_api.crosswalks_near("119000076", 37.49515, 126.957055) == [SIGNAL, NO_SIGNAL]
+    assert runornot_api.crosswalks_near("119000077", 37.4953, 126.9573) == [SIGNAL, NO_SIGNAL]
+    assert runornot_api.crosswalks_near("999", 35.0, 129.0) == []      # 멀리 있는 정류소에는 둘레의 횡단보도가 없다
+    assert len(reads) == 2
+
+
+def test_build_answer_survives_an_oddly_shaped_route_and_store():
+    odd_route = {"features": [{"geometry": "글자", "properties": {}}]}
+    answer = build_answer(STOP, START, [stop_row()], odd_route, [SIGNAL], [GATE], {"2589": "글자"}, {}, NOW)
+    assert answer["walkSource"] == "straight"
+    nan_store = {"2589": {"주말 낮": {"st": {"pattern": [[float("nan"), 60]], "measured_at": NOW - 60}}}}
+    answer = build_answer(STOP, START, [stop_row()], ROUTE, [SIGNAL], [GATE], nan_store, {}, NOW)
+    assert answer["crosswalks"] == [{"atM": 152, "lengthM": 20, "signal": "range"}]
+
+
+# ---------------------------------------------------------------- 버스가 바로 앞 구간에 있을 때
+def test_build_answer_is_careful_when_the_bus_is_in_the_last_section():
+    # 걷는 길이 없어 남북 + 동서 거리로 계산한다. 정류소에서 북쪽으로 약 111 m: 걷기 93초, 뛰기 50초, 전속력 32초쯤.
+    start = (STOP.lat + 0.001, STOP.lng)
+
+    def ask(message, tra_time):
+        return build_answer(STOP, start, [stop_row(arrmsg1=message, traTime1=str(tra_time))], None, [], [], {}, {}, NOW)
+
+    # 도착 예측이 만들어진 지 10초 지났으므로 남은 시간은 traTime1 − 10초다.
+    far = ask("3분4초후[1번째 전]", 130)          # 120초 뒤, 버스는 아직 두 구간 앞
+    assert (far["busInLastSection"], far["answer"]) == (False, "run")       # 뛰기 50 <= 120 − 30. 걷기 93은 안 된다
+    near = ask("2분10초후[0번째 전]", 130)        # 같은 120초인데 바로 앞 구간에 들어와 있다
+    assert (near["busInLastSection"], near["answer"]) == (True, "run")      # 뛰기 50 <= 120 − 60
+    close = ask("곧 도착", 105)                   # 95초 뒤
+    assert close["answer"] == "sprint"                                      # 전속력 32 <= 95 − 60, 뛰기 50은 안 된다
+    tight = ask("곧 도착", 60)                    # 50초 뒤
+    assert tight["answer"] == "tight"                                       # 여유를 두면 안 되지만, 버스보다는 먼저 닿는다
+    assert (tight["headline"], tight["detail"]) == ("전속력으로 달리세요", ["버스 곧 도착", "놓칠 수도 있어요", "다음 버스 17분 뒤"])
+    late = ask("곧 도착", 30)                     # 20초 뒤
+    assert late["answer"] == "unlikely"
+    assert (late["headline"], late["detail"]) == ("다음 버스를 타세요", ["버스 곧 도착", "이번 버스는 어려워요", "다음 버스 17분 뒤"])
+    # 버스가 멀리 있을 때는 같은 20초여도 "못 탑니다"다. (실제로는 드문 경우지만 갈리는 것을 본다)
+    plain = ask("20초후[1번째 전]", 30)
+    assert (plain["busInLastSection"], plain["answer"]) == (False, "miss")
+    # 버스 시간을 모르면 바로 앞 구간도 아니다.
+    assert build_answer(STOP, start, [], None, [], [], {}, {}, NOW)["busInLastSection"] is False
+
+
+# ---------------------------------------------------------------- 정류소 목록 주소
+def test_stops_endpoint_lists_the_stops_of_a_route(client, monkeypatch):
+    got = client.get("/api/stops/100100118")
+    assert got.status_code == 200
+    assert got.json() == {"routeId": "100100118", "routeName": "753", "stops": [
+        {"seq": 51, "id": "119000076", "arsId": "20169", "name": "숭실대중문앞", "lat": 37.49515, "lng": 126.957055,
+         "direction": "상도동"}]}
+    # 노선 ID의 모양이 다르면 서울시를 부르지 않고 거절한다. 목록을 못 받으면 503이다.
+    assert client.get("/api/stops/abc").status_code == 400
+    assert client.get("/api/stops/999999999").status_code == 503
+    monkeypatch.setenv("ALLOWED_ROUTES", "100100118")
+    assert client.get("/api/stops/999999999").status_code == 403
+
+
+def test_endpoint_says_too_far_without_asking_for_a_route(client):
+    # 정류소에서 북쪽으로 약 50 km. 내 위치가 크게 틀렸거나 정말 먼 곳에 있을 때다.
+    test_client, calls = client, client.calls
+    body = {"routeId": "100100118", "stopId": "119000076", "lat": STOP.lat + 0.45, "lng": STOP.lng}
+    data = test_client.post("/api/run-or-not", json=body).json()
+    assert (data["answer"], data["headline"]) == ("far", "정류소가 너무 멀어요")
+    assert data["detail"] == ["약 50 km 떨어져 있어요"]
+    assert data["mySec"] is None and data["busEtaSec"] is None
+    # 걷는 길과 도착 예측, 신호는 부르지 않는다. 한도를 아낀다.
+    assert [c[0] for c in calls] == ["stops"]
+    # 3 km 안이면 평소처럼 계산한다.
+    near = test_client.post("/api/run-or-not", json=dict(body, lat=STOP.lat + 0.02)).json()
+    assert near["answer"] != "far"

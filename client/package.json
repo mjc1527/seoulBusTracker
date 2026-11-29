@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "phone": "vite build && vite preview --config vite.phone.config.js"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.108.4",
