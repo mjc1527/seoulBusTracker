@@ -120,3 +120,25 @@ body {
   border-radius: 50%;
   vertical-align: middle;
 }
+
+/* 휴대폰처럼 좁은 화면: 제목 줄과 상태 줄을 작게 해서 지도가 쓸 자리를 남긴다. */
+@media (max-width: 600px) {
+  .header {
+    padding: 6px 12px;
+  }
+
+  .header h1 {
+    font-size: 16px;
+  }
+
+  .status {
+    gap: 0 10px;
+    margin-top: 2px;
+    font-size: 12px;
+  }
+
+  .footer {
+    padding: 2px 12px;
+    font-size: 11px;
+  }
+}
