@@ -38,7 +38,8 @@ def test_build_answer_with_everything_available():
     # 걷기: 190 ÷ 1.2 = 158초 + 횡단보도 대기 60초 = 218초. 버스는 460초 뒤, 여유 30초 → 걸어도 된다.
     assert answer["mySec"]["walk"] == 218
     assert answer["answer"] == "walk"
-    assert answer["message"] == "걸어도 됩니다. 버스는 7분 뒤에 옵니다."
+    assert (answer["headline"], answer["detail"]) == ("걸으세요", ["버스 7분 뒤"])
+    assert answer["message"] == "걸으세요. 버스 7분 뒤."
     assert answer["stop"] == {"id": "119000076", "seq": 51, "name": "숭실대중문앞"}
 
 
@@ -57,7 +58,7 @@ def test_build_answer_changes_with_the_bus_time():
     assert ask(run + 28)["answer"] == "sprint"
     late = ask(sprint + 28)
     assert late["answer"] == "miss"
-    assert late["message"] == "못 탑니다. 다음 버스는 17분 뒤에 옵니다."
+    assert (late["headline"], late["detail"]) == ("다음 버스를 타세요", ["다음 버스 17분 뒤"])
 
 
 def test_build_answer_says_unknown_without_a_bus_time():
@@ -66,7 +67,7 @@ def test_build_answer_says_unknown_without_a_bus_time():
     for items in (None, [], [waiting]):
         answer = build_answer(STOP, START, items, ROUTE, [SIGNAL], [], {}, {}, NOW)
         assert answer["answer"] == "unknown"
-        assert answer["message"] == "지금은 버스 도착 정보를 알 수 없습니다."
+        assert (answer["headline"], answer["detail"]) == ("버스 정보가 없어요", ["잠시 뒤에 다시 눌러 주세요"])
         assert answer["busEtaSec"] is None
         assert answer["mySec"]["walk"] > 0    # 내가 걸리는 시간은 그래도 알려 준다
 
@@ -153,7 +154,7 @@ def test_endpoint_answers(client):
     r = client.post("/api/run-or-not", json=BODY)
     assert r.status_code == 200
     data = r.json()
-    assert data["answer"] == "walk" and data["message"] == "걸어도 됩니다. 버스는 7분 뒤에 옵니다."
+    assert data["answer"] == "walk" and data["message"] == "걸으세요. 버스 7분 뒤."
     assert data["busEtaSec"] == pytest.approx(460, abs=2)
     assert data["stop"]["name"] == "숭실대중문앞"
     # 걷는 길은 내 위치에서 정류소까지로 묻고, 신호는 횡단보도 곁의 교차로만 받는다.
@@ -388,12 +389,41 @@ def test_build_answer_is_careful_when_the_bus_is_in_the_last_section():
     assert close["answer"] == "sprint"                                      # 전속력 32 <= 95 − 60, 뛰기 50은 안 된다
     tight = ask("곧 도착", 60)                    # 50초 뒤
     assert tight["answer"] == "tight"                                       # 여유를 두면 안 되지만, 버스보다는 먼저 닿는다
-    assert tight["message"] == "빠듯합니다. 전속력으로 뛰면 탈 수도 있습니다. 다음 버스는 17분 뒤에 옵니다."
+    assert (tight["headline"], tight["detail"]) == ("전속력으로 달리세요", ["버스 곧 도착", "놓칠 수도 있어요", "다음 버스 17분 뒤"])
     late = ask("곧 도착", 30)                     # 20초 뒤
     assert late["answer"] == "unlikely"
-    assert late["message"] == "타기 어렵습니다. 다음 버스는 17분 뒤에 옵니다."
+    assert (late["headline"], late["detail"]) == ("다음 버스를 타세요", ["버스 곧 도착", "이번 버스는 어려워요", "다음 버스 17분 뒤"])
     # 버스가 멀리 있을 때는 같은 20초여도 "못 탑니다"다. (실제로는 드문 경우지만 갈리는 것을 본다)
     plain = ask("20초후[1번째 전]", 30)
     assert (plain["busInLastSection"], plain["answer"]) == (False, "miss")
     # 버스 시간을 모르면 바로 앞 구간도 아니다.
     assert build_answer(STOP, start, [], None, [], [], {}, {}, NOW)["busInLastSection"] is False
+
+
+# ---------------------------------------------------------------- 정류소 목록 주소
+def test_stops_endpoint_lists_the_stops_of_a_route(client, monkeypatch):
+    got = client.get("/api/stops/100100118")
+    assert got.status_code == 200
+    assert got.json() == {"routeId": "100100118", "stops": [
+        {"seq": 51, "id": "119000076", "arsId": "20169", "name": "숭실대중문앞", "lat": 37.49515, "lng": 126.957055,
+         "direction": "상도동"}]}
+    # 노선 ID의 모양이 다르면 서울시를 부르지 않고 거절한다. 목록을 못 받으면 503이다.
+    assert client.get("/api/stops/abc").status_code == 400
+    assert client.get("/api/stops/999999999").status_code == 503
+    monkeypatch.setenv("ALLOWED_ROUTES", "100100118")
+    assert client.get("/api/stops/999999999").status_code == 403
+
+
+def test_endpoint_says_too_far_without_asking_for_a_route(client):
+    # 정류소에서 북쪽으로 약 50 km. 내 위치가 크게 틀렸거나 정말 먼 곳에 있을 때다.
+    test_client, calls = client, client.calls
+    body = {"routeId": "100100118", "stopId": "119000076", "lat": STOP.lat + 0.45, "lng": STOP.lng}
+    data = test_client.post("/api/run-or-not", json=body).json()
+    assert (data["answer"], data["headline"]) == ("far", "정류소가 너무 멀어요")
+    assert data["detail"] == ["약 50 km 떨어져 있어요"]
+    assert data["mySec"] is None and data["busEtaSec"] is None
+    # 걷는 길과 도착 예측, 신호는 부르지 않는다. 한도를 아낀다.
+    assert [c[0] for c in calls] == ["stops"]
+    # 3 km 안이면 평소처럼 계산한다.
+    near = test_client.post("/api/run-or-not", json=dict(body, lat=STOP.lat + 0.02)).json()
+    assert near["answer"] != "far"

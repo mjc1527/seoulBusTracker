@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import MapView from "./MapView.jsx";
+import RunOrNot from "./RunOrNot.jsx";
 import { fetchBuses, ROUTE_ID, USE_MOCK, REFRESH_MS } from "./api.js";
 
 export default function App() {
@@ -26,7 +27,11 @@ export default function App() {
           updatedAt={dataUpdatedAt}
         />
       </header>
-      <MapView buses={buses} receivedAt={dataUpdatedAt} />
+      {/* 지도 위에 달릴지 말지 카드(이슈 #14)를 띄운다. ron-stage는 둘을 함께 담는 틀이다 (runornot.css) */}
+      <div className="ron-stage">
+        <MapView buses={buses} receivedAt={dataUpdatedAt} />
+        <RunOrNot />
+      </div>
       <footer className="footer">
         버스 위치 데이터: 서울특별시 (공공데이터포털)
       </footer>

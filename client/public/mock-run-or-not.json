@@ -1,0 +1,33 @@
+{
+  "answer": "run",
+  "headline": "뛰세요",
+  "detail": [
+    "버스 3분 뒤",
+    "다음 버스 9분 뒤"
+  ],
+  "message": "뛰세요. 버스 3분 뒤. 다음 버스 9분 뒤.",
+  "busEtaSec": 200,
+  "busInLastSection": false,
+  "nextBusSec": 540,
+  "mySec": {
+    "walk": 230,
+    "run": 150,
+    "sprint": 110
+  },
+  "walkM": 180,
+  "walkSource": "tmap",
+  "crosswalks": [
+    {
+      "atM": 150,
+      "lengthM": 20,
+      "signal": "live"
+    }
+  ],
+  "unknownSignals": 0,
+  "unknownWaitSec": 0,
+  "stop": {
+    "id": "119000076",
+    "seq": 51,
+    "name": "숭실대중문앞"
+  }
+}

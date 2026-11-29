@@ -3,7 +3,11 @@
     POST /api/run-or-not
     보내는 것   {"routeId": "100100118", "stopId": "119000076", "lat": 37.4963, "lng": 126.9575}
                 seq(정류소의 순번)와 exitSec(건물 나오는 시간, 초)은 넣어도 되고 안 넣어도 된다
-    받는 것     {"answer": "run", "message": "뛰면 탑니다. 다음 버스는 17분 뒤에 옵니다.", ...}
+    받는 것     {"answer": "run", "headline": "뛰세요", "detail": ["버스 3분 뒤", "다음 버스 17분 뒤"], ...}
+
+    GET /api/stops/{노선 ID}
+    받는 것     {"routeId": ..., "stops": [{"seq": 51, "id": "119000076", "name": "숭실대중문앞", "lat": ..., "lng": ..., ...}]}
+                화면이 정류소를 고르는 목록을 만들 때 쓴다
 
 이 파일이 하는 일은 값을 받아 오고, 이미 있는 계산 함수에 넣고, 답을 정리하는 것뿐이다.
     서울시 노선정보조회       정류소의 좌표 (하루에 한 번 받아 둔다)
@@ -23,8 +27,9 @@ main.py에는 이 파일의 router를 붙이는 줄을 넣었고, 브라우저�
         걷는 길이 없으면       남북 거리 + 동서 거리로 대신한다. 이때는 횡단보도에서 기다리는 시간이 빠진다
         실시간 신호가 없으면   재 둔 모양이 있으면 그 모양의 "0초 ~ 가장 긴 빨강", 없으면 횡단보도 자료의 빨강 시간으로 계산한다
         신호를 알 수 없으면    그 횡단보도 한 곳마다 30초(runornot.UNKNOWN_SIGNAL_WAIT_SEC)를 기다린다고 보고 더한다
-        버스 시간을 모르면     "못 탑니다"가 아니라 "알 수 없다"고 답한다
-        버스가 바로 앞 구간이면 여유를 더 두고, "못 탑니다" 대신 "빠듯합니다"나 "타기 어렵습니다"로 답한다 (runornot.decide)
+        버스 시간을 모르면     "다음 버스를 타세요"가 아니라 "버스 정보가 없어요"라고 답한다
+        정류소가 너무 멀면     (3 km 넘게. 위치가 틀렸거나 다른 곳에 있을 때) 걷는 길과 신호를 받지 않고 "정류소가 너무 멀어요"라고 답한다
+        버스가 바로 앞 구간이면 여유를 더 두고, 못 닿을 것 같아도 단정하지 않는다 (runornot.decide의 tight, unlikely)
         정류소 목록이 없으면   계산할 수 없으므로 503으로 답한다
 
 설정 (.env):
@@ -44,6 +49,7 @@ import logging
 import csv
 import json
 import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -55,7 +61,7 @@ from arrivals import coming_buses
 from crosswalks import load_crosswalks
 from geometry import distance_m
 import runornot
-from runornot import decide, find_stop, manhattan_m, message, parse_stops, times_by_speed
+from runornot import decide, detail_parts, find_stop, headline, manhattan_m, message, parse_stops, times_by_speed
 from signals import Intersection, any_dropped, load_intersections, pedestrian_readings
 from signalstore import load_store
 from walkroute import crosswalks_with_signals, intersections_on_route, parse_tmap_route
@@ -356,14 +362,13 @@ def build_answer(
     # 신호를 알 수 없는 횡단보도는 위 계산에 없다. 한 곳마다 정해 둔 시간을 기다린다고 보고 더한다.
     unknown_wait = (unknown or 0) * runornot.UNKNOWN_SIGNAL_WAIT_SEC
     my_sec = {name: sec + unknown_wait for name, sec in my_sec.items()}
-    if this_bus is None:
-        answer, text = "unknown", "지금은 버스 도착 정보를 알 수 없습니다."
-    else:
-        answer = decide(this_bus, my_sec, in_last_section=last_section)
-        text = message(answer, next_bus, this_bus)
+    # 버스 시간을 모르면 "다음 버스를 타세요"가 아니라 "모른다"고 답한다.
+    answer = "unknown" if this_bus is None else decide(this_bus, my_sec, in_last_section=last_section)
     return {
         "answer": answer,                 # walk, run, sprint, tight(빠듯하다), unlikely(타기 어렵다), miss, unknown
-        "message": text,
+        "headline": headline(answer),                         # 화면에 크게 쓰는 한마디. "뛰세요"
+        "detail": detail_parts(answer, next_bus, this_bus),   # 그 아래에 쓰는 말들. ["버스 3분 뒤", "다음 버스 9분 뒤"]
+        "message": message(answer, next_bus, this_bus),       # 소리와 알림으로 알릴 말. 위 둘을 이은 것
         "busEtaSec": None if this_bus is None else round(this_bus),
         # 이번 버스가 바로 앞 구간에 들어와 있는가. 그때는 여유를 더 두고, miss 대신 tight나 unlikely로 답한다
         "busInLastSection": last_section,
@@ -381,12 +386,48 @@ def build_answer(
     }
 
 
+def far_answer(stop, away_m: float) -> dict:
+    """정류소가 걸어갈 거리가 아닐 때의 답. 다른 답과 같은 모양으로 돌려준다.
+
+    내 위치가 크게 틀렸거나(노트북의 위치는 수백 km 틀리기도 한다) 정말 먼 곳에 있을 때다.
+    계산해 봐야 뜻이 없고, 걷는 길(TMAP)과 신호를 부르면 한도만 쓴다. 그래서 그 전에 가려낸다.
+    """
+    km = away_m / 1000
+    detail = [f"약 {km:.0f} km 떨어져 있어요" if km >= 10 else f"약 {km:.1f} km 떨어져 있어요"]
+    return {
+        "answer": "far", "headline": headline("far"), "detail": detail, "message": ". ".join([headline("far")] + detail) + ".",
+        "busEtaSec": None, "busInLastSection": False, "nextBusSec": None, "mySec": None,
+        "walkM": round(away_m), "walkSource": "straight", "crosswalks": [], "unknownSignals": None, "unknownWaitSec": 0,
+        "stop": {"id": stop.stop_id, "seq": stop.seq, "name": stop.name},
+    }
+
+
 # ---------------------------------------------------------------- 주소
+def _check_route(route_id: str) -> None:
+    """받아도 되는 노선인지 본다. main.py의 /api/buses와 같은 기준이다."""
+    if not re.fullmatch(r"[0-9]{9}", route_id):
+        raise HTTPException(400, "Invalid route id")
+    allowed = {x.strip() for x in os.getenv("ALLOWED_ROUTES", "").split(",") if x.strip()}
+    if allowed and route_id not in allowed:
+        raise HTTPException(403, "Route not allowed")
+
+
+@router.get("/api/stops/{route_id}")
+async def stops_of_route(route_id: str) -> dict:
+    """노선의 정류소 목록. 화면이 정류소를 고르는 목록을 만들 때 쓴다. 서울시에는 하루에 한 번만 묻는다."""
+    _check_route(route_id)
+    async with httpx.AsyncClient(timeout=TIMEOUT_SEC, follow_redirects=False) as client:
+        items = await fetch_stops(client, route_id)
+    if items is None:
+        raise HTTPException(503, "Stop list unavailable")
+    return {"routeId": route_id,
+            "stops": [{"seq": s.seq, "id": s.stop_id, "arsId": s.ars_id, "name": s.name, "lat": s.lat, "lng": s.lng,
+                       "direction": s.direction} for s in parse_stops(items)]}
+
+
 @router.post("/api/run-or-not")
 async def run_or_not(ask: Ask) -> dict:
-    allowed = {x.strip() for x in os.getenv("ALLOWED_ROUTES", "").split(",") if x.strip()}
-    if allowed and ask.routeId not in allowed:
-        raise HTTPException(403, "Route not allowed")
+    _check_route(ask.routeId)
 
     now = time.time()
     start = (ask.lat, ask.lng)
@@ -399,6 +440,11 @@ async def run_or_not(ask: Ask) -> dict:
             (s for s in stops if s.stop_id == ask.stopId and s.seq == ask.seq), None)
         if stop is None:
             raise HTTPException(404, "Stop not found on this route")
+
+        away_m = manhattan_m(start[0], start[1], stop.lat, stop.lng)
+        if away_m > runornot.MAX_WALK_M:
+            log.info("answered answer=far")   # 위치와 거리는 남기지 않는다
+            return far_answer(stop, away_m)
 
         arrival_items = await fetch_arrivals(client, ask.routeId)
         walk_json = await fetch_walk(client, start, (stop.lat, stop.lng))

@@ -5,7 +5,9 @@ from runornot import (
     Crosswalk,
     Signal,
     decide,
+    detail_parts,
     find_stop,
+    headline,
     manhattan_m,
     message,
     parse_stops,
@@ -339,27 +341,44 @@ def test_decide_refuses_when_bus_time_is_unknown():
             decide(unknown, MY_SEC)
 
 
-def test_message_tells_when_the_bus_comes_if_walking_is_enough():
-    # "걸어도 됩니다"만 들으면 버스가 1분 뒤인지 20분 뒤인지 알 수 없다. 탈 버스가 언제 오는지를 붙인다.
-    assert message("walk", next_bus_sec=2400, bus_eta_sec=1186) == "걸어도 됩니다. 버스는 19분 뒤에 옵니다."
-    assert message("walk", bus_eta_sec=45) == "걸어도 됩니다. 버스는 곧 옵니다."
-    assert message("walk", next_bus_sec=540) == "걸어도 됩니다."            # 탈 버스의 시간을 모르면 답만 말한다
-    assert message("walk", bus_eta_sec=float("nan")) == "걸어도 됩니다."
-    # 뛰어야 하거나 못 탈 때는 탈 버스가 아니라 그다음 버스를 말한다.
-    assert message("run", next_bus_sec=540, bus_eta_sec=100) == "뛰면 탑니다. 다음 버스는 9분 뒤에 옵니다."
+def test_headline_tells_what_to_do():
+    # 급할 때 빨리 읽히도록, 설명이 아니라 무엇을 하라는 말로 쓴다.
+    assert [headline(a) for a in ("walk", "run", "sprint")] == ["걸으세요", "뛰세요", "전속력으로 달리세요"]
+    # 할 일이 같은 답은 한마디도 같다. 그 아래의 말로 가린다.
+    assert headline("tight") == headline("sprint")
+    assert headline("unlikely") == headline("miss") == "다음 버스를 타세요"
+    assert headline("unknown") == "버스 정보가 없어요"
 
 
-def test_message_ignores_a_strange_next_bus_time():
-    assert message("run", -30) == "뛰면 탑니다."
-    assert message("run", float("nan")) == "뛰면 탑니다."
+def test_detail_tells_when_the_buses_come():
+    # 걸어도 될 때는 탈 버스만 말한다.
+    assert detail_parts("walk", next_bus_sec=2400, bus_eta_sec=1186) == ["버스 19분 뒤"]
+    assert detail_parts("walk", bus_eta_sec=45) == ["버스 곧 도착"]
+    # 뛰어야 할 때는 다음 버스도 말한다. 뛸지 기다릴지를 고를 수 있게.
+    assert detail_parts("run", next_bus_sec=540, bus_eta_sec=200) == ["버스 3분 뒤", "다음 버스 9분 뒤"]
+    assert detail_parts("sprint", 599, 130) == ["버스 2분 뒤", "다음 버스 9분 뒤"]
+    # 아슬아슬할 때와 어려울 때는 이번 버스가 언제 오는지와 그 까닭을 같이 말한다.
+    assert detail_parts("tight", 540, 50) == ["버스 곧 도착", "놓칠 수도 있어요", "다음 버스 9분 뒤"]
+    assert detail_parts("unlikely", 540, 70) == ["버스 1분 뒤", "이번 버스는 어려워요", "다음 버스 9분 뒤"]
+    # 못 탈 때는 다음 버스만 말한다.
+    assert detail_parts("miss", 540, 20) == ["다음 버스 9분 뒤"]
+    assert detail_parts("unknown") == ["잠시 뒤에 다시 눌러 주세요"]
 
 
-def test_message_adds_next_bus_except_when_walking():
-    assert message("walk", 540) == "걸어도 됩니다."
-    assert message("run", 540) == "뛰면 탑니다. 다음 버스는 9분 뒤에 옵니다."
-    assert message("sprint", 599) == "전속력으로 뛰어야 합니다. 다음 버스는 9분 뒤에 옵니다."
-    assert message("miss", 45) == "못 탑니다. 다음 버스는 곧 옵니다."
-    assert message("miss") == "못 탑니다."  # 다음 버스를 모르면 답만 말한다
+def test_detail_leaves_out_a_time_it_does_not_know():
+    assert detail_parts("walk", next_bus_sec=540) == []
+    assert detail_parts("run", -30, float("nan")) == []
+    assert detail_parts("run", None, 200) == ["버스 3분 뒤"]
+    assert detail_parts("miss") == []
+    assert detail_parts("tight") == ["놓칠 수도 있어요"]
+
+
+def test_message_joins_the_headline_and_the_detail_for_speech():
+    assert message("walk", next_bus_sec=2400, bus_eta_sec=1186) == "걸으세요. 버스 19분 뒤."
+    assert message("run", 540, 200) == "뛰세요. 버스 3분 뒤. 다음 버스 9분 뒤."
+    assert message("tight", 540, 50) == "전속력으로 달리세요. 버스 곧 도착. 놓칠 수도 있어요. 다음 버스 9분 뒤."
+    assert message("miss") == "다음 버스를 타세요."
+    assert message("unknown") == "버스 정보가 없어요. 잠시 뒤에 다시 눌러 주세요."
 
 
 def test_decide_is_careful_both_ways_when_the_bus_is_in_the_last_section():
@@ -373,12 +392,9 @@ def test_decide_is_careful_both_ways_when_the_bus_is_in_the_last_section():
     # 그보다 빠듯해도 전속력으로 버스보다 먼저 닿으면 "못 탑니다"가 아니라 "빠듯하다"고 한다.
     assert decide(104, my_sec, in_last_section=True) == "tight"
     assert decide(45, my_sec, in_last_section=True) == "tight"
-    assert message("tight", next_bus_sec=540) == "빠듯합니다. 전속력으로 뛰면 탈 수도 있습니다. 다음 버스는 9분 뒤에 옵니다."
-    assert message("tight") == "빠듯합니다. 전속력으로 뛰면 탈 수도 있습니다."
     # 전속력으로도 버스보다 늦으면 "타기 어렵습니다". 바로 앞 구간에서는 "못 탑니다"라고 단정하지 않는다.
     assert decide(44, my_sec, in_last_section=True) == "unlikely"
     assert decide(0, my_sec, in_last_section=True) == "unlikely"
-    assert message("unlikely", next_bus_sec=540) == "타기 어렵습니다. 다음 버스는 9분 뒤에 옵니다."
     # 버스가 더 멀리 있으면 예전과 같다. "tight"와 "unlikely"는 나오지 않는다.
     assert decide(75, my_sec) == "sprint"
     assert decide(74, my_sec) == "miss"

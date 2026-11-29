@@ -1,0 +1,228 @@
+/* 달릴지 말지 (RunOrNot.jsx)
+   지도 아래쪽에 떠 있는 카드.
+   글자의 짜임(굵은 제목 + 회색 한 줄, 흰 바탕, 칠한 단추는 하나)은 지도 앱들의 장소 카드를 참고했고,
+   색과 단추 모양은 이 화면의 것을 쓴다. (파랑은 처음의 버스 마커 색, 단추는 모서리가 둥근 네모)
+   누르는 곳은 높이 44px 이상으로 두고, 색에만 기대지 않는다. */
+
+/* 지도와 카드를 함께 담는 틀 (App.jsx). 지도가 남은 높이를 모두 쓰고, 카드는 그 위에 뜬다. */
+.ron-stage {
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.ron {
+  --ron-blue: #1e6fd9; /* 강조하는 단추 */
+  --ron-ink: #1f2328; /* 본문 글자 */
+  --ron-sub: #6b7280; /* 덜 중요한 글자 */
+
+  position: absolute;
+  left: 12px;
+  bottom: 28px; /* 지도 오른쪽 아래의 출처 표시(OpenStreetMap, CARTO)를 가리지 않게 띄운다 */
+  z-index: 1100; /* Leaflet의 단추들(1000)보다 위 */
+  width: min(360px, calc(100% - 24px));
+  box-sizing: border-box;
+  max-height: calc(100% - 40px); /* "자세히"를 펼쳐 길어져도 지도 밖으로 나가지 않고, 카드 안에서 넘긴다 */
+  overflow-y: auto;
+  padding: 16px 18px;
+  border-radius: 16px;
+  background: #fff;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
+  font-size: 15px;
+  line-height: 1.4;
+  color: var(--ron-ink);
+}
+
+/* 휴대폰처럼 좁은 화면에서는 가로를 가득 채운다. */
+@media (max-width: 600px) {
+  .ron {
+    left: 8px;
+    width: calc(100% - 16px);
+  }
+}
+
+/* 정류소: 회색 작은 글자. 누르면 목록이 열린다. 답이 주인공이라 정류소는 한 발 물러나 있다. */
+.ron-stop {
+  display: block;
+  max-width: 100%;
+  height: 44px;
+  margin: -8px 0 0 -6px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  font: inherit;
+  font-size: 16px; /* 16px보다 작으면 아이폰이 화면을 확대한다 */
+  color: var(--ron-sub);
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.ron-stop:hover,
+.ron-stop:focus-visible {
+  background: #f3f4f6;
+}
+
+/* 답: 굵은 제목 + 회색 한 줄. 왼쪽의 색 띠가 답의 종류를 알린다. 뜻은 글자에 있다. */
+.ron-answer {
+  margin-top: 4px;
+  padding-left: 12px;
+  border-left: 5px solid #9ca3af;
+}
+
+.ron-answer p {
+  margin: 0;
+}
+
+.ron-head {
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1.25;
+  letter-spacing: -0.5px;
+}
+
+.ron-icon {
+  margin-right: 8px;
+}
+
+.ron-rest {
+  margin-top: 4px !important;
+  font-size: 16px;
+  color: #4b5563;
+}
+
+.ron-caution {
+  margin-top: 6px !important;
+  font-size: 13px;
+  color: #b45309;
+}
+
+.ron-good {
+  border-color: #16a34a;
+}
+
+.ron-hurry {
+  border-color: #f59e0b;
+}
+
+.ron-rush {
+  border-color: #ea580c;
+}
+
+.ron-wait {
+  border-color: #64748b;
+}
+
+/* 단추 줄: 칠한 단추가 하나뿐인 강조 단추다. */
+.ron-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.ron-pill {
+  height: 46px;
+  padding: 0 18px;
+  border: 1px solid #d1d5db;
+  border-radius: 12px;
+  background: #fff;
+  color: var(--ron-ink);
+  font: inherit;
+  font-size: 16px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ron-pill:hover {
+  background: #f3f4f6;
+}
+
+.ron-primary {
+  flex: 1; /* 강조 단추가 줄을 채운다. 엄지로 누르기 쉽다 */
+  border-color: var(--ron-blue);
+  background: var(--ron-blue);
+  color: #fff;
+}
+
+.ron-primary:hover {
+  background: #185fbd;
+}
+
+.ron-pill:disabled {
+  border-color: #e5e7eb;
+  background: #e5e7eb;
+  color: #9ca3af;
+  cursor: default;
+}
+
+/* "자세히"를 눌렀을 때 펼쳐지는 부분 */
+.ron-more {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #ececec;
+  font-size: 14px;
+}
+
+.ron-facts {
+  margin: 0;
+}
+
+.ron-facts div {
+  display: flex;
+  gap: 8px;
+  padding: 3px 0;
+}
+
+.ron-facts dt {
+  flex: 0 0 104px;
+  color: var(--ron-sub);
+}
+
+.ron-facts dd {
+  margin: 0;
+}
+
+.ron-note {
+  margin: 4px 0 0;
+  color: var(--ron-sub);
+  font-size: 13px;
+}
+
+.ron-warn {
+  margin: 6px 0 0;
+  color: #dc2626;
+  font-size: 14px;
+}
+
+.ron-exit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.ron-exit input {
+  width: 60px;
+  height: 36px;
+  padding: 0 8px;
+  box-sizing: border-box;
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 16px;
+}
+
+.ron-exit button {
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  background: #fff;
+  font: inherit;
+  font-size: 14px;
+  color: #374151;
+  cursor: pointer;
+}

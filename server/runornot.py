@@ -28,18 +28,29 @@ from geometry import distance_m
 SPEEDS_MPS = {"walk": 1.2, "run": 2.2, "sprint": 3.5}  # 걷기·뛰기·전속력의 기준 속도(m/s). 조금 느리게 잡았다
 MARGIN_SEC = 30.0         # 버스가 예측보다 일찍 올 때를 대비해 두는 여유(초)
 LAST_SECTION_EXTRA_SEC = 30.0  # 버스가 내 정류소의 바로 앞 구간에 있을 때 더 두는 여유(초). decide()를 볼 것
+MAX_WALK_M = 3000.0      # 정류소가 이보다 멀면(남북 + 동서 거리, m) 계산하지 않고 "너무 멀어요"라고 답한다
 UNKNOWN_SIGNAL_WAIT_SEC = 30.0  # 신호를 알 수 없는 횡단보도 한 곳마다 기다린다고 보는 시간(초). 0초로 두면 답이 실제보다 빠르게 나온다
 WAIT_POLICY = "worst"     # 걸리는 시간이 범위일 때 판정에 쓸 값. "worst"(가장 길 때) 또는 "middle"(가운데)
 SIGNAL_TOLERANCE_SEC = 2.0  # 실시간 신호의 남은 시간이 자료의 길이보다 이만큼까지 길어도 같은 구간으로 본다(초)
 
 ORDER = ("walk", "run", "sprint")  # 느린 속도부터
+# 답마다 화면에 크게 쓰는 한마디. 무엇을 하라는 말로 쓴다. 급할 때는 설명("뛰면 탑니다")보다 지시("뛰세요")가 빨리 읽힌다.
+# 할 일이 같은 답은 한마디도 같다. (sprint와 tight는 둘 다 전력으로 달린다. unlikely와 miss는 둘 다 다음 버스를 탄다)
 ANSWERS = {
-    "walk": "걸어도 됩니다",
-    "run": "뛰면 탑니다",
-    "sprint": "전속력으로 뛰어야 합니다",
-    "tight": "빠듯합니다. 전속력으로 뛰면 탈 수도 있습니다",  # 버스가 바로 앞 구간에 있고 확실하지 않을 때
-    "unlikely": "타기 어렵습니다",  # 버스가 바로 앞 구간에 있을 때의 "못 탄다". 틀릴 수 있어서 단정하지 않는다. decide()를 볼 것
-    "miss": "못 탑니다",
+    "walk": "걸으세요",
+    "run": "뛰세요",
+    "sprint": "전속력으로 달리세요",
+    "tight": "전속력으로 달리세요",    # 버스가 바로 앞 구간에 있고 확실하지 않을 때. decide()를 볼 것
+    "unlikely": "다음 버스를 타세요",  # 버스가 바로 앞 구간에 있을 때의 "못 탄다". 틀릴 수 있다
+    "miss": "다음 버스를 타세요",
+    "unknown": "버스 정보가 없어요",   # 버스가 오는 시간을 모를 때. decide()가 내는 답은 아니다
+    "far": "정류소가 너무 멀어요",     # 걸어갈 거리가 아닐 때. 서버가 계산하기 전에 가려낸다 (MAX_WALK_M)
+}
+# 한마디만으로는 모자랄 때 그 아래에 덧붙이는 말
+NOTES = {
+    "tight": "놓칠 수도 있어요",
+    "unlikely": "이번 버스는 어려워요",
+    "unknown": "잠시 뒤에 다시 눌러 주세요",
 }
 
 
@@ -369,15 +380,15 @@ def decide(
     그때는 도착 예측을 덜 믿고, 답을 이렇게 바꾼다.
 
         내가 닿는 시간 <= 버스 − 여유 − LAST_SECTION_EXTRA_SEC   → 그 속도 ("walk", "run", "sprint")
-        전속력으로 닿는 시간 <= 버스 (여유 없이)                 → "tight"     빠듯합니다. 전속력으로 뛰면 탈 수도 있습니다
-        그보다도 느리다                                         → "unlikely"  타기 어렵습니다
+        전속력으로 닿는 시간 <= 버스 (여유 없이)                 → "tight"     전속력으로 달리세요 · 놓칠 수도 있어요
+        그보다도 느리다                                         → "unlikely"  다음 버스를 타세요 · 이번 버스는 어려워요
 
     이렇게 하는 까닭 (2026-11-29(일) 16시에 753번을 16분 동안 20초마다 받아, 실제 도착 84번과 견줬다. 바로 앞 구간의 437줄):
         바로 앞 구간에서는 안내가 거의 "곧 도착"(339줄)이고, 버스가 "예측 − 여유 30초"보다 먼저 온 것이 88줄(20%)이었다.
         그래서 "탈 수 있다"는 여유를 더 두고 말한다. 여유를 30초 더 두면 틀린 "탈 수 있다"가 7%에서 1%로 준다.
         반대로 버스는 예측보다 늦게도 온다. 정류소나 신호에 오래 서면 열 번에 한 번은 79초 넘게 늦었다.
         그래서 못 닿을 것 같아도 "못 탑니다"라고 단정하지 않는다. 이 답은 넷에 한 번(27%) 틀렸다.
-        두 실수는 방향이 반대라서, 그 사이를 "빠듯합니다"로 따로 둔다. 그 가운데 73%는 실제로 탈 수 있었다.
+        두 실수는 방향이 반대라서, 그 사이를 "tight"로 따로 둔다. 그 가운데 73%는 실제로 탈 수 있었다.
         (내가 닿는 시간을 10~120초로 고루 넣어 본 비율이다. 하루치, 한 노선, 한 시간대의 기록이다)
 
     버스 위치로 남은 시간을 직접 계산하는 방법(버스에서 정류소까지의 거리 ÷ 구간 속도, 이슈의 3번)은 만들어서 견줘 본 뒤 뺐다.
@@ -398,27 +409,45 @@ def decide(
     return "miss"
 
 
-def _in_minutes(seconds) -> str | None:
-    """남은 시간을 "곧" 또는 "N분 뒤에"로 말한다. 모르면(없거나 수가 아니거나 음수이면) None."""
+def _when(seconds) -> str | None:
+    """남은 시간을 "곧 도착" 또는 "N분 뒤"로 말한다. 모르면(없거나 수가 아니거나 음수이면) None."""
     if not _is_number(seconds) or seconds < 0:
         return None
     minutes = int(seconds // 60)
-    return "곧" if minutes < 1 else f"{minutes}분 뒤에"
+    return "곧 도착" if minutes < 1 else f"{minutes}분 뒤"
+
+
+def headline(answer: str) -> str:
+    """답을 화면에 크게 쓰는 한마디. "뛰세요"."""
+    return ANSWERS[answer]
+
+
+def detail_parts(answer: str, next_bus_sec: float | None = None, bus_eta_sec: float | None = None) -> list[str]:
+    """한마디 아래에 쓰는 짧은 말들을 순서대로 돌려준다. ["버스 3분 뒤", "다음 버스 9분 뒤"]
+
+        이번 버스가 언제 오는지   탈 수 있거나 아슬아슬할 때. (walk, run, sprint, tight, unlikely)
+                                  "다음 버스를 타세요"만 들으면 이번 버스가 얼마나 가까운지 알 수 없어서 unlikely에도 넣는다
+        덧붙이는 말               NOTES에 있는 답만
+        다음 버스가 언제 오는지   걸어도 될 때만 뺀다. 뛸지, 다음 버스를 기다릴지를 고를 수 있게 하려는 것이다
+    시간을 모르면 그 말은 뺀다.
+    """
+    parts = []
+    if answer in ("walk", "run", "sprint", "tight", "unlikely"):
+        when = _when(bus_eta_sec)
+        if when is not None:
+            parts.append(f"버스 {when}")
+    if answer in NOTES:
+        parts.append(NOTES[answer])
+    if answer not in ("walk", "unknown"):
+        when = _when(next_bus_sec)
+        if when is not None:
+            parts.append(f"다음 버스 {when}")
+    return parts
 
 
 def message(answer: str, next_bus_sec: float | None = None, bus_eta_sec: float | None = None) -> str:
-    """알려 줄 짧은 말을 만든다. 답 뒤에 버스가 언제 오는지를 한 마디 붙인다.
+    """소리와 알림으로 알릴 말. 한마디와 그 아래의 말들을 이어 붙인다. "뛰세요. 버스 3분 뒤. 다음 버스 9분 뒤."
 
-        걸어도 된다                  탈 버스가 언제 오는지 (bus_eta_sec). "걸어도 됩니다. 버스는 20분 뒤에 옵니다."
-        뛰어야 한다 · 빠듯하다 · 타기 어렵다 · 못 탄다   그다음 버스가 언제 오는지 (next_bus_sec). "뛰면 탑니다. 다음 버스는 9분 뒤에 옵니다."
-
-    걸어도 될 때 탈 버스의 시간을 말하는 까닭: "걸어도 됩니다"만 들으면 버스가 1분 뒤인지 20분 뒤인지 알 수 없다.
-    뛰어야 할 때 다음 버스를 말하는 까닭: 뛸지, 다음 버스를 기다릴지를 고를 수 있게 하려는 것이다.
-    붙일 시간을 모르면 답만 말한다.
+    화면은 한마디(headline)와 아래의 말들(detail_parts)을 따로 받아 크기를 달리해 쓴다.
     """
-    text = ANSWERS[answer] + "."
-    if answer == "walk":
-        when = _in_minutes(bus_eta_sec)
-        return text if when is None else f"{text} 버스는 {when} 옵니다."
-    when = _in_minutes(next_bus_sec)
-    return text if when is None else f"{text} 다음 버스는 {when} 옵니다."
+    return ". ".join([headline(answer)] + detail_parts(answer, next_bus_sec, bus_eta_sec)) + "."
