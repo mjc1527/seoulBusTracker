@@ -59,11 +59,64 @@ body {
   color: #b00020;
 }
 
-/* 버스 마커: 파란 동그라미 (MapView.jsx의 BUS_ICON) */
+/* 버스 마커 (MapView.jsx의 BUS_ICON)
+   --c: 상태별 색. 운행 중 초록, 정차 중 빨강, 판정 전 회색 */
 .bus-icon {
+  --c: #6b7280;
+}
+.bus-icon[data-state="moving"] {
+  --c: #16a34a;
+}
+.bus-icon[data-state="stopped"] {
+  --c: #dc2626;
+}
+
+/* 화살표: 방향이 바뀔 때 0.5초 동안 부드럽게 돈다. */
+.bus-arrow {
+  width: 24px;
+  height: 24px;
+  transition: transform 0.5s;
+}
+.bus-arrow svg {
+  display: block;
+  filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.6));
+}
+.bus-arrow path {
+  fill: var(--c);
+  stroke: #fff;
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+
+/* 동그라미: 방향을 아직 모를 때만 보인다. */
+.bus-dot {
+  display: none;
+  width: 14px;
+  height: 14px;
+  margin: 5px;
   border-radius: 50%;
-  background: #1e6fd9;
+  background: var(--c);
   border: 2px solid #fff;
   box-shadow: 0 0 2px rgba(0, 0, 0, 0.6);
   box-sizing: border-box;
+}
+.bus-icon.no-bearing .bus-arrow {
+  display: none;
+}
+.bus-icon.no-bearing .bus-dot {
+  display: block;
+}
+
+/* 상태 줄의 범례: 색 점 + 글자 */
+.legend {
+  display: inline-flex;
+  gap: 10px;
+}
+.legend i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 4px;
+  border-radius: 50%;
+  vertical-align: middle;
 }
