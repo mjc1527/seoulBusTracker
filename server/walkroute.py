@@ -7,7 +7,9 @@ TMAP의 응답은 점(Point)과 선(LineString)이 번갈아 나오는 목록이
     parse_tmap_route()       응답 → 걷는 거리, 평지로 친 거리, 횡단보도 목록
     match_crossing()         횡단보도 하나를 횡단보도 자료의 어느 줄인지 잇는다
     crosswalks_on_route()    runornot.time_to_stop()에 넣을 횡단보도 목록을 만든다
-    realtime_targets()       실시간 신호를 받아 올 횡단보도를 고른다
+    realtime_targets()       실시간 신호를 받아 올 횡단보도를 고른다 (횡단보도 자료로)
+    intersections_on_route() 걷는 길 위의 횡단보도가 딸린 신호 교차로를 찾는다 (실시간 신호를 받을 곳)
+    crosswalks_with_signals() 받아 온 실시간 신호와 재 둔 모양으로 횡단보도 목록을 만든다
 
 이 파일은 계산만 한다. TMAP을 부르는 코드는 여기에 없다.
 TMAP에서 받은 자료는 약관에 따라 24시간 넘게 저장해 두고 쓰지 않는다.
@@ -19,6 +21,8 @@ import runornot
 from crosswalks import CrosswalkInfo, to_crosswalk
 from geometry import distance_m
 from runornot import Crosswalk, Signal
+from signals import Intersection, nearest_intersection, pick_for_crossing, relative_to
+from signalstore import contradicts, get_pattern
 
 FACILITY_CROSSWALK = "15"  # TMAP의 시설물 유형: 15 = 횡단보도 (11 일반 보도, 12 육교, 14 지하보도, 17 계단)
 
@@ -188,3 +192,93 @@ def realtime_targets(
         if info is not None and info.red_sec is not None and info.red_sec > min_red_sec and info not in targets:
             targets.append(info)
     return targets
+
+
+def _middle(crossing: Crossing) -> tuple[float, float] | None:
+    if not crossing.path:
+        return None
+    first, last = crossing.path[0], crossing.path[-1]
+    return (first[0] + last[0]) / 2, (first[1] + last[1]) / 2
+
+
+def intersections_on_route(
+    route: WalkRoute, intersections: list[Intersection], max_m: float = 40.0
+) -> list[Intersection]:
+    """걷는 길 위의 횡단보도마다 가장 가까운 신호 교차로를 찾아, 겹치지 않게 모은다.
+
+    출발할 때 이 교차로들의 실시간 신호를 한 번씩 받는다. 횡단보도에서 max_m 안에 신호 교차로가 없으면 빠진다.
+    """
+    found: list[Intersection] = []
+    for crossing in route.crossings:
+        middle = _middle(crossing)
+        item = nearest_intersection(middle[0], middle[1], intersections, max_m) if middle else None
+        if item is not None and item not in found:
+            found.append(item)
+    return found
+
+
+def crosswalks_with_signals(
+    route: WalkRoute,
+    infos: list[CrosswalkInfo],
+    intersections: list[Intersection],
+    store: dict,
+    received: dict[str, tuple[float, dict]],
+    departed_at: float,
+    max_m: float = 40.0,
+) -> tuple[list[Crosswalk], int]:
+    """걷는 길 위의 횡단보도를, 받아 온 실시간 신호와 재 둔 모양으로 runornot.time_to_stop()에 넣을 목록으로 만든다.
+
+    (횡단보도 목록, 신호를 알 수 없는 횡단보도의 수)를 돌려준다.
+
+        infos           횡단보도 자료 (crosswalks.load_crosswalks)
+        intersections   신호 교차로의 목록
+        store           재 둔 모양 (signalstore.load_store)
+        received        {교차로 번호: (받은 시각(에포크 초), T Data 응답의 한 줄)}. 출발할 때 받은 것
+        departed_at     출발한 시각(에포크 초)
+
+    횡단보도마다 이렇게 한다.
+
+        1. 가까운 신호 교차로가 있고, 그 실시간 신호에서 이 횡단보도의 값을 고를 수 있고,
+           그 방향·그 시간대에 재 둔 모양이 있고, 받은 값이 그 모양과 어긋나지 않는다
+               → 재 둔 모양과 받은 신호로 계산한다. 가장 정확하다
+        2. 위에서 하나라도 안 된다
+               → crosswalks_on_route()처럼 횡단보도 자료로 계산한다 (실시간 신호 없이, 0초 ~ 빨강 시간)
+
+    1번을 먼저 쓰는 까닭: 횡단보도 자료의 좌표는 주소의 점이라 큰 교차로에서는 옆의 횡단보도가 잡히고,
+    자료의 빨강 시간은 실제와 다른 곳이 있었다. 재 둔 모양은 그 횡단보도의 신호를 직접 본 값이다.
+    횡단보도의 길이는 걷는 길에서 온 값을 쓴다.
+    """
+    result = []
+    unknown = 0
+    for crossing in route.crossings:
+        made = None
+        middle = _middle(crossing)
+        item = nearest_intersection(middle[0], middle[1], intersections, max_m) if middle else None
+        got_row = received.get(item.itst_id) if item is not None else None
+        if got_row is not None:
+            got, row = got_row
+            picked = pick_for_crossing(row, got, item.lat, item.lng, crossing.path)
+            if picked is not None:
+                code, signal = picked
+                pattern = get_pattern(store, item.itst_id, code, departed_at)
+                if pattern is not None and not contradicts(signal, pattern):
+                    made = Crosswalk(
+                        at_m=crossing.at_m, green_sec=pattern[0][0], red_sec=max(r for _, r in pattern),
+                        signal=relative_to(signal, departed_at), length_m=crossing.length_m, pattern=pattern,
+                    )
+        if made is None:
+            info = match_crossing(crossing, infos)
+            if info is None:
+                # 신호 교차로가 곁에 있는데 계산에 쓸 값을 얻지 못했거나, 자료에 아무 줄도 없으면 신호를 알 수 없는 것이다.
+                # 자료에 신호등이 없는 줄만 있고 신호 교차로도 없으면 기다리지 않는 횡단보도다.
+                if item is not None or match_crossing(crossing, infos, signal_only=False) is None:
+                    unknown += 1
+                continue
+            made = to_crosswalk(info, crossing.at_m)
+            if made is None:
+                unknown += 1
+                continue
+            if crossing.length_m > 0:
+                made = made._replace(length_m=crossing.length_m)
+        result.append(made)
+    return result, unknown

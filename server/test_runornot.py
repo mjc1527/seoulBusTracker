@@ -9,7 +9,6 @@ from runornot import (
     exclude_reason,
     find_stop,
     manhattan_m,
-    measure_cycle,
     message,
     parse_stops,
     pick_time,
@@ -17,6 +16,7 @@ from runornot import (
     times_by_speed,
     wait_at_arrival,
     wait_range_at_arrival,
+    wait_range_in_pattern,
 )
 
 # 노선정보조회(getStaionByRoute)의 실제 응답에서 753번의 세 줄을 가져왔다. (2026-11-28에 받음)
@@ -179,37 +179,55 @@ def test_wait_range_without_a_change_between_the_ends():
         wait_range_at_arrival(False, 20, 30, 60, 15, 5)
 
 
-# ---------------------------------------------------------------- 실시간으로 주기 재기
-def test_measure_cycle_from_three_samples():
-    # 0초에 빨강(20초 남음) → 빨강은 20초에 끝난다.
-    # 25초에 초록(25초 남음) → 초록은 50초에 끝난다. 초록 시간 = 50 − 20 = 30
-    # 60초에 빨강(50초 남음) → 빨강은 110초에 끝난다. 빨강 시간 = 110 − 50 = 60
-    samples = [Signal(0, False, 20), Signal(25, True, 25), Signal(60, False, 50)]
-    assert measure_cycle(samples) == (30, 60)
+# ---------------------------------------------------------------- 빨강의 길이가 번갈아 달라지는 신호
+# 숭실대정문의 보행 신호를 2026-11-29에 재 본 값이다. 초록 22초, 빨강 62초, 초록 22초, 빨강 34.5초가 한 바퀴(140.5초)다.
+TWO_REDS = ((22, 62), (22, 34.5))
 
 
-def test_measure_cycle_uses_last_sample_of_each_color_and_any_order():
-    # 같은 색일 때 두 번 받았으면 뒤의 값을 쓴다. 순서가 섞여 있어도 시각대로 본다.
-    samples = [
-        Signal(60, False, 50), Signal(25, True, 25), Signal(0, False, 20),
-        Signal(40, True, 10.5),  # 초록이 50.5초에 끝난다고 다시 알려 줌 → 초록 30.5초, 빨강 59.5초
-    ]
-    assert measure_cycle(samples) == (30.5, 59.5)
+def test_pattern_knows_which_red_when_the_remaining_time_is_long():
+    # "빨강, 50초 남음"은 긴 빨강(62초)일 수밖에 없다. 짧은 빨강은 34.5초뿐이다.
+    # 10초 뒤에 닿으면 40초 기다린다. 60초 뒤에 닿으면 초록이 켜진 지 10초 → 기다리지 않는다.
+    assert wait_range_in_pattern(False, 50, TWO_REDS, 10, 10) == (40, 40)
+    assert wait_range_in_pattern(False, 50, TWO_REDS, 60, 60) == (0, 0)
 
 
-def test_measure_cycle_averages_several_cycles():
-    samples = [
-        Signal(0, False, 20), Signal(25, True, 25), Signal(60, False, 50),   # 초록 30, 빨강 60
-        Signal(115, True, 27), Signal(150, False, 56),                       # 초록 32, 빨강 64
-    ]
-    assert measure_cycle(samples) == (31, 62)
+def test_pattern_gives_a_range_when_the_reading_fits_two_places():
+    # "빨강, 20초 남음"은 긴 빨강의 끝일 수도, 짧은 빨강의 끝일 수도 있다.
+    # 50초 뒤에 닿으면 초록 22초는 지났고 그다음 빨강이 켜진 지 8초다.
+    # 그 빨강이 짧은 것(34.5초)이면 26.5초, 긴 것(62초)이면 54초를 기다린다.
+    assert wait_range_in_pattern(False, 20, TWO_REDS, 50, 50) == (26.5, 54)
+    # 초록일 때도 마찬가지다. 초록이 5초 남았을 때 10초 뒤에 닿으면 빨강이 켜진 지 5초 → 57초 또는 29.5초.
+    assert wait_range_in_pattern(True, 5, TWO_REDS, 10, 10) == (29.5, 57)
+    # 어느 쪽이든 초록인 순간에 닿으면 범위가 생기지 않는다.
+    assert wait_range_in_pattern(False, 20, TWO_REDS, 25, 25) == (0, 0)
 
 
-def test_measure_cycle_needs_both_colors():
-    assert measure_cycle([]) is None
-    assert measure_cycle([Signal(0, False, 20)]) is None
-    # 색이 한 번만 바뀌면 초록 시간만 알 수 있다. 빨강 시간을 모르므로 None이다.
-    assert measure_cycle([Signal(0, False, 20), Signal(25, True, 25)]) is None
+def test_pattern_with_one_pair_matches_the_simple_function():
+    for after in (0, 5, 10, 33, 70, 95):
+        assert wait_range_in_pattern(False, 20, ((30, 60),), after, after) == (
+            wait_at_arrival(False, 20, 30, 60, after), wait_at_arrival(False, 20, 30, 60, after))
+
+
+def test_pattern_rejects_impossible_values():
+    for bad in ((), ((0, 60),), ((30, -1),), ((30, 60), (None, 20))):
+        with pytest.raises(ValueError):
+            wait_range_in_pattern(True, 10, bad, 5, 5)
+
+
+def test_time_to_stop_uses_the_measured_pattern():
+    # 120 m 앞의 횡단보도에 100초 뒤에 닿는다. 출발할 때 "빨강, 50초 남음"(긴 빨강)이었다.
+    # 50초 뒤 초록 22초, 그다음 짧은 빨강 34.5초가 켜진 지 28초 → 6.5초 기다린다.
+    crosswalk = Crosswalk(at_m=120, green_sec=22, red_sec=34, signal=Signal(0, False, 50), pattern=TWO_REDS)
+    assert time_to_stop(240, 1.2, crosswalks=[crosswalk]) == (206.5, 206.5)
+    # 모양을 모르고 자료의 한 쌍(초록 22초, 빨강 34초)만 믿으면 "빨강 50초"를 설명하지 못해 다른 답이 나온다.
+    simple = crosswalk._replace(pattern=None)
+    assert time_to_stop(240, 1.2, crosswalks=[simple]) != (206.5, 206.5)
+
+
+def test_time_to_stop_without_signal_uses_the_longest_red():
+    # 실시간 신호가 없으면 가장 긴 빨강(62초)까지 기다릴 수 있다고 본다.
+    crosswalk = Crosswalk(at_m=120, green_sec=22, red_sec=34, pattern=TWO_REDS)
+    assert time_to_stop(240, 1.2, crosswalks=[crosswalk]) == (200, 262)
 
 
 def test_time_to_stop_without_crosswalk_is_exit_plus_walk():
