@@ -52,6 +52,12 @@ function StatusBar({ isPending, error, data, count, updatedAt }) {
       {data?.stale && <span className="warn">서울시 API 응답 지연 중: {data.ageSeconds}초 전 데이터</span>}
       {/* 이전 데이터가 있어도 이번 요청이 실패하면 알려 준다. 지도에는 이전 위치가 남는다. */}
       {error && <span className="warn">{error.message}</span>}
+      {/* 범례: 마커 색의 뜻 (index.css의 .bus-icon 색과 같다) */}
+      <span className="legend">
+        <span><i style={{ background: "#16a34a" }} />운행 중</span>
+        <span><i style={{ background: "#dc2626" }} />정차 중</span>
+        <span><i style={{ background: "#6b7280" }} />판정 전</span>
+      </span>
     </div>
   );
 }
