@@ -26,7 +26,7 @@ export default function App() {
           updatedAt={dataUpdatedAt}
         />
       </header>
-      <MapView buses={buses} />
+      <MapView buses={buses} receivedAt={dataUpdatedAt} />
       <footer className="footer">
         버스 위치 데이터: 서울특별시 (공공데이터포털)
       </footer>

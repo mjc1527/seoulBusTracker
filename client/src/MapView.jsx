@@ -29,10 +29,11 @@ const BUS_ICON = L.divIcon({
 const CONGESTION = { 0: "정보 없음", 3: "여유", 4: "보통", 5: "혼잡", 6: "매우 혼잡" };
 
 // 팝업 내용. 서버에서 온 글자는 escape해서 넣는다(HTML로 해석되지 않게).
-function popupHtml(bus) {
+// passedSec: 서버에서 받은 뒤 지난 초. 받은 순간의 dataAgeSec에 더해 "지금 기준 몇 초 전"을 만든다.
+function popupHtml(bus, passedSec = 0) {
   const plate = escapeHtml(bus.plate);
   const load = CONGESTION[bus.congestion] ?? "정보 없음";
-  const age = bus.dataAgeSec == null ? "-" : `${bus.dataAgeSec}초 전`;
+  const age = bus.dataAgeSec == null ? "-" : `${bus.dataAgeSec + passedSec}초 전`;
   return `<b>${plate}</b><br>혼잡도: ${load}<br>위치 시각: ${age}`;
 }
 
@@ -40,11 +41,12 @@ function escapeHtml(text) {
   return String(text).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
-export default function MapView({ buses }) {
+export default function MapView({ buses, receivedAt }) {
   // useRef: 화면이 다시 그려져도 값이 유지되는 상자
   const containerRef = useRef(null); // 지도가 들어갈 <div>
   const mapRef = useRef(null); // 만든 Leaflet 지도 객체
   const markersRef = useRef(new Map()); // 차량 ID(vehId) → 그 버스의 마커
+  const busesRef = useRef(new Map()); // 차량 ID(vehId) → 마지막으로 받은 그 버스의 정보
   const fittedRef = useRef(false); // 처음 데이터가 왔을 때 한 번만 버스들에 맞춰 확대하기 위한 표시
 
   // 1) 지도 만들기: 화면에 <div>가 생긴 뒤에 한 번 실행된다.
@@ -75,6 +77,7 @@ export default function MapView({ buses }) {
     const markers = markersRef.current;
     const seen = new Set();
 
+    busesRef.current = new Map(buses.map((b) => [b.vehId, b]));
     for (const bus of buses) {
       seen.add(bus.vehId);
       const pos = [bus.lat, bus.lng];
@@ -104,6 +107,20 @@ export default function MapView({ buses }) {
       fittedRef.current = true;
     }
   }, [buses]);
+
+  // 3) 열려 있는 팝업의 "n초 전"을 1초마다 다시 쓴다.
+  //    받은 순간의 값(dataAgeSec)만 쓰면 다음 갱신(15초)까지 숫자가 멈춰 있기 때문이다.
+  useEffect(() => {
+    if (!receivedAt) return;
+    const timer = setInterval(() => {
+      const passedSec = Math.round((Date.now() - receivedAt) / 1000);
+      for (const [vehId, marker] of markersRef.current) {
+        const bus = busesRef.current.get(vehId);
+        if (bus && marker.isPopupOpen()) marker.setPopupContent(popupHtml(bus, passedSec));
+      }
+    }, 1000);
+    return () => clearInterval(timer); // 새 데이터가 오면 타이머를 새로 건다
+  }, [receivedAt]);
 
   return <div ref={containerRef} className="map" />;
 }
