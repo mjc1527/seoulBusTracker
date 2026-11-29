@@ -11,7 +11,8 @@
 
 T Data(서울시 교통정보)는 하루 1,000번까지 부를 수 있다. 호출 수 = 분 × 12 × 교차로 수.
 인증키는 .env의 TDATA_API_KEY에서 읽는다. 화면과 파일에 찍지 않는다.
-잰 모양은 --store 파일(기본 signal_patterns.json)에 쌓인다. 이 파일은 저장소에 올리지 않는다.
+잰 모양은 --store 파일에 쌓인다. 주지 않으면 .env의 SIGNAL_STORE, 그것도 없으면 signal_patterns.json이다.
+서버가 읽는 파일과 같아야 한다. 이 파일은 저장소에 올리지 않는다.
 중간에 멈추려면 Ctrl+C. 그때까지 받은 것으로 재 본다.
 """
 import argparse
@@ -62,13 +63,13 @@ def describe(pattern) -> str:
 
 
 def main() -> None:
+    load_dotenv()  # 아래 --store의 기본값이 .env의 SIGNAL_STORE를 따르도록 먼저 읽는다
     parser = argparse.ArgumentParser(description="신호 교차로의 보행 신호가 되풀이되는 모양을 재어 파일에 둔다.")
     parser.add_argument("itst_ids", nargs="+", help="T Data의 교차로 번호 (예: 2589)")
     parser.add_argument("--minutes", type=float, default=5.0, help="받는 시간(분). 한 바퀴 반보다 길어야 한다 (기본 5)")
     parser.add_argument("--store", default=os.getenv("SIGNAL_STORE", "signal_patterns.json"), help="모양을 쌓는 파일")
     args = parser.parse_args()
 
-    load_dotenv()
     key = os.getenv("TDATA_API_KEY")
     if not key:
         raise SystemExit(".env에 TDATA_API_KEY가 있어야 한다")

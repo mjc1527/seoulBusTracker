@@ -3,10 +3,11 @@
 계산만 하는 함수들이다. 서울시 API나 브라우저를 부르지 않는다.
 값을 받아서 값을 돌려주기 때문에 pytest로 확인할 수 있다.
 
-    버스가 오는 시간   서울시 도착 예측. 버스가 한 정거장 앞이면 eta_one_stop_away()
+    버스가 오는 시간   서울시 도착 예측 (arrivals.py)
     내가 닿는 시간     times_by_speed() — 속도마다 time_to_stop()을 구해 하나씩 고른다
                        time_to_stop() = 건물 나오는 시간 + 걷는 길 ÷ 속도 + 횡단보도 대기
-    판정               decide() — 느린 속도부터 맞춰 봐서 버스보다 먼저 닿는 첫 속도
+    판정               decide() — 느린 속도부터 맞춰 봐서 버스보다 먼저 닿는 첫 속도.
+                       버스가 바로 앞 구간에 들어와 있으면 여유를 더 두고, "못 탑니다"라고 단정하지 않는다
     알리는 말          message()
 
 노선과 정류소를 고정하지 않고 값으로 받는다.
@@ -21,11 +22,13 @@ from typing import NamedTuple
 from geometry import distance_m
 
 # ---------------------------------------------------------------- 설정값
-# 모두 임시 값이다. 숭실대 일대에서 시연해 보고 고친다. 고칠 값은 이 묶음에만 있다.
+# 모두 임시 값이다. 숭실대 일대에서 시연해 보고 고친다.
+# 판정에 쓰는 값은 여기에 있고, 그 밖의 설정값은 그 일을 하는 파일의 맨 위에 있다.
+# (도착 예측 arrivals.py, 실시간 신호 signals.py, 재 둔 모양 signalstore.py, 걷는 길 walkroute.py, 서버 runornot_api.py)
 SPEEDS_MPS = {"walk": 1.2, "run": 2.2, "sprint": 3.5}  # 걷기·뛰기·전속력의 기준 속도(m/s). 조금 느리게 잡았다
 MARGIN_SEC = 30.0         # 버스가 예측보다 일찍 올 때를 대비해 두는 여유(초)
-MAX_DATA_AGE_SEC = 60.0   # 버스 위치가 이보다 오래됐으면 계산에 쓰지 않는다(초)
-REALTIME_RED_SEC = 60.0   # 빨강이 이보다 긴 횡단보도만 실시간 신호를 받는다(초)
+LAST_SECTION_EXTRA_SEC = 30.0  # 버스가 내 정류소의 바로 앞 구간에 있을 때 더 두는 여유(초). decide()를 볼 것
+UNKNOWN_SIGNAL_WAIT_SEC = 30.0  # 신호를 알 수 없는 횡단보도 한 곳마다 기다린다고 보는 시간(초). 0초로 두면 답이 실제보다 빠르게 나온다
 WAIT_POLICY = "worst"     # 걸리는 시간이 범위일 때 판정에 쓸 값. "worst"(가장 길 때) 또는 "middle"(가운데)
 SIGNAL_TOLERANCE_SEC = 2.0  # 실시간 신호의 남은 시간이 자료의 길이보다 이만큼까지 길어도 같은 구간으로 본다(초)
 
@@ -34,6 +37,8 @@ ANSWERS = {
     "walk": "걸어도 됩니다",
     "run": "뛰면 탑니다",
     "sprint": "전속력으로 뛰어야 합니다",
+    "tight": "빠듯합니다. 전속력으로 뛰면 탈 수도 있습니다",  # 버스가 바로 앞 구간에 있고 확실하지 않을 때
+    "unlikely": "타기 어렵습니다",  # 버스가 바로 앞 구간에 있을 때의 "못 탄다". 틀릴 수 있어서 단정하지 않는다. decide()를 볼 것
     "miss": "못 탑니다",
 }
 
@@ -46,7 +51,7 @@ def _is_number(value) -> bool:
 # ---------------------------------------------------------------- 1. 정류소 목록
 class Stop(NamedTuple):
     seq: int          # 노선 안의 순번 (1부터)
-    stop_id: str      # 정류소 ID. 버스 위치 응답의 nextStId와 같은 값이다
+    stop_id: str      # 정류소 ID. 도착 예측의 stId, 버스 위치 응답의 lastStnId와 같은 종류의 값이다
     ars_id: str       # 정류소 번호 (정류소 표지판에 적힌 번호)
     name: str
     lat: float
@@ -91,41 +96,6 @@ def find_stop(stops: list[Stop], stop_id: str) -> Stop | None:
         if stop.stop_id == str(stop_id):
             return stop
     return None
-
-
-# ---------------------------------------------------------------- 3·4. 버스 쪽
-def exclude_reason(bus: dict, max_age_sec: float | None = None) -> str | None:
-    """이 버스를 계산에서 빼야 하면 이유를, 써도 되면 None을 돌려준다.
-
-    bus는 우리 서버(GET /api/buses/{route_id})가 주는 버스 하나다.
-    max_age_sec을 주지 않으면 설정값 MAX_DATA_AGE_SEC을 쓴다.
-    기점에서 출발을 기다리는 버스는 아직 가려내지 못한다. (도착 API의 응답을 확인한 뒤에 넣는다)
-    """
-    if max_age_sec is None:
-        max_age_sec = MAX_DATA_AGE_SEC
-    if not bus.get("isRunning"):
-        return "운행 중이 아니다"
-    age = bus.get("dataAgeSec")
-    if not _is_number(age) or age > max_age_sec:  # 나이를 모르면 쓰지 않는다
-        return "위치가 오래됐다"
-    return None
-
-
-def eta_one_stop_away(bus_lat: float, bus_lng: float, stop: Stop, data_age_sec: float) -> float | None:
-    """버스가 내 정류소의 바로 앞 구간에 있을 때, 도착까지 남은 시간(초)을 계산한다.
-
-        남은 시간 = 버스에서 정류소까지의 거리 ÷ 구간 속도 − 위치가 찍힌 뒤 지난 시간
-
-    거리는 직선 거리다. 실제 길보다 짧으므로 버스가 조금 일찍 오는 쪽으로 계산된다.
-    구간 속도는 km/h로 보고 쓴다. (서울시 응답의 sectSpd. 단위는 문서로 확인하지 못했다)
-    구간 속도가 0이거나 좌표·나이가 수가 아니면 계산할 수 없으므로 None을 돌려준다.
-    """
-    if not all(_is_number(v) for v in (bus_lat, bus_lng, data_age_sec)) or stop.speed_kmh <= 0:
-        return None
-    speed_mps = stop.speed_kmh / 3.6  # km/h → m/s
-    age = max(0.0, data_age_sec)      # 시계가 어긋나 음수가 나와도 버스를 뒤로 보내지 않는다
-    remain = distance_m(bus_lat, bus_lng, stop.lat, stop.lng) / speed_mps - age
-    return max(0.0, remain)
 
 
 # ---------------------------------------------------------------- 8. 횡단보도 신호
@@ -382,7 +352,9 @@ def times_by_speed(
     }
 
 
-def decide(bus_eta_sec: float, my_sec: dict[str, float], margin_sec: float | None = None) -> str:
+def decide(
+    bus_eta_sec: float, my_sec: dict[str, float], margin_sec: float | None = None, in_last_section: bool = False
+) -> str:
     """느린 속도부터 맞춰 봐서, 버스보다 먼저 닿는 첫 속도를 답으로 한다.
 
         탈 수 있다 = 내가 닿는 시간 <= 버스가 오는 시간 − 여유
@@ -392,26 +364,61 @@ def decide(bus_eta_sec: float, my_sec: dict[str, float], margin_sec: float | Non
     답은 "walk", "run", "sprint", "miss" 가운데 하나다.
     버스가 오는 시간을 모르면(수가 아니면) 판정할 수 없으므로 ValueError를 낸다.
     "못 탑니다"와 "모른다"는 다른 답이라서 섞지 않는다.
+
+    in_last_section은 버스가 내 정류소의 바로 앞 구간에 들어와 있는가다. (arrivals.Arrival.in_last_section)
+    그때는 도착 예측을 덜 믿고, 답을 이렇게 바꾼다.
+
+        내가 닿는 시간 <= 버스 − 여유 − LAST_SECTION_EXTRA_SEC   → 그 속도 ("walk", "run", "sprint")
+        전속력으로 닿는 시간 <= 버스 (여유 없이)                 → "tight"     빠듯합니다. 전속력으로 뛰면 탈 수도 있습니다
+        그보다도 느리다                                         → "unlikely"  타기 어렵습니다
+
+    이렇게 하는 까닭 (2026-11-29(일) 16시에 753번을 16분 동안 20초마다 받아, 실제 도착 84번과 견줬다. 바로 앞 구간의 437줄):
+        바로 앞 구간에서는 안내가 거의 "곧 도착"(339줄)이고, 버스가 "예측 − 여유 30초"보다 먼저 온 것이 88줄(20%)이었다.
+        그래서 "탈 수 있다"는 여유를 더 두고 말한다. 여유를 30초 더 두면 틀린 "탈 수 있다"가 7%에서 1%로 준다.
+        반대로 버스는 예측보다 늦게도 온다. 정류소나 신호에 오래 서면 열 번에 한 번은 79초 넘게 늦었다.
+        그래서 못 닿을 것 같아도 "못 탑니다"라고 단정하지 않는다. 이 답은 넷에 한 번(27%) 틀렸다.
+        두 실수는 방향이 반대라서, 그 사이를 "빠듯합니다"로 따로 둔다. 그 가운데 73%는 실제로 탈 수 있었다.
+        (내가 닿는 시간을 10~120초로 고루 넣어 본 비율이다. 하루치, 한 노선, 한 시간대의 기록이다)
+
+    버스 위치로 남은 시간을 직접 계산하는 방법(버스에서 정류소까지의 거리 ÷ 구간 속도, 이슈의 3번)은 만들어서 견줘 본 뒤 뺐다.
+        서울시가 주는 구간 속도(sectSpd)는 버스가 실제로 달린 속도의 2.3배였다. (35 대 13.9 km/h. 서는 시간이 들어 있지 않다)
+        그 계산은 실제보다 가운데값으로 38초 일렀고, 607 m 구간을 43초로 셈한 곳도 있었다. (실제로는 2분 넘게 걸렸다)
+        도착 예측과 견줘 이른 쪽을 쓰게 해도, 위의 "여유를 30초 더 둔다"와 결과가 같았다.
     """
     if margin_sec is None:
         margin_sec = MARGIN_SEC
     if not _is_number(bus_eta_sec):
         raise ValueError(f"버스가 오는 시간을 모른다: {bus_eta_sec}")
+    extra = LAST_SECTION_EXTRA_SEC if in_last_section else 0.0
     for speed in ORDER:
-        if my_sec[speed] <= bus_eta_sec - margin_sec:
+        if my_sec[speed] <= bus_eta_sec - margin_sec - extra:
             return speed
+    if in_last_section:
+        return "tight" if my_sec["sprint"] <= bus_eta_sec else "unlikely"
     return "miss"
 
 
-def message(answer: str, next_bus_sec: float | None = None) -> str:
-    """알려 줄 짧은 말을 만든다. 걸어도 되는 경우가 아니면 다음 버스까지의 시간을 붙인다.
+def _in_minutes(seconds) -> str | None:
+    """남은 시간을 "곧" 또는 "N분 뒤에"로 말한다. 모르면(없거나 수가 아니거나 음수이면) None."""
+    if not _is_number(seconds) or seconds < 0:
+        return None
+    minutes = int(seconds // 60)
+    return "곧" if minutes < 1 else f"{minutes}분 뒤에"
 
-    다음 버스를 모르면(없거나 수가 아니거나 음수이면) 답만 말한다.
+
+def message(answer: str, next_bus_sec: float | None = None, bus_eta_sec: float | None = None) -> str:
+    """알려 줄 짧은 말을 만든다. 답 뒤에 버스가 언제 오는지를 한 마디 붙인다.
+
+        걸어도 된다                  탈 버스가 언제 오는지 (bus_eta_sec). "걸어도 됩니다. 버스는 20분 뒤에 옵니다."
+        뛰어야 한다 · 빠듯하다 · 타기 어렵다 · 못 탄다   그다음 버스가 언제 오는지 (next_bus_sec). "뛰면 탑니다. 다음 버스는 9분 뒤에 옵니다."
+
+    걸어도 될 때 탈 버스의 시간을 말하는 까닭: "걸어도 됩니다"만 들으면 버스가 1분 뒤인지 20분 뒤인지 알 수 없다.
+    뛰어야 할 때 다음 버스를 말하는 까닭: 뛸지, 다음 버스를 기다릴지를 고를 수 있게 하려는 것이다.
+    붙일 시간을 모르면 답만 말한다.
     """
     text = ANSWERS[answer] + "."
-    if answer == "walk" or not _is_number(next_bus_sec) or next_bus_sec < 0:
-        return text
-    minutes = int(next_bus_sec // 60)
-    if minutes < 1:
-        return f"{text} 다음 버스는 곧 옵니다."
-    return f"{text} 다음 버스는 {minutes}분 뒤입니다."
+    if answer == "walk":
+        when = _in_minutes(bus_eta_sec)
+        return text if when is None else f"{text} 버스는 {when} 옵니다."
+    when = _in_minutes(next_bus_sec)
+    return text if when is None else f"{text} 다음 버스는 {when} 옵니다."

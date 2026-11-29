@@ -12,7 +12,6 @@ from walkroute import (
     parse_tmap_route,
     crosswalks_with_signals,
     intersections_on_route,
-    realtime_targets,
 )
 
 
@@ -188,29 +187,6 @@ def test_crosswalks_on_route_tells_no_signal_from_unknown():
     assert crosswalks_on_route(route, [blank]) == ([], 1)
 
 
-# ---------------------------------------------------------------- 실시간 신호를 받을 횡단보도
-def test_realtime_targets_picks_long_red_only(monkeypatch):
-    import runornot
-
-    route = parse_tmap_route(ROUTE)
-    # 사당로 22는 빨강 34초다. 기준(60초)보다 짧아서 실시간을 받지 않는다.
-    assert realtime_targets(route, [SIGNAL, NO_SIGNAL, FAR]) == []
-    # 같은 자리가 빨강 100초라면 받는다.
-    long_red = SIGNAL._replace(red_sec=100)
-    assert realtime_targets(route, [long_red, NO_SIGNAL]) == [long_red]
-    # 기준을 따로 주거나 설정값을 바꾸면 그 값을 따른다.
-    assert realtime_targets(route, [SIGNAL], min_red_sec=30) == [SIGNAL]
-    monkeypatch.setattr(runornot, "REALTIME_RED_SEC", 30)
-    assert realtime_targets(route, [SIGNAL]) == [SIGNAL]
-
-
-def test_realtime_targets_lists_each_crosswalk_once():
-    # 같은 횡단보도를 두 번 지나는 길이어도 한 번만 받는다.
-    twice = {"features": ROUTE["features"] + [line(15, [(37.49519, 126.95690), (37.49537, 126.95690)], 20, facility="15")]}
-    long_red = SIGNAL._replace(red_sec=100)
-    assert realtime_targets(parse_tmap_route(twice), [long_red]) == [long_red]
-
-
 # ---------------------------------------------------------------- 실시간 신호와 재 둔 모양으로 잇기
 # 지어낸 신호 교차로. 위 ROUTE의 횡단보도(37.49537~37.49519, 126.95690)에서 서쪽으로 약 19 m에 가운데가 있다.
 # 그래서 이 횡단보도는 교차로의 동쪽 갈래에 있고, 신호 이름은 "남"(st)이다.
@@ -280,13 +256,12 @@ def test_crosswalks_with_signals_falls_back_to_the_data_file():
     received = {"2589": (DEPARTED - 1, row)}
     expected = crosswalks_on_route(route, [SIGNAL, NO_SIGNAL])   # 횡단보도 자료만으로 만든 것 (실시간 신호 없음)
 
-    # 재 둔 모양이 없다 / 다른 시간대에 잰 모양뿐이다 / 신호를 받지 못했다 / 멈춘 자료다 → 자료의 값으로 계산한다.
+    # 재 둔 모양이 없다 / 다른 시간대에 잰 모양뿐이다 → 횡단보도 자료의 값으로 계산한다.
     night = {}
     put_pattern(night, "2589", "st", TWO_REDS, DEPARTED - 13 * 3600)   # 토요일 밤에 잰 것
     put_pattern(night, "2589", "nt", TWO_REDS, DEPARTED - 13 * 3600)
-    stale = {"2589": (DEPARTED, tdata_row(DEPARTED - 300, nt=("stop-And-Remain", 500), st=("stop-And-Remain", 500)))}
-    for store, got in (({}, received), (night, received), (measured(), {}), (measured(), stale)):
-        assert crosswalks_with_signals(route, [SIGNAL, NO_SIGNAL], [GATE], store, got, DEPARTED) == expected
+    for store in ({}, night):
+        assert crosswalks_with_signals(route, [SIGNAL, NO_SIGNAL], [GATE], store, received, DEPARTED) == expected
 
     # 받은 값이 재 둔 모양으로는 있을 수 없다("빨강, 80초 남음"인데 빨강은 62초까지) → 모양이 바뀐 것이다. 쓰지 않는다.
     changed = {"2589": (DEPARTED - 1, tdata_row(DEPARTED - 4, nt=("stop-And-Remain", 800), st=("stop-And-Remain", 800)))}
@@ -302,3 +277,65 @@ def test_crosswalks_with_signals_counts_what_it_cannot_know():
     assert crosswalks_with_signals(route, [NO_SIGNAL], [], {}, {}, DEPARTED) == ([], 0)
     # 신호 교차로도 없고 자료에도 없다 → 신호를 알 수 없다.
     assert crosswalks_with_signals(route, [], [], {}, {}, DEPARTED) == ([], 1)
+
+
+def test_crosswalks_with_signals_uses_the_stored_pattern_as_a_range_without_a_live_signal():
+    route = parse_tmap_route(ROUTE)
+    stale = {"2589": (DEPARTED, tdata_row(DEPARTED - 300, nt=("stop-And-Remain", 500), st=("stop-And-Remain", 500)))}
+    changing = {"2589": (DEPARTED, tdata_row(DEPARTED - 3, nt=("stop-And-Remain", 5), st=("stop-And-Remain", 5)))}
+    # 신호를 받지 못했다 / 멈춘 자료다 / 색이 바뀌는 순간이라 버려졌다 → 실시간 값은 없지만 재 둔 모양은 있다.
+    # 횡단보도 자료의 "빨강 34초"가 아니라, 재 둔 모양의 가장 긴 빨강(62초)까지 기다릴 수 있다고 본다.
+    for got in ({}, stale, changing):
+        crosswalks, unknown = crosswalks_with_signals(route, [SIGNAL, NO_SIGNAL], [GATE], measured(), got, DEPARTED)
+        assert unknown == 0
+        c = crosswalks[0]
+        assert (c.signal, c.pattern, c.red_sec, c.length_m) == (None, TWO_REDS, 62.0, 20)
+        low, high = time_to_stop(route.flat_m, 1.2, crosswalks=crosswalks)
+        assert low == pytest.approx(190 / 1.2)
+        assert high == pytest.approx(190 / 1.2 + 62 + 20 / 2.2)
+    # 횡단보도 자료가 없어도 재 둔 모양이 있으면 "모른다"가 아니다.
+    assert crosswalks_with_signals(route, [], [GATE], measured(), {}, DEPARTED)[1] == 0
+
+
+def test_crosswalks_with_signals_picks_the_stored_pattern_of_my_direction():
+    route = parse_tmap_route(ROUTE)
+    store = {}
+    put_pattern(store, "2589", "nt", ((29.0, 111.0),), DEPARTED - 3600)
+    put_pattern(store, "2589", "st", ((31.0, 109.0),), DEPARTED - 3600)
+    put_pattern(store, "2589", "wt", ((25.0, 78.0), (25.0, 12.0)), DEPARTED - 3600)
+    # 실시간 값이 없어도 어느 방향인지는 건너는 자리로 안다. 동쪽 갈래의 횡단보도 → "남"의 모양.
+    crosswalks, _ = crosswalks_with_signals(route, [], [GATE], store, {}, DEPARTED)
+    assert crosswalks[0].pattern == ((31.0, 109.0),)
+    # 방향을 알 수 없는 횡단보도(교차로 가운데에 있고 걷는 방향과 나란한 이름이 없다)는 빨강이 가장 긴 모양을 쓴다.
+    centered = Intersection("2589", "가운데", 37.49528, 126.95690)
+    only_west = {}
+    put_pattern(only_west, "2589", "wt", ((25.0, 78.0), (25.0, 12.0)), DEPARTED - 3600)
+    put_pattern(only_west, "2589", "et", ((36.0, 144.0),), DEPARTED - 3600)
+    crosswalks, _ = crosswalks_with_signals(route, [], [centered], only_west, {}, DEPARTED)
+    assert crosswalks[0].pattern == ((36.0, 144.0),)
+
+
+def test_crosswalks_with_signals_does_not_borrow_another_directions_signal():
+    route = parse_tmap_route(ROUTE)
+    store = {}
+    put_pattern(store, "2589", "nt", ((29.0, 111.0),), DEPARTED - 3600)
+    put_pattern(store, "2589", "st", ((31.0, 109.0),), DEPARTED - 3600)
+    # 내가 건널 방향("남")의 값은 0.5초 남아 버려지고, 다른 방향("북")의 값만 남았다.
+    # 북의 신호로 계산하면 틀린 답이 된다. 실시간 값 없이, 남의 재 둔 모양으로 범위를 잡는다.
+    row = tdata_row(DEPARTED - 3, nt=("stop-And-Remain", 950), st=("stop-And-Remain", 5))
+    crosswalks, _ = crosswalks_with_signals(route, [], [GATE], store, {"2589": (DEPARTED, row)}, DEPARTED)
+    assert crosswalks[0].signal is None
+    assert crosswalks[0].pattern == ((31.0, 109.0),)
+
+
+@pytest.mark.parametrize("data", [
+    {"features": [{"geometry": "글자", "properties": {}}]},
+    {"features": [{"geometry": {"type": "LineString", "coordinates": [[127.0, 37.5]]}, "properties": "글자"}]},
+    {"features": [{"geometry": {"type": "LineString", "coordinates": 5}, "properties": {"index": 1, "distance": 5, "facilityType": "15"}}]},
+    {"features": [{"geometry": {"type": "LineString", "coordinates": [{"a": 1}, None, "xy"]}, "properties": {"index": 1, "distance": 5, "facilityType": "15"}}]},
+    {"features": [{"geometry": {"type": "LineString", "coordinates": None}, "properties": {"index": "하나", "distance": None, "facilityType": None}}]},
+])
+def test_parse_never_raises_on_odd_shapes(data):
+    # 바깥에서 온 응답이 어떤 모양이어도 오류를 내지 않는다. 읽을 수 있는 만큼만 읽는다.
+    route = parse_tmap_route(data)
+    assert route is None or route.total_m >= 0

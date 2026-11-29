@@ -4,7 +4,9 @@ from runornot import Signal
 from signals import (
     Intersection,
     crossing_direction,
+    any_dropped,
     measure_pattern,
+    names_for_crossing,
     nearest_intersection,
     parse_pedestrian,
     patterns_by_direction,
@@ -293,3 +295,38 @@ def test_patterns_by_direction_measures_each_name_separately():
     stale = [(NOW + 1000 + i * 5, r) for i, (_, r) in enumerate(received)]
     assert patterns_by_direction(stale) == {}
     assert patterns_by_direction([]) == {}
+
+
+# ---------------------------------------------------------------- 버려진 방향이 있을 때
+def test_pick_does_not_use_another_direction_when_mine_was_dropped():
+    # 동쪽 갈래의 횡단보도(이름은 "남")를 건넌다. 남의 값은 0.5초 남아 버려지고 북의 값만 남았다.
+    # 남은 값이 하나뿐이라고 "신호가 하나인 교차로"로 보면 북의 신호를 쓰게 된다. 그러지 않는다.
+    data = different(nt=("stop-And-Remain", 400), st=("stop-And-Remain", 5))
+    assert pick_for_crossing(data, NOW, *CENTER, crossing(25, 0, "ns")) is None
+    assert signal_for_crossing(data, NOW, *CENTER, crossing(25, 0, "ns")) is None
+    assert parse_pedestrian(data, NOW) is None
+    assert any_dropped(data, NOW) is True
+    # 버려진 것이 내 방향이 아니면(서쪽 갈래 → "북") 그대로 쓴다.
+    assert pick_for_crossing(data, NOW, *CENTER, crossing(-25, 0, "ns"))[0] == "nt"
+    # 둘 다 쓸 수 있으면 버려진 것이 없다.
+    fine = different(nt=("stop-And-Remain", 400), st=("stop-And-Remain", 300))
+    assert any_dropped(fine, NOW) is False
+    assert pick_for_crossing(fine, NOW, *CENTER, crossing(25, 0, "ns"))[0] == "st"
+
+
+def test_single_signal_intersection_dropped_together():
+    # 신호가 하나인 교차로는 색이 바뀔 때 모든 방향이 함께 버려진다. 고를 것이 없다.
+    assert pick_for_crossing(row("stop-And-Remain", 5), NOW, *CENTER, crossing(17, -5, "ns")) is None
+    assert any_dropped(row("stop-And-Remain", 5), NOW) is True
+    assert any_dropped(row("stop-And-Remain", 575), NOW) is False
+
+
+def test_names_for_crossing_without_live_values():
+    # 실시간 값이 없어도, 재 둔 방향 이름들 가운데 이 횡단보도의 것을 고를 수 있다.
+    assert names_for_crossing(["nt", "st", "wt"], *CENTER, crossing(25, 0, "ns")) == ["st"]
+    assert names_for_crossing(["nt", "st", "wt"], *CENTER, crossing(0, -25, "ew")) == ["wt"]
+    assert names_for_crossing(["nt", "st"], *CENTER, crossing(0, -25, "ew")) == []     # 맞는 이름이 없다
+    assert names_for_crossing([], *CENTER, crossing(25, 0, "ns")) == []
+    assert names_for_crossing(["nt", "이상한이름"], *CENTER, crossing(-25, 0, "ns")) == ["nt"]
+    # 교차로 가운데의 횡단보도는 걷는 방향의 양쪽이 다 나올 수 있다.
+    assert sorted(names_for_crossing(["nt", "st", "wt"], *CENTER, crossing(1, 0, "ns"))) == ["nt", "st"]

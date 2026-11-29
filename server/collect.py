@@ -67,7 +67,7 @@ def main() -> None:
     url = f"{args.base}/api/buses/{args.route_id}"
     minutes = args.count * args.interval / 60
     print(f"{url} 을 {args.interval:g}초 간격으로 {args.count}번 부른다. (약 {minutes:.0f}분)")
-    print(f"서울시 API는 최대 {args.count}번 호출된다.")
+    print(f"서울시 API는 최대 {args.count}번 호출된다. (서버를 켜고 처음이면 노선 경로를 받느라 한 번 더)")
     if args.save:
         print(f"받은 응답을 {args.save} 에 덧붙인다.")
 

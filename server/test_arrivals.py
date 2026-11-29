@@ -88,7 +88,7 @@ def test_bus_times_feeds_the_verdict():
     # 그대로 판정과 알리는 말에 들어간다.
     answer = decide(this_bus, {"walk": 500, "run": 300, "sprint": 200}, margin_sec=30)
     assert answer == "run"
-    assert message(answer, next_bus) == "뛰면 탑니다. 다음 버스는 17분 뒤입니다."
+    assert message(answer, next_bus, this_bus) == "뛰면 탑니다. 다음 버스는 17분 뒤에 옵니다."
 
 
 def test_bus_times_tells_unknown_apart():
@@ -101,3 +101,25 @@ def test_bus_times_tells_unknown_apart():
     # 버스가 오는 시간을 모르는 채로 판정을 시키면 "못 탑니다"가 아니라 오류가 난다.
     with pytest.raises(ValueError):
         decide(None, {"walk": 500, "run": 300, "sprint": 200})
+
+
+def test_coming_buses_gives_the_vehicles_in_order():
+    from arrivals import coming_buses
+
+    buses = coming_buses([stop_row()], "119000076", 51)
+    assert [b.veh_id for b in buses] == ["111033035", "111033543"]
+    assert coming_buses([stop_row()], "999", 51) == []
+
+
+def test_in_last_section_reads_the_message():
+    from arrivals import coming_buses
+
+    def first(message):
+        return coming_buses([stop_row(arrmsg1=message)], "119000076", 51)[0]
+
+    # 버스가 내 정류소의 바로 앞 구간에 들어왔는지는 안내의 말로 안다.
+    assert first("곧 도착").in_last_section is True
+    assert first("2분49초후[0번째 전]").in_last_section is True
+    assert first("3분4초후[1번째 전]").in_last_section is False
+    assert first("7분50초후[3번째 전]").in_last_section is False
+    assert first("알 수 없는 안내").in_last_section is False

@@ -2,7 +2,8 @@
 
     find_stop_item()    응답에서 내 정류소의 줄을 찾는다
     parse_arrivals()    그 줄에서 이번 버스와 다음 버스의 도착 예측을 읽는다
-    bus_times()         위 둘을 이어, (이번 버스가 오는 시간, 다음 버스가 오는 시간)을 돌려준다
+    coming_buses()      위 둘을 이어, 내 정류소에 오고 있는 버스들을 가까운 순서로 돌려준다
+    bus_times()         그 가운데 시간만. (이번 버스가 오는 시간, 다음 버스가 오는 시간)
 
 이 파일은 계산만 한다. 서울시 API를 부르는 코드는 여기에 없다.
 
@@ -36,6 +37,18 @@ class Arrival(NamedTuple):
     stops_away: int | None  # 몇 정거장 앞에 있는가. 안내에 없으면 None
     message: str            # 서울시가 준 안내 그대로
     is_last: bool           # 막차인가
+
+    @property
+    def in_last_section(self) -> bool:
+        """버스가 내 정류소의 바로 앞 구간(앞 정류소와 내 정류소 사이)에 들어와 있는가.
+
+        안내가 "곧 도착"이거나 "[0번째 전]"이면 그렇다고 본다.
+        753번의 기록(2026-11-29, 4,438줄)에서 버스 위치 응답의 구간 번호(sectOrd == 내 순번 − 1)와 견줬다.
+            둘 다 그렇다 543 · 안내만 그렇다 22 · 위치만 그렇다 4 · 둘 다 아니다 3,869
+        안내만 그런 22줄에는 버스가 이미 정류소에 닿은 경우가 들어 있다.
+        응답의 sectOrd1은 이 일에 쓰지 않는다. 버스 위치 응답의 sectOrd보다 1이 큰 값이라 헷갈린다.
+        """
+        return self.stops_away == 0 or self.message.startswith("곧 도착")
 
 
 def _number(value) -> float | None:
@@ -78,6 +91,7 @@ def parse_arrivals(item: dict, now: float | None = None, max_age_sec: float | No
         차량 ID가 없거나 "0"이다             버스가 없다
         남은 시간이 수가 아니다
     now를 줬는데 값이 MAX_ARRIVAL_AGE_SEC보다 오래됐으면 전부 버린다. 멈춘 자료다.
+    만들어진 시각(mkTm)이 없거나 읽을 수 없으면 얼마나 묵었는지 알 수 없다. 그때는 빼지 않고 그대로 쓴다.
     """
     if max_age_sec is None:
         max_age_sec = MAX_ARRIVAL_AGE_SEC
@@ -111,6 +125,12 @@ def parse_arrivals(item: dict, now: float | None = None, max_age_sec: float | No
     return sorted(arrivals, key=lambda a: a.eta_sec)
 
 
+def coming_buses(items: list[dict], stop_id: str, seq: int | None = None, now: float | None = None) -> list[Arrival]:
+    """내 정류소에 오고 있는 버스들을 가까운 순서로 돌려준다. 0대, 1대 또는 2대다."""
+    item = find_stop_item(items, stop_id, seq)
+    return parse_arrivals(item, now) if item is not None else []
+
+
 def bus_times(
     items: list[dict], stop_id: str, seq: int | None = None, now: float | None = None
 ) -> tuple[float | None, float | None]:
@@ -119,8 +139,7 @@ def bus_times(
     앞의 값은 runornot.decide()의 bus_eta_sec에, 뒤의 값은 runornot.message()의 next_bus_sec에 넣는다.
     이번 버스가 None이면 판정할 수 없다. "못 탑니다"가 아니라 "지금은 알 수 없다"고 알려야 한다.
     """
-    item = find_stop_item(items, stop_id, seq)
-    arrivals = parse_arrivals(item, now) if item is not None else []
+    arrivals = coming_buses(items, stop_id, seq, now)
     first = arrivals[0].eta_sec if arrivals else None
     second = arrivals[1].eta_sec if len(arrivals) > 1 else None
     return first, second

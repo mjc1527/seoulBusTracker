@@ -9,6 +9,7 @@
 틀린 모양으로 계산하는 것보다 "모른다"로 두고 범위로 계산하는 편이 안전하기 때문이다.
 
     time_band()        어떤 시각이 어느 시간대인가
+    patterns_at()      그 교차로에 대해, 그 시각의 시간대에 재 둔 모양 전부
     put_pattern()      잰 모양을 넣는다
     get_pattern()      그 시각의 시간대에 잰 모양을 꺼낸다. 없으면 None
     contradicts()      지금 받은 신호가 그 모양과 어긋나는가
@@ -17,6 +18,7 @@
 파일은 저장소에 넣지 않는다. T Data의 이용 조건을 아직 확인하지 않았고, 재는 때마다 바뀌는 값이기 때문이다.
 """
 import json
+import math
 import os
 from datetime import datetime, timedelta, timezone
 
@@ -50,13 +52,8 @@ def put_pattern(store: dict, itst_id: str, code: str, pattern: Pattern, measured
     band[code] = {"pattern": [[float(g), float(r)] for g, r in pattern], "measured_at": float(measured_at)}
 
 
-def get_pattern(store: dict, itst_id: str, code: str, at: float) -> Pattern | None:
-    """그 교차로의 그 방향 이름에 대해, 시각 at과 같은 시간대에 잰 모양을 꺼낸다. 없으면 None.
-
-    다른 시간대에 잰 모양은 돌려주지 않는다. 잰 지 MAX_PATTERN_AGE_DAYS 넘은 것도 돌려주지 않는다.
-    파일의 값이 이상하면(숫자가 아니거나 초록이 0 이하) 없는 것으로 본다.
-    """
-    entry = store.get(str(itst_id), {}).get(time_band(at), {}).get(code)
+def _read_entry(entry, at: float) -> Pattern | None:
+    """파일의 한 칸을 모양으로 읽는다. 값이 이상하거나 너무 오래됐으면 None."""
     if not isinstance(entry, dict):
         return None
     try:
@@ -64,18 +61,43 @@ def get_pattern(store: dict, itst_id: str, code: str, at: float) -> Pattern | No
         pattern = tuple((float(g), float(r)) for g, r in entry["pattern"])
     except (KeyError, TypeError, ValueError):
         return None
-    if not pattern or any(g <= 0 or r < 0 for g, r in pattern):
+    numbers = [measured_at] + [x for pair in pattern for x in pair]
+    if not pattern or not all(math.isfinite(x) for x in numbers) or any(g <= 0 or r < 0 for g, r in pattern):
         return None
     if at - measured_at > MAX_PATTERN_AGE_DAYS * 86400:
         return None
     return pattern
 
 
+def patterns_at(store: dict, itst_id: str, at: float) -> dict[str, Pattern]:
+    """그 교차로에 대해, 시각 at과 같은 시간대에 재 둔 모양을 방향 이름마다 돌려준다. 없으면 빈 것.
+
+    다른 시간대에 잰 모양은 돌려주지 않는다. 잰 지 MAX_PATTERN_AGE_DAYS 넘은 것도 돌려주지 않는다.
+    파일의 값이 이상하면(수가 아니거나, 초록이 0 이하이거나, 모양이 다르면) 없는 것으로 본다.
+    """
+    by_band = store.get(str(itst_id)) if isinstance(store, dict) else None
+    by_code = by_band.get(time_band(at)) if isinstance(by_band, dict) else None
+    if not isinstance(by_code, dict):
+        return {}
+    result = {}
+    for code, entry in by_code.items():
+        pattern = _read_entry(entry, at)
+        if pattern is not None:
+            result[code] = pattern
+    return result
+
+
+def get_pattern(store: dict, itst_id: str, code: str, at: float) -> Pattern | None:
+    """그 교차로의 그 방향 이름에 대해, 시각 at과 같은 시간대에 잰 모양을 꺼낸다. 없으면 None. (patterns_at의 설명)"""
+    return patterns_at(store, itst_id, at).get(code)
+
+
 def contradicts(signal: Signal, pattern: Pattern) -> bool:
     """지금 받은 신호가 그 모양으로는 있을 수 없는 값인가.
 
     남은 시간이 그 색의 어느 구간보다도 길면 모양이 바뀐 것이다. (빨강이 95초까지인 모양인데 "빨강, 103초 남음")
-    SIGNAL_TOLERANCE_SEC만큼은 봐준다. 어긋나면 그 모양을 쓰지 말고 범위로 계산하고, 다시 잰다.
+    SIGNAL_TOLERANCE_SEC만큼은 봐준다. 어긋나면 그 모양을 쓰지 않는다. 서버는 그때 경고를 로그에 남기고
+    횡단보도 자료로 계산한다. 다시 재는 것은 사람이 measure_signals.py로 한다.
     어긋나지 않는다고 모양이 맞다는 뜻은 아니다. 대부분의 값은 모양이 조금 바뀌어도 어긋나 보이지 않는다.
     """
     longest = max(g if signal.is_green else r for g, r in pattern)

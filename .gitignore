@@ -7,3 +7,5 @@ bus_log.db
 node_modules/
 dist/
 signal_patterns.json
+signal_intersections.csv
+signal_intersections.csv.next

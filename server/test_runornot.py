@@ -5,8 +5,6 @@ from runornot import (
     Crosswalk,
     Signal,
     decide,
-    eta_one_stop_away,
-    exclude_reason,
     find_stop,
     manhattan_m,
     message,
@@ -64,52 +62,6 @@ def test_parse_stops_skips_broken_rows_and_keeps_the_rest():
     ]
     assert [s.seq for s in parse_stops(ITEMS + broken)] == [51, 52, 53]
     assert parse_stops([]) == []
-
-
-# ---------------------------------------------------------------- 3·4. 버스 쪽
-def test_exclude_reason_does_not_trust_a_strange_age():
-    # 나이가 글자이거나 수가 아니면 모르는 것으로 보고 쓰지 않는다.
-    assert exclude_reason({"isRunning": True, "dataAgeSec": "16"}) == "위치가 오래됐다"
-    assert exclude_reason({"isRunning": True, "dataAgeSec": float("nan")}) == "위치가 오래됐다"
-    # 기준을 따로 주면 그 값을 쓴다.
-    assert exclude_reason({"isRunning": True, "dataAgeSec": 16}, max_age_sec=10) == "위치가 오래됐다"
-
-
-def test_eta_one_stop_away_handles_strange_values():
-    stop = find_stop(parse_stops(ITEMS), "119000076")
-    # 나이가 음수(시계가 어긋남)이면 0으로 본다. 버스를 더 멀리 보내지 않는다.
-    assert eta_one_stop_away(stop.lat + 0.002, stop.lng, stop, -5) == pytest.approx(22.2, abs=0.2)
-    # 좌표나 나이를 모르면 계산하지 않는다.
-    assert eta_one_stop_away(None, stop.lng, stop, 0) is None
-    assert eta_one_stop_away(stop.lat, stop.lng, stop, None) is None
-
-
-def test_exclude_reason():
-    assert exclude_reason({"isRunning": True, "dataAgeSec": 16}) is None
-    assert exclude_reason({"isRunning": False, "dataAgeSec": 16}) == "운행 중이 아니다"
-    assert exclude_reason({"isRunning": True, "dataAgeSec": 61}) == "위치가 오래됐다"
-    assert exclude_reason({"isRunning": True}) == "위치가 오래됐다"  # 나이를 모르면 쓰지 않는다
-
-
-def test_eta_one_stop_away_divides_distance_by_speed():
-    # 정류소에서 북쪽으로 0.002도(약 222 m) 떨어진 버스, 구간 속도 36 km/h = 10 m/s → 약 22초
-    stop = find_stop(parse_stops(ITEMS), "119000076")
-    eta = eta_one_stop_away(stop.lat + 0.002, stop.lng, stop, data_age_sec=0)
-    assert eta == pytest.approx(22.2, abs=0.2)
-
-
-def test_eta_one_stop_away_subtracts_data_age_and_stops_at_zero():
-    stop = find_stop(parse_stops(ITEMS), "119000076")
-    # 위치가 10초 전의 것이면 그만큼 덜 남았다.
-    assert eta_one_stop_away(stop.lat + 0.002, stop.lng, stop, 10) == pytest.approx(12.2, abs=0.2)
-    # 남은 시간보다 오래된 위치면 이미 도착한 것으로 보고 0이다. 음수가 되지 않는다.
-    assert eta_one_stop_away(stop.lat + 0.002, stop.lng, stop, 40) == 0
-
-
-def test_eta_one_stop_away_needs_a_speed():
-    # 구간 속도가 0이면 나눌 수 없다.
-    stop = find_stop(parse_stops(ITEMS), "119000076")._replace(speed_kmh=0)
-    assert eta_one_stop_away(stop.lat + 0.002, stop.lng, stop, 0) is None
 
 
 # ---------------------------------------------------------------- 7·8. 걷는 쪽
@@ -344,8 +296,8 @@ def test_settings_are_read_when_called(monkeypatch):
     assert times_by_speed(240, crosswalks=[crosswalk])["walk"] == pytest.approx(225)
     monkeypatch.setattr(runornot, "MARGIN_SEC", 0)
     assert decide(300, {"walk": 300, "run": 160, "sprint": 100}) == "walk"
-    monkeypatch.setattr(runornot, "MAX_DATA_AGE_SEC", 10)
-    assert exclude_reason({"isRunning": True, "dataAgeSec": 16}) == "위치가 오래됐다"
+    monkeypatch.setattr(runornot, "LAST_SECTION_EXTRA_SEC", 0)
+    assert decide(300, {"walk": 300, "run": 160, "sprint": 100}, in_last_section=True) == "walk"
 
 
 def test_pick_time_chooses_one_value_from_the_range():
@@ -387,6 +339,16 @@ def test_decide_refuses_when_bus_time_is_unknown():
             decide(unknown, MY_SEC)
 
 
+def test_message_tells_when_the_bus_comes_if_walking_is_enough():
+    # "걸어도 됩니다"만 들으면 버스가 1분 뒤인지 20분 뒤인지 알 수 없다. 탈 버스가 언제 오는지를 붙인다.
+    assert message("walk", next_bus_sec=2400, bus_eta_sec=1186) == "걸어도 됩니다. 버스는 19분 뒤에 옵니다."
+    assert message("walk", bus_eta_sec=45) == "걸어도 됩니다. 버스는 곧 옵니다."
+    assert message("walk", next_bus_sec=540) == "걸어도 됩니다."            # 탈 버스의 시간을 모르면 답만 말한다
+    assert message("walk", bus_eta_sec=float("nan")) == "걸어도 됩니다."
+    # 뛰어야 하거나 못 탈 때는 탈 버스가 아니라 그다음 버스를 말한다.
+    assert message("run", next_bus_sec=540, bus_eta_sec=100) == "뛰면 탑니다. 다음 버스는 9분 뒤에 옵니다."
+
+
 def test_message_ignores_a_strange_next_bus_time():
     assert message("run", -30) == "뛰면 탑니다."
     assert message("run", float("nan")) == "뛰면 탑니다."
@@ -394,7 +356,29 @@ def test_message_ignores_a_strange_next_bus_time():
 
 def test_message_adds_next_bus_except_when_walking():
     assert message("walk", 540) == "걸어도 됩니다."
-    assert message("run", 540) == "뛰면 탑니다. 다음 버스는 9분 뒤입니다."
-    assert message("sprint", 599) == "전속력으로 뛰어야 합니다. 다음 버스는 9분 뒤입니다."
+    assert message("run", 540) == "뛰면 탑니다. 다음 버스는 9분 뒤에 옵니다."
+    assert message("sprint", 599) == "전속력으로 뛰어야 합니다. 다음 버스는 9분 뒤에 옵니다."
     assert message("miss", 45) == "못 탑니다. 다음 버스는 곧 옵니다."
     assert message("miss") == "못 탑니다."  # 다음 버스를 모르면 답만 말한다
+
+
+def test_decide_is_careful_both_ways_when_the_bus_is_in_the_last_section():
+    my_sec = {"walk": 120, "run": 70, "sprint": 45}
+    # 버스가 내 정류소의 바로 앞 구간에 있으면 "탈 수 있다"에 여유를 30초 더 둔다. (여유 30 + 30 = 60초)
+    assert decide(180, my_sec) == "walk"
+    assert decide(180, my_sec, in_last_section=True) == "walk"      # 120 <= 180 − 60
+    assert decide(179, my_sec, in_last_section=True) == "run"       # 걷기는 1초 모자란다
+    assert decide(130, my_sec, in_last_section=True) == "run"       # 70 <= 130 − 60
+    assert decide(105, my_sec, in_last_section=True) == "sprint"    # 45 <= 105 − 60
+    # 그보다 빠듯해도 전속력으로 버스보다 먼저 닿으면 "못 탑니다"가 아니라 "빠듯하다"고 한다.
+    assert decide(104, my_sec, in_last_section=True) == "tight"
+    assert decide(45, my_sec, in_last_section=True) == "tight"
+    assert message("tight", next_bus_sec=540) == "빠듯합니다. 전속력으로 뛰면 탈 수도 있습니다. 다음 버스는 9분 뒤에 옵니다."
+    assert message("tight") == "빠듯합니다. 전속력으로 뛰면 탈 수도 있습니다."
+    # 전속력으로도 버스보다 늦으면 "타기 어렵습니다". 바로 앞 구간에서는 "못 탑니다"라고 단정하지 않는다.
+    assert decide(44, my_sec, in_last_section=True) == "unlikely"
+    assert decide(0, my_sec, in_last_section=True) == "unlikely"
+    assert message("unlikely", next_bus_sec=540) == "타기 어렵습니다. 다음 버스는 9분 뒤에 옵니다."
+    # 버스가 더 멀리 있으면 예전과 같다. "tight"와 "unlikely"는 나오지 않는다.
+    assert decide(75, my_sec) == "sprint"
+    assert decide(74, my_sec) == "miss"

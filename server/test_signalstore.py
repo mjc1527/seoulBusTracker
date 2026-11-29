@@ -3,7 +3,7 @@ from datetime import datetime
 import pytest
 
 from runornot import Signal
-from signalstore import KST, contradicts, get_pattern, load_store, put_pattern, save_store, time_band
+from signalstore import KST, contradicts, get_pattern, load_store, patterns_at, put_pattern, save_store, time_band
 
 
 def at(year, month, day, hour, minute=0):
@@ -94,3 +94,26 @@ def test_load_store_rejects_a_broken_file(tmp_path):
     path.write_text("[1, 2, 3]", encoding="utf-8")
     with pytest.raises(ValueError):
         load_store(str(path))
+
+
+def test_patterns_at_gives_every_direction_of_the_band():
+    store = {}
+    put_pattern(store, "3082", "nt", ((29.0, 111.0),), SUN_NOON)
+    put_pattern(store, "3082", "st", ((31.0, 109.0),), SUN_NOON)
+    put_pattern(store, "3082", "wt", ((25.0, 78.0), (25.0, 12.0)), SAT_NIGHT)
+    assert patterns_at(store, "3082", SUN_NOON) == {"nt": ((29.0, 111.0),), "st": ((31.0, 109.0),)}
+    assert patterns_at(store, "3082", SAT_NIGHT) == {"wt": ((25.0, 78.0), (25.0, 12.0))}
+    assert patterns_at(store, "9999", SUN_NOON) == {}
+
+
+def test_store_with_odd_shapes_is_treated_as_empty():
+    # 손으로 고치다 모양이 달라진 파일을 읽어도 오류가 나지 않는다.
+    for broken in ({"2589": "글자"}, {"2589": {"주말 낮": "글자"}}, {"2589": {"주말 낮": ["nt"]}}, {"2589": None}, [], None):
+        assert patterns_at(broken, "2589", SUN_NOON) == {}
+        assert get_pattern(broken, "2589", "nt", SUN_NOON) is None
+    # 수가 아닌 값(NaN, 무한대)이 든 모양은 없는 것으로 본다. 계산에 들어가면 오류가 난다.
+    for bad in ([[float("nan"), 60]], [[22, float("inf")]]):
+        store = {"2589": {"주말 낮": {"nt": {"pattern": bad, "measured_at": SUN_NOON}}}}
+        assert get_pattern(store, "2589", "nt", SUN_NOON) is None
+    nan_time = {"2589": {"주말 낮": {"nt": {"pattern": [[22, 60]], "measured_at": float("nan")}}}}
+    assert get_pattern(nan_time, "2589", "nt", SUN_NOON) is None

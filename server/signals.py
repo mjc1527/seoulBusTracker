@@ -2,10 +2,12 @@
 
     pedestrian_readings()   응답 한 줄 → 방향마다의 보행 신호
     pick_for_crossing()     응답 한 줄 + 내가 건너는 자리 → 그 횡단보도의 (방향 이름, 보행 신호)
+    names_for_crossing()    방향 이름들 가운데 내가 건너는 횡단보도의 것 (실시간 값이 없을 때도 쓴다)
     signal_for_crossing()   위와 같되 보행 신호만
     patterns_by_direction() 여러 번 받은 응답 → 방향 이름마다의 모양
     parse_pedestrian()      응답 한 줄 → 보행 신호가 하나뿐인 교차로의 신호 한 번
     measure_pattern()       여러 번 받은 값 → 그 횡단보도의 신호가 되풀이되는 모양 (Pattern)
+    load_intersections()    신호 교차로의 목록을 파일에서 읽는다
     nearest_intersection()  어떤 좌표에서 가장 가까운 신호 교차로
 
 이 파일은 계산만 한다. T Data를 부르는 코드는 여기에 없다.
@@ -22,6 +24,7 @@
 
 제공 기관은 이 값이 실제와 다를 수 있으니 참고용이라고 밝혔다.
 """
+import csv
 import math
 from typing import NamedTuple
 
@@ -30,7 +33,7 @@ from runornot import Pattern, Signal
 
 # ---------------------------------------------------------------- 설정값
 MAX_SIGNAL_AGE_SEC = 60.0  # 만들어진 지 이보다 오래된 값은 멈춘 자료로 보고 버린다 (몇 달 전에 멈춘 교차로가 있었다)
-MIN_REMAIN_SEC = 2.0       # 남은 시간이 이보다 짧은 값은 믿지 않는다 (아래 parse_pedestrian의 설명)
+MIN_REMAIN_SEC = 2.0       # 남은 시간이 이보다 짧은 값은 믿지 않는다 (아래 pedestrian_readings의 설명)
 MAX_REMAIN_SEC = 600.0     # 남은 시간이 이보다 길면 값이 아니라 "모른다"는 표시다 (3600.1초로 오는 교차로가 있었다)
 AGREE_SEC = 1.5            # 방향마다의 남은 시간이 이 안에서 같으면 같은 신호로 본다
 MIN_OFFSET_M = 5.0         # 건너는 자리가 교차로 가운데에서 이보다 가까우면 어느 갈래인지 가릴 수 없다
@@ -67,7 +70,8 @@ def pedestrian_readings(
         남은 시간이 MAX_REMAIN_SEC보다 길다   값이 아니라 "모른다"는 표시다 (3600.1초로 왔다)
         남은 시간이 MIN_REMAIN_SEC보다 짧다   색이 바뀌는 순간에는 상태가 먼저 바뀌고 남은 시간이 뒤따라 바뀌는 것을 봤다.
                                               "빨강, 0.5초 남음"으로 왔는데 실제로는 빨강이 막 켜져 34초가 남은 경우였다.
-                                              그래서 이런 값은 버리고, 부르는 쪽이 몇 초 뒤에 다시 받게 한다.
+                                              그래서 이런 값은 버린다. 서버는 버려진 값이 하나라도 있으면 2.5초 뒤에
+                                              한 번 더 받는다. (runornot_api.usable_signal, any_dropped)
     """
     if max_age_sec is None:
         max_age_sec = MAX_SIGNAL_AGE_SEC
@@ -103,16 +107,26 @@ def _all_agree(readings: dict[str, Signal]) -> bool:
                for v in values[1:])
 
 
+def any_dropped(row: dict, now: float) -> bool:
+    """방향마다의 값 가운데, 남은 시간이 너무 짧아 버려진 것이 하나라도 있는가.
+
+    버려진 것이 내가 건널 방향일 수 있다. 그래서 서버는 이럴 때 잠깐 뒤에 다시 받는다.
+    """
+    return len(pedestrian_readings(row, now, min_remain_sec=0.0)) > len(pedestrian_readings(row, now))
+
+
 def parse_pedestrian(
     row: dict, now: float, max_age_sec: float | None = None, min_remain_sec: float | None = None
 ) -> Signal | None:
     """보행 신호가 하나뿐인 교차로의 신호를 읽는다. 방향마다 값이 다르면 None.
 
     방향이 여러 개여도 값이 모두 같으면 신호가 하나인 것이다. (숭실대정문은 북·남 두 방향이 같은 값으로 온다)
-    값이 다른 교차로는 내가 어디를 건너는지 알아야 고를 수 있다. 그때는 signal_for_crossing()을 쓴다.
+    값이 다른 교차로는 내가 어디를 건너는지 알아야 고를 수 있다. 그때는 pick_for_crossing()을 쓴다.
+    "모두 같다"는 버려진 값까지 놓고 본다. 한 방향이 버려져 하나만 남았다고 신호가 하나인 교차로가 되는 것은 아니다.
     """
     readings = pedestrian_readings(row, now, max_age_sec, min_remain_sec)
-    if not readings or not _all_agree(readings):
+    everything = pedestrian_readings(row, now, max_age_sec, 0.0)
+    if not readings or len(readings) != len(everything) or not _all_agree(everything):
         return None
     return next(iter(readings.values()))
 
@@ -180,12 +194,32 @@ def crossing_direction(
 
     여기서 돌려주는 이름은 여덟 방향 가운데 가장 가까운 것이다. 비스듬히 놓인 교차로는 실제 이름이 한 칸
     옆일 수 있다(30도쯤 돌아앉은 교차로가 "북"으로 왔다). 그래서 신호를 고를 때는 이 이름을 그대로 찾지 않고,
-    signal_for_crossing()이 실제로 온 이름들 가운데 방위각이 가장 가까운 것을 고른다.
+    pick_for_crossing()이 실제로 온 이름들 가운데 방위각이 가장 가까운 것을 고른다.
     """
     bearings = _name_bearings(center_lat, center_lng, path)
     if len(bearings) != 1:
         return None
     return min(DIRECTIONS, key=lambda code: _angle_between(DIRECTIONS[code], bearings[0]))
+
+
+def names_for_crossing(
+    codes, center_lat: float, center_lng: float, path: tuple[tuple[float, float], ...] | list
+) -> list[str]:
+    """방향 이름들(codes) 가운데 내가 건너는 횡단보도의 신호일 수 있는 것을 고른다. 없으면 빈 목록.
+
+    crossing_direction()의 규칙으로 이 횡단보도의 이름이 가리킬 방위각을 구하고, codes 가운데 방위각이
+    가장 가까운 것을 고른다. MAX_TURN_DEG 넘게 벌어지면 고르지 않는다.
+    갈래를 알 수 없는 횡단보도(교차로 가운데)는 걷는 방향의 양쪽을 다 보므로 둘이 나올 수 있다.
+    """
+    codes = [c for c in codes if c in DIRECTIONS]
+    found: list[str] = []
+    if not codes:
+        return found
+    for bearing in _name_bearings(center_lat, center_lng, path):
+        code = min(codes, key=lambda c: _angle_between(DIRECTIONS[c], bearing))
+        if _angle_between(DIRECTIONS[code], bearing) <= MAX_TURN_DEG and code not in found:
+            found.append(code)
+    return found
 
 
 def pick_for_crossing(
@@ -202,26 +236,28 @@ def pick_for_crossing(
     center는 그 신호 교차로의 가운데 좌표, path는 건너는 길의 (위도, 경도)들이다. (걷는 길에서 얻는다)
 
         방향마다의 값이 모두 같다   신호가 하나다. 그 값을 쓴다
-        값이 다르다                 이 횡단보도의 이름이 가리킬 방위각을 구해(crossing_direction()의 규칙),
-                                    실제로 온 이름들 가운데 방위각이 가장 가까운 것을 쓴다. MAX_TURN_DEG 넘게 벌어지면 쓰지 않는다
-        갈래를 알 수 없다           (교차로 가운데의 횡단보도) 걷는 방향의 양쪽을 다 찾아본다.
+        값이 다르다                 names_for_crossing()으로 이 횡단보도의 방향 이름을 고른다
+        갈래를 알 수 없다           (교차로 가운데의 횡단보도) 걷는 방향의 양쪽 이름을 다 본다.
                                     한쪽만 있거나 양쪽의 값이 같으면 그 값을 쓰고, 값이 다르면 쓰지 않는다
 
-    None이면 그 횡단보도는 실시간 신호가 없는 것으로 계산한다. (0초 ~ 가장 긴 빨강)
+    "값이 모두 같은가"와 "어느 이름인가"는 버려진 값까지 놓고 정한다. 그렇게 고른 방향의 값이 버려진 것이면
+    (색이 바뀌는 순간이라 믿을 수 없으면) None을 돌려준다. 남아 있는 다른 방향의 값을 대신 쓰지 않는다.
+
+    None이면 그 횡단보도는 실시간 신호 없이 계산한다. (walkroute.crosswalks_with_signals)
     방향 이름은 재 둔 모양을 꺼낼 때 쓴다. (signalstore.get_pattern)
     """
     readings = pedestrian_readings(row, now, max_age_sec, min_remain_sec)
+    everything = pedestrian_readings(row, now, max_age_sec, 0.0)
     if not readings:
         return None
-    if _all_agree(readings):
+    if _all_agree(everything):
         return next(iter(readings.items()))
 
-    found = {}
-    for bearing in _name_bearings(center_lat, center_lng, path):
-        code = min(readings, key=lambda c: _angle_between(DIRECTIONS[c], bearing))
-        if _angle_between(DIRECTIONS[code], bearing) <= MAX_TURN_DEG:
-            found[code] = readings[code]
-    if not found or not _all_agree(found):
+    names = names_for_crossing(everything, center_lat, center_lng, path)
+    if not names or any(name not in readings for name in names):
+        return None
+    found = {name: readings[name] for name in names}
+    if not _all_agree(found):
         return None
     return next(iter(found.items()))
 
@@ -338,3 +374,23 @@ def nearest_intersection(
         if d <= best_m:
             best, best_m = item, d
     return best
+
+
+def load_intersections(path: str) -> list[Intersection]:
+    """신호 교차로의 목록을 CSV 파일에서 읽는다. 칸 이름은 itstId, itstNm, lat, lon이다. (UTF-8)
+
+    T Data의 "교차로 Map 정보"에서 번호·이름·가운데 좌표만 뽑아 둔 파일이다. 저장소에는 넣지 않는다.
+    좌표가 없거나 수가 아닌 줄은 건너뛴다. 필요한 칸이 없는 파일은 다른 자료이므로 ValueError를 낸다.
+    """
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        missing = [name for name in ("itstId", "lat", "lon") if name not in (reader.fieldnames or [])]
+        if missing:
+            raise ValueError(f"신호 교차로 목록이 아닌 것 같다. 없는 칸: {', '.join(missing)}")
+        result = []
+        for row in reader:
+            lat, lng = _number(row.get("lat")), _number(row.get("lon"))
+            if lat is None or lng is None or not (-90 <= lat <= 90 and -180 <= lng <= 180) or not row.get("itstId"):
+                continue
+            result.append(Intersection(str(row["itstId"]).strip(), str(row.get("itstNm") or "").strip(), lat, lng))
+    return result
