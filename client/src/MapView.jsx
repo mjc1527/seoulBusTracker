@@ -17,13 +17,49 @@ const TILE_ATTRIBUTION =
   '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors ' +
   '&copy; <a href="https://carto.com/attributions">CARTO</a>';
 
-// 버스 마커 모양: 이미지 대신 CSS로 그린 동그라미(index.css의 .bus-icon)
-// divIcon을 쓰면 다음 작업(진행 방향 회전)에서 같은 마커를 그대로 돌릴 수 있다.
+// 버스 마커 모양: 화살표(진행 방향이 있을 때)와 동그라미(아직 방향을 모를 때)를 함께 넣고,
+// CSS로 둘 중 하나만 보이게 한다. (index.css의 .bus-icon)
+// 화살표는 위쪽(북쪽)을 향하게 그려 두고, bearing(0 = 북쪽, 시계 방향)만큼 돌린다.
+// 회전은 CSS transform으로 한다. 그래서 leaflet-rotatedmarker 플러그인은 쓰지 않는다.
 const BUS_ICON = L.divIcon({
   className: "bus-icon",
-  iconSize: [16, 16],
-  iconAnchor: [8, 8], // 동그라미 가운데가 버스 좌표에 오도록
+  html:
+    '<div class="bus-arrow"><svg viewBox="0 0 24 24" width="24" height="24">' +
+    '<path d="M12 2 L20 21 L12 16 L4 21 Z" /></svg></div>' +
+    '<div class="bus-dot"></div>',
+  iconSize: [24, 24],
+  iconAnchor: [12, 12], // 아이콘 가운데가 버스 좌표에 오도록
 });
+
+// 서버가 준 stopped 값 → 상태 이름 (CSS 색과 팝업 글자에 쓴다)
+// stopped는 서버가 연속한 두 보고 사이 이동 거리로 판정한 값이다. 첫 보고에는 null이다.
+function busState(bus) {
+  if (bus.stopped === true) return "stopped";
+  if (bus.stopped === false) return "moving";
+  return "unknown";
+}
+
+const STATE_TEXT = { moving: "운행 중", stopped: "정차 중", unknown: "판정 전" };
+
+// 마커의 색(상태)과 회전(방향)을 버스 값에 맞춘다.
+function applyBusStyle(marker, bus) {
+  const el = marker.getElement(); // 지도에 그려진 마커의 HTML 요소
+  if (!el) return;
+  el.dataset.state = busState(bus); // CSS의 [data-state="..."]가 색을 정한다.
+
+  const arrow = el.querySelector(".bus-arrow");
+  if (bus.bearing == null) {
+    el.classList.add("no-bearing"); // 방향을 모르면 동그라미로 보인다.
+    arrow.style.transform = "";
+  } else {
+    el.classList.remove("no-bearing");
+    // 350°에서 10°로 바뀔 때 340° 거꾸로 돌지 않고 20°만 돌도록, 짧은 쪽 차이(-180~180)를 더한다.
+    const prev = marker.rotationDeg ?? bus.bearing;
+    const delta = ((bus.bearing - prev + 540) % 360) - 180;
+    marker.rotationDeg = prev + delta;
+    arrow.style.transform = `rotate(${marker.rotationDeg}deg)`;
+  }
+}
 
 // 혼잡도 코드 → 글자 (server/main.py의 CONGESTION과 같은 기준)
 const CONGESTION = { 0: "정보 없음", 3: "여유", 4: "보통", 5: "혼잡", 6: "매우 혼잡" };
@@ -34,7 +70,12 @@ function popupHtml(bus, passedSec = 0) {
   const plate = escapeHtml(bus.plate);
   const load = CONGESTION[bus.congestion] ?? "정보 없음";
   const age = bus.dataAgeSec == null ? "-" : `${bus.dataAgeSec + passedSec}초 전`;
-  return `<b>${plate}</b><br>혼잡도: ${load}<br>위치 시각: ${age}`;
+  const state = STATE_TEXT[busState(bus)];
+  const heading = bus.bearing == null ? "-" : `${Math.round(bus.bearing)}°`;
+  return (
+    `<b>${plate}</b><br>상태: ${state}<br>방향: ${heading}` +
+    `<br>혼잡도: ${load}<br>위치 시각: ${age}`
+  );
 }
 
 function escapeHtml(text) {
@@ -86,9 +127,11 @@ export default function MapView({ buses, receivedAt }) {
         // 이미 있는 버스: 위치와 팝업만 바꾼다. (마커를 새로 만들면 열어 둔 팝업이 닫힌다.)
         marker.setLatLng(pos);
         marker.setPopupContent(popupHtml(bus));
+        applyBusStyle(marker, bus);
       } else {
         // 처음 보는 버스: 마커를 새로 만든다.
         const m = L.marker(pos, { icon: BUS_ICON }).bindPopup(popupHtml(bus)).addTo(map);
+        applyBusStyle(m, bus); // addTo(map) 뒤에야 마커 HTML 요소가 생긴다.
         markers.set(bus.vehId, m);
       }
     }
