@@ -37,3 +37,33 @@ body {
   color: #555;
   border-top: 1px solid #ddd;
 }
+
+/* 상태 줄: 노선, 버스 수, 마지막 갱신 시각, 경고 */
+.status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 4px;
+  font-size: 13px;
+  color: #333;
+}
+
+.badge {
+  padding: 0 6px;
+  border-radius: 4px;
+  background: #eee;
+  font-weight: 600;
+}
+
+.warn {
+  color: #b00020;
+}
+
+/* 버스 마커: 파란 동그라미 (MapView.jsx의 BUS_ICON) */
+.bus-icon {
+  border-radius: 50%;
+  background: #1e6fd9;
+  border: 2px solid #fff;
+  box-shadow: 0 0 2px rgba(0, 0, 0, 0.6);
+  box-sizing: border-box;
+}
