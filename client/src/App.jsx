@@ -1,15 +1,57 @@
+import { useQuery } from "@tanstack/react-query";
 import MapView from "./MapView.jsx";
+import { fetchBuses, ROUTE_ID, USE_MOCK, REFRESH_MS } from "./api.js";
 
 export default function App() {
+  // useQuery: fetchBuses를 부르고, REFRESH_MS(15초)마다 다시 부른다.
+  // 브라우저 탭이 안 보일 때는 다시 부르지 않는다(기본값). 호출 한도를 아끼는 데 도움이 된다.
+  const { data, error, isPending, dataUpdatedAt } = useQuery({
+    queryKey: ["buses", ROUTE_ID],
+    queryFn: () => fetchBuses(ROUTE_ID),
+    refetchInterval: REFRESH_MS,
+    retry: 1, // 실패하면 한 번만 다시 시도 (기본값 3번은 서버 요청 제한에 걸리기 쉽다)
+  });
+
+  const buses = data?.buses ?? [];
+
   return (
     <div className="app">
       <header className="header">
         <h1>서울 실시간 버스 위치</h1>
+        <StatusBar
+          isPending={isPending}
+          error={error}
+          data={data}
+          count={buses.length}
+          updatedAt={dataUpdatedAt}
+        />
       </header>
-      <MapView />
+      <MapView buses={buses} receivedAt={dataUpdatedAt} />
       <footer className="footer">
         버스 위치 데이터: 서울특별시 (공공데이터포털)
       </footer>
+    </div>
+  );
+}
+
+// 지도 위쪽 상태 줄: 노선, 버스 수, 마지막 갱신 시각, 오류와 지연 안내
+function StatusBar({ isPending, error, data, count, updatedAt }) {
+  const time = updatedAt ? new Date(updatedAt).toLocaleTimeString("ko-KR") : "-";
+
+  return (
+    <div className="status">
+      <span>노선 {ROUTE_ID}</span>
+      {USE_MOCK && <span className="badge">MOCK 데이터</span>}
+      {isPending && <span>불러오는 중…</span>}
+      {data && (
+        <span>
+          버스 {count}대 · 마지막 갱신 {time}
+        </span>
+      )}
+      {/* stale: 서울시 API가 실패해서 서버가 예전 데이터를 대신 준 경우 */}
+      {data?.stale && <span className="warn">서울시 API 응답 지연 중: {data.ageSeconds}초 전 데이터</span>}
+      {/* 이전 데이터가 있어도 이번 요청이 실패하면 알려 준다. 지도에는 이전 위치가 남는다. */}
+      {error && <span className="warn">{error.message}</span>}
     </div>
   );
 }
