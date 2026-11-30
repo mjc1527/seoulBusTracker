@@ -74,6 +74,45 @@ Ubuntu 기본 apt의 Node 18에서는 `npm run dev`가 실행되지 않으므로
 화면을 열어 두면 15초마다 서버를 부르고, 서버는 캐시가 끝날 때마다 서울시 API를 1번 부른다. 시간당 약 240건이므로 하루 한도(약 1,000건)를 4시간 남짓이면 다 쓴다.
 화면 모양을 고칠 때는 `VITE_USE_MOCK=1`로 개발하고, 실제 API는 마지막 확인에만 쓴다. 탭이 보이지 않을 때는 화면이 서버를 부르지 않는다.
 
+## Docker로 실행
+
+서버와 화면을 명령 하나로 켠다. Python과 Node를 따로 설치하지 않아도 된다.
+Docker와 Docker Compose가 필요하다(Windows·macOS는 Docker Desktop, Ubuntu는 Docker Engine과 compose 플러그인). `docker compose version`으로 확인한다.
+
+```
+브라우저 ──▶ web (nginx, 8080번) ──/api/...──▶ server (FastAPI) ──▶ 서울시 API
+```
+
+1. 위의 두 실행 방법에 적힌 대로 `server/.env`(인증키)와 `client/.env`(지도 키)를 만든다.
+2. 저장소 맨 위 폴더에서 실행한다.
+   ```bash
+   docker compose up --build -d     # 이미지를 만들고 뒤에서 켠다. 처음에는 몇 분 걸린다
+   ```
+3. 브라우저에서 http://localhost:8080 을 연다. (개발 서버의 5173번이 아니다)
+4. 끝나면 끈다.
+   ```bash
+   docker compose down              # 컨테이너를 끄고 지운다. 기록(bus_log.db)은 남는다
+   ```
+
+| 명령 | 하는 일 |
+|---|---|
+| `docker compose ps` | 켜져 있는 컨테이너 보기 |
+| `docker compose logs -f server` | 서버 로그 보기 (`Ctrl+C`로 나온다. 서버는 꺼지지 않는다) |
+| `docker compose up --build -d` | 코드나 `.env`를 고친 뒤 다시 만들어 켜기 |
+| `docker compose down -v` | 끄면서 기록(bus_log.db)까지 지우기 |
+
+알아 둘 것
+
+- 키는 서버 이미지에 들어가지 않는다. 켤 때 `server/.env`를 읽어 넘긴다(`compose.yaml`의 `env_file`).
+- `client/.env`의 값은 화면을 빌드할 때 결과물에 들어간다. `VITE_USE_MOCK=1`이 적혀 있으면 mock 화면이 만들어지므로, 그 줄을 지우고 다시 `--build`한다.
+- 서버의 8000번은 밖으로 열지 않는다. 서버는 화면을 거쳐 부른다. 예: http://localhost:8080/api/buses/100100118
+- 8080번은 내 컴퓨터에서만 열린다(`127.0.0.1:8080`). 이미 쓰는 프로그램이 있으면 `compose.yaml`의 `8080`을 다른 번호로 바꾼다.
+- 기록 파일은 Docker의 volume(`bus-data`)에 있다. 측정 도구(`collect.py`, `metrics.py`)는 내 컴퓨터의 `server/bus_log.db`를 읽으므로, 측정할 때는 위의 "서버 실행 방법"대로 켠다.
+- 달릴지 말지의 자료 파일(`CROSSWALK_CSV`, `SIGNAL_INTERSECTIONS_CSV`, `SIGNAL_STORE`)은 컨테이너에 넣지 않았다. 답은 나오지만 신호를 모르는 횡단보도로 계산한다(한 곳에 30초).
+- 화면을 열어 두면 Docker로 켰을 때도 서울시 API를 부른다. 아래 "호출 한도 주의"는 그대로다. 다 봤으면 `docker compose down`으로 끈다.
+
+확인한 환경: Windows 11의 Docker Desktop(Docker 29.8.0, Compose v5.5.1, linux/arm64)에서 2026-11-30에 빌드하고, 화면·버스 목록·정류소 목록·달릴지 말지 응답을 확인했다. Ubuntu의 Docker Engine에서는 아직 켜 보지 않았다.
+
 ## 사용한 오픈소스와 라이선스
 
 | 이름 | 용도 | 라이선스 | 출처 |
@@ -88,13 +127,15 @@ Ubuntu 기본 apt의 Node 18에서는 `npm run dev`가 실행되지 않으므로
 | Vite | 화면 개발 서버·빌드 | MIT | https://github.com/vitejs/vite |
 | Leaflet | 지도 표시 | BSD-2-Clause | https://github.com/Leaflet/Leaflet |
 | TanStack Query | 서버 데이터를 15초마다 받아 오기 | MIT | https://github.com/TanStack/query |
+| Docker Compose | 서버와 화면을 한 번에 실행 | Apache-2.0 | https://github.com/docker/compose |
+| nginx | Docker로 켤 때 화면 파일을 내보내고 `/api` 요청을 서버로 넘기기 | BSD-2-Clause | https://github.com/nginx/nginx |
 
 ## 데이터와 지도 출처
 
 - 버스 위치 데이터: 서울특별시 (공공데이터포털)
 - 지도: © OpenStreetMap contributors, © CARTO (CARTO Basemaps 이용 조건에 따라 키를 받아 쓴다)
 
-각 라이선스는 2026-11-29에 해당 저장소의 LICENSE 파일(SQLite는 공식 copyright 페이지)에서 확인했다.
+각 라이선스는 2026-11-29에 해당 저장소의 LICENSE 파일(SQLite는 공식 copyright 페이지)에서 확인했다. Docker Compose와 nginx는 2026-11-30에 확인했다.
 
 ## 달릴지 말지 (이슈 #14)
 
