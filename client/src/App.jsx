@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import MapView from "./MapView.jsx";
 import RunOrNot from "./RunOrNot.jsx";
-import { fetchBuses, ROUTE_ID, USE_MOCK, REFRESH_MS } from "./api.js";
+import { fetchBuses, fetchPath, ROUTE_ID, USE_MOCK, REFRESH_MS } from "./api.js";
 import { fetchStops, getPosition, watchPosition } from "./runornot.js";
 
 export default function App() {
@@ -29,6 +29,18 @@ export default function App() {
     return watchPosition(setMyPosition);
   }, [knowsPosition]);
 
+  // 지도가 버스를 눌렀을 때 부른다. 노선의 경로([[위도, 경도], ...])를 돌려준다.
+  // 처음 누를 때 한 번만 서버에서 받고, 그 뒤로는 받아 둔 것을 쓴다(staleTime: Infinity).
+  const queryClient = useQueryClient();
+  async function loadPath() {
+    const data = await queryClient.fetchQuery({
+      queryKey: ["path", ROUTE_ID],
+      queryFn: () => fetchPath(ROUTE_ID),
+      staleTime: Infinity,
+    });
+    return data.path;
+  }
+
   // 지도의 "내 위치" 단추가 부른다. 받은 위치를 돌려주면 지도가 그 자리로 간다.
   async function locate() {
     const position = await getPosition();
@@ -50,7 +62,13 @@ export default function App() {
       </header>
       {/* 지도 위에 달릴지 말지 카드(이슈 #14)를 띄운다. ron-stage는 둘을 함께 담는 틀이다 (runornot.css) */}
       <div className="ron-stage">
-        <MapView buses={buses} receivedAt={dataUpdatedAt} myPosition={myPosition} onLocate={locate} />
+        <MapView
+          buses={buses}
+          receivedAt={dataUpdatedAt}
+          myPosition={myPosition}
+          onLocate={locate}
+          loadPath={loadPath}
+        />
         <RunOrNot onPosition={setMyPosition} />
       </div>
       <footer className="footer">

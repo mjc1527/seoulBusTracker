@@ -615,6 +615,30 @@ async def buses(route_id: str, response: Response):
     }
 
 
+@app.get("/api/path/{route_id}", dependencies=[Depends(rate_limit)])
+async def path(route_id: str, response: Response):
+    """노선의 경로. 화면이 지도에 선으로 그린다. {"routeId": ..., "path": [[위도, 경도], ...]} (운행 순서)
+
+    좌표 보정에 쓰려고 받아 둔 노선 선(get_line, 하루 동안 캐시)을 그대로 내준다.
+    그래서 버스 목록을 한 번이라도 받은 노선이면 서울시 API를 더 부르지 않는다.
+    """
+    if not ROUTE_ID_RE.fullmatch(route_id):
+        raise HTTPException(400, "Invalid route id")
+    if ALLOWED_ROUTES and route_id not in ALLOWED_ROUTES:
+        raise HTTPException(403, "Route not allowed")
+
+    line = await get_line(route_id)
+    if line is None:  # 서울시 API가 경로를 주지 않았다. get_line이 PATH_ERROR_TTL 뒤에 다시 받아 본다.
+        raise HTTPException(502, "Route path unavailable")
+
+    points = []
+    for x, y in line.coords:  # 노선 선은 미터 단위다. 위도·경도로 되돌린다.
+        lng, lat = to_ll(x, y)
+        points.append([round(lat, 6), round(lng, 6)])  # 소수 6자리 ≈ 0.1 m. 응답을 작게 한다
+    response.headers["Cache-Control"] = "public, max-age=3600"  # 경로는 거의 바뀌지 않는다
+    return {"routeId": route_id, "path": points}
+
+
 @app.get("/favicon.ico", include_in_schema=False)
 async def favicon():
     return Response(status_code=204)

@@ -15,6 +15,9 @@ const MIN_GLIDE_M = 1; // 이보다 적게 움직였으면 그냥 옮긴다
 // 내 위치 표시
 const LOCATE_ZOOM = 16; // "내 위치" 단추를 눌렀을 때 적어도 이만큼은 확대한다 (정류소와 길이 보이는 정도)
 const ME_COLOR = "#1e6fd9"; // 파랑. 버스 마커의 색(초록·빨강·회색)과 겹치지 않는다
+// 버스를 눌렀을 때 그리는 노선 선. 버스 마커(초록·빨강·회색)가 그 위에서 잘 보이게 옅은 파랑으로 한다.
+const PATH_STYLE = { color: "#1e6fd9", weight: 5, opacity: 0.55, interactive: false };
+
 const LOCATE_NOTE_MS = 5000; // 위치를 못 받았을 때 안내를 보여 주는 시간
 // 단추의 그림: 과녁 모양 (가운데 점 + 둘레 + 네 방향 눈금)
 const LOCATE_SVG =
@@ -127,7 +130,8 @@ function escapeHtml(text) {
 
 // myPosition: 내 위치({ lat, lng, accuracy }). 모르면 null이고, 그때는 점을 그리지 않는다.
 // onLocate: "내 위치" 단추를 누르면 부른다. 위치를 받아서 돌려주는 함수 (App.jsx).
-export default function MapView({ buses, receivedAt, myPosition, onLocate }) {
+// loadPath: 버스를 누르면 부른다. 노선의 경로([[위도, 경도], ...])를 받아서 돌려주는 함수 (App.jsx).
+export default function MapView({ buses, receivedAt, myPosition, onLocate, loadPath }) {
   // useRef: 화면이 다시 그려져도 값이 유지되는 상자
   const containerRef = useRef(null); // 지도가 들어갈 <div>
   const mapRef = useRef(null); // 만든 Leaflet 지도 객체
@@ -137,6 +141,10 @@ export default function MapView({ buses, receivedAt, myPosition, onLocate }) {
   const meRef = useRef(null); // 내 위치 표시: { dot(파란 점), ring(오차 범위) }
   const onLocateRef = useRef(onLocate); // 단추는 지도를 만들 때 한 번만 만든다. 누를 때는 가장 새 함수를 부른다
   onLocateRef.current = onLocate;
+  const loadPathRef = useRef(loadPath);
+  loadPathRef.current = loadPath;
+  const pathRef = useRef(null); // 지도에 그려 둔 노선 선. 안 그렸으면 null
+  const wantPathRef = useRef(false); // 지금 버스가 골라져 있는가 (팝업이 열려 있는가)
 
   // 1) 지도 만들기: 화면에 <div>가 생긴 뒤에 한 번 실행된다.
   useEffect(() => {
@@ -182,6 +190,30 @@ export default function MapView({ buses, receivedAt, myPosition, onLocate }) {
     });
     map.addControl(new LocateControl());
 
+    // 버스를 누르면(팝업이 열리면) 그 버스가 다니는 노선을 선으로 그리고, 팝업을 닫으면 지운다.
+    // 팝업은 버스 마커에만 달려 있으므로, 지도에서 팝업이 열렸다 = 버스를 골랐다.
+    map.on("popupopen", async () => {
+      wantPathRef.current = true;
+      if (pathRef.current || !loadPathRef.current) return; // 이미 그려져 있다 (다른 버스로 옮겨 눌렀을 때)
+      try {
+        const points = await loadPathRef.current();
+        // 받는 사이에 팝업을 닫았거나, 지도가 없어졌거나, 다른 누름이 먼저 그렸으면 그리지 않는다.
+        if (!wantPathRef.current || mapRef.current !== map || pathRef.current) return;
+        pathRef.current = L.polyline(points, PATH_STYLE).addTo(map);
+      } catch {
+        // 경로를 못 받으면 선만 그리지 않는다. 버스와 팝업은 그대로 보인다.
+      }
+    });
+    map.on("popupclose", () => {
+      wantPathRef.current = false;
+      // 다른 버스를 누르면 닫힘 → 열림이 잇달아 온다. 잠깐 기다렸다가, 그래도 닫혀 있을 때만 지운다(깜빡이지 않게).
+      setTimeout(() => {
+        if (wantPathRef.current || !pathRef.current) return;
+        pathRef.current.remove();
+        pathRef.current = null;
+      }, 0);
+    });
+
     // 화면에서 사라질 때 지도를 정리한다.
     // (개발 모드의 StrictMode는 일부러 한 번 만들고 지웠다가 다시 만든다. 이 정리가 없으면 오류가 난다.)
     return () => {
@@ -190,6 +222,8 @@ export default function MapView({ buses, receivedAt, myPosition, onLocate }) {
       mapRef.current = null;
       markersRef.current.clear();
       meRef.current = null;
+      pathRef.current = null;
+      wantPathRef.current = false;
       fittedRef.current = false;
     };
   }, []);

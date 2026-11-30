@@ -21,3 +21,13 @@ export async function fetchBuses(routeId) {
   }
   return res.json(); // { routeId, buses: [...], stale, ageSeconds }
 }
+
+// 노선의 경로. 버스를 눌렀을 때 지도에 선으로 그린다. { routeId, path: [[위도, 경도], ...] }
+// 서버가 좌표 보정에 쓰려고 받아 둔 것을 내주므로 서울시 API를 더 부르지 않는다.
+export async function fetchPath(routeId) {
+  const res = await fetch(USE_MOCK ? "/mock-path.json" : `/api/path/${routeId}`);
+  if (!res.ok) {
+    throw new Error(`서버 응답 오류 (${res.status})`);
+  }
+  return res.json();
+}
