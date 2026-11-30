@@ -12,6 +12,16 @@ const MOVE_MS = 4000; // 옮기는 데 쓰는 시간. 갱신 주기(15초)보다
 const MAX_GLIDE_M = 2000; // 이보다 멀리 뛰면 이동이 아니라 초기화로 보고 바로 옮긴다 (server/main.py의 MAX_JUMP_M과 같다)
 const MIN_GLIDE_M = 1; // 이보다 적게 움직였으면 그냥 옮긴다
 
+// 내 위치 표시
+const LOCATE_ZOOM = 16; // "내 위치" 단추를 눌렀을 때 적어도 이만큼은 확대한다 (정류소와 길이 보이는 정도)
+const ME_COLOR = "#1e6fd9"; // 파랑. 버스 마커의 색(초록·빨강·회색)과 겹치지 않는다
+const LOCATE_NOTE_MS = 5000; // 위치를 못 받았을 때 안내를 보여 주는 시간
+// 단추의 그림: 과녁 모양 (가운데 점 + 둘레 + 네 방향 눈금)
+const LOCATE_SVG =
+  '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">' +
+  '<circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/>' +
+  '<path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>';
+
 // 지도 타일: 브라우저가 CARTO에서 직접 받는다. (우리 서버는 타일을 중계하지 않는다.)
 // {z}/{x}/{y}는 확대 정도와 타일 위치이다.
 // CARTO 키는 client/.env의 VITE_CARTO_KEY에서 읽는다. (.env는 커밋하지 않는다)
@@ -115,13 +125,18 @@ function escapeHtml(text) {
   return String(text).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
-export default function MapView({ buses, receivedAt }) {
+// myPosition: 내 위치({ lat, lng, accuracy }). 모르면 null이고, 그때는 점을 그리지 않는다.
+// onLocate: "내 위치" 단추를 누르면 부른다. 위치를 받아서 돌려주는 함수 (App.jsx).
+export default function MapView({ buses, receivedAt, myPosition, onLocate }) {
   // useRef: 화면이 다시 그려져도 값이 유지되는 상자
   const containerRef = useRef(null); // 지도가 들어갈 <div>
   const mapRef = useRef(null); // 만든 Leaflet 지도 객체
   const markersRef = useRef(new Map()); // 차량 ID(vehId) → 그 버스의 마커
   const busesRef = useRef(new Map()); // 차량 ID(vehId) → 마지막으로 받은 그 버스의 정보
   const fittedRef = useRef(false); // 처음 데이터가 왔을 때 한 번만 버스들에 맞춰 확대하기 위한 표시
+  const meRef = useRef(null); // 내 위치 표시: { dot(파란 점), ring(오차 범위) }
+  const onLocateRef = useRef(onLocate); // 단추는 지도를 만들 때 한 번만 만든다. 누를 때는 가장 새 함수를 부른다
+  onLocateRef.current = onLocate;
 
   // 1) 지도 만들기: 화면에 <div>가 생긴 뒤에 한 번 실행된다.
   useEffect(() => {
@@ -134,6 +149,39 @@ export default function MapView({ buses, receivedAt }) {
     }).addTo(map);
     mapRef.current = map;
 
+    // "내 위치" 단추: 확대·축소 단추 아래에 둔다. 누르면 위치를 받아 그 자리로 간다.
+    const LocateControl = L.Control.extend({
+      options: { position: "topleft" },
+      onAdd() {
+        const box = L.DomUtil.create("div", "leaflet-bar locate");
+        const button = L.DomUtil.create("button", "locate-btn", box);
+        const note = L.DomUtil.create("span", "locate-note", box); // 못 받았을 때의 안내
+        button.type = "button";
+        button.title = "내 위치로";
+        button.setAttribute("aria-label", "내 위치로 이동");
+        button.innerHTML = LOCATE_SVG;
+        note.setAttribute("role", "status");
+        L.DomEvent.disableClickPropagation(box); // 단추를 눌러도 지도가 눌린 것으로 치지 않는다
+        let noteTimer = null;
+        L.DomEvent.on(button, "click", async () => {
+          button.disabled = true;
+          clearTimeout(noteTimer);
+          note.textContent = "";
+          try {
+            const p = await onLocateRef.current();
+            if (mapRef.current) map.setView([p.lat, p.lng], Math.max(map.getZoom(), LOCATE_ZOOM));
+          } catch (e) {
+            note.textContent = e.message;
+            noteTimer = setTimeout(() => (note.textContent = ""), LOCATE_NOTE_MS);
+          } finally {
+            button.disabled = false;
+          }
+        });
+        return box;
+      },
+    });
+    map.addControl(new LocateControl());
+
     // 화면에서 사라질 때 지도를 정리한다.
     // (개발 모드의 StrictMode는 일부러 한 번 만들고 지웠다가 다시 만든다. 이 정리가 없으면 오류가 난다.)
     return () => {
@@ -141,6 +189,7 @@ export default function MapView({ buses, receivedAt }) {
       map.remove();
       mapRef.current = null;
       markersRef.current.clear();
+      meRef.current = null;
       fittedRef.current = false;
     };
   }, []);
@@ -185,6 +234,25 @@ export default function MapView({ buses, receivedAt }) {
       fittedRef.current = true;
     }
   }, [buses]);
+
+  // 내 위치: 파란 점과, 그 둘레의 옅은 원(오차 범위 — 실제 위치는 이 원 안 어딘가이다).
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !myPosition) return;
+    const at = [myPosition.lat, myPosition.lng];
+    const radius = Math.max(0, myPosition.accuracy || 0); // m
+    if (meRef.current) {
+      meRef.current.ring.setLatLng(at).setRadius(radius);
+      meRef.current.dot.setLatLng(at);
+      return;
+    }
+    // interactive: false — 눌러도 반응하지 않는다. 점 아래에 있는 버스를 누를 수 있어야 한다.
+    const ring = L.circle(at, { radius, color: ME_COLOR, weight: 1, fillColor: ME_COLOR, fillOpacity: 0.12, interactive: false });
+    const dot = L.circleMarker(at, { radius: 7, color: "#fff", weight: 2, fillColor: ME_COLOR, fillOpacity: 1, interactive: false });
+    ring.addTo(map);
+    dot.addTo(map);
+    meRef.current = { dot, ring };
+  }, [myPosition]);
 
   // 3) 열려 있는 팝업의 "n초 전"을 1초마다 다시 쓴다.
   //    받은 순간의 값(dataAgeSec)만 쓰면 다음 갱신(15초)까지 숫자가 멈춰 있기 때문이다.

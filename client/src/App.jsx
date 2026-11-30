@@ -1,8 +1,9 @@
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import MapView from "./MapView.jsx";
 import RunOrNot from "./RunOrNot.jsx";
 import { fetchBuses, ROUTE_ID, USE_MOCK, REFRESH_MS } from "./api.js";
-import { fetchStops } from "./runornot.js";
+import { fetchStops, getPosition, watchPosition } from "./runornot.js";
 
 export default function App() {
   // useQuery: fetchBuses를 부르고, REFRESH_MS(15초)마다 다시 부른다.
@@ -15,6 +16,25 @@ export default function App() {
   });
 
   const buses = data?.buses ?? [];
+
+  // 내 위치 ({ lat, lng, accuracy }). 지도에 파란 점으로 찍는다. 이 브라우저 안에서만 쓰고 서버로 보내지 않는다.
+  // 처음에는 모른다. 지도의 "내 위치" 단추나 달릴지 말지 카드가 위치를 한 번 받으면 그때부터 안다.
+  const [myPosition, setMyPosition] = useState(null);
+  const knowsPosition = myPosition != null;
+
+  // 한 번 받은 뒤에는(= 사용자가 위치를 허용했다) 움직일 때마다 점을 옮긴다.
+  // 화면을 열자마자 위치를 청하지는 않는다. 누르지도 않았는데 권한을 묻는 창이 뜨면 놀란다.
+  useEffect(() => {
+    if (!knowsPosition) return;
+    return watchPosition(setMyPosition);
+  }, [knowsPosition]);
+
+  // 지도의 "내 위치" 단추가 부른다. 받은 위치를 돌려주면 지도가 그 자리로 간다.
+  async function locate() {
+    const position = await getPosition();
+    setMyPosition(position);
+    return position;
+  }
 
   return (
     <div className="app">
@@ -30,8 +50,8 @@ export default function App() {
       </header>
       {/* 지도 위에 달릴지 말지 카드(이슈 #14)를 띄운다. ron-stage는 둘을 함께 담는 틀이다 (runornot.css) */}
       <div className="ron-stage">
-        <MapView buses={buses} receivedAt={dataUpdatedAt} />
-        <RunOrNot />
+        <MapView buses={buses} receivedAt={dataUpdatedAt} myPosition={myPosition} onLocate={locate} />
+        <RunOrNot onPosition={setMyPosition} />
       </div>
       <footer className="footer">
         버스 위치 데이터: 서울특별시 (공공데이터포털)

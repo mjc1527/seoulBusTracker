@@ -107,6 +107,54 @@ body {
   display: block;
 }
 
+/* "내 위치" 단추 (MapView.jsx의 LocateControl). 확대·축소 단추와 같은 크기와 모양으로 맞춘다. */
+.locate {
+  position: relative;
+}
+.locate-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: #fff;
+  color: #333;
+  cursor: pointer;
+}
+.locate-btn:hover {
+  background: #f4f4f4;
+}
+.locate-btn:disabled {
+  color: #bbb;
+  cursor: default;
+}
+/* 손가락으로 누르는 화면에서는 Leaflet이 단추를 키운다. 같이 키운다. */
+.leaflet-touch .locate-btn {
+  width: 34px;
+  height: 34px;
+}
+/* 위치를 못 받았을 때의 안내: 단추 오른쪽에 잠깐 보인다. 비어 있으면 안 보인다. */
+.locate-note {
+  position: absolute;
+  left: calc(100% + 8px);
+  top: 50%;
+  transform: translateY(-50%);
+  width: max-content;
+  max-width: 220px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);
+  font-size: 13px;
+  color: #b00020;
+}
+.locate-note:empty {
+  display: none;
+}
+
 /* 상태 줄의 범례: 색 점 + 글자 */
 .legend {
   display: inline-flex;
