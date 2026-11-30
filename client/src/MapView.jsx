@@ -6,6 +6,12 @@ import "leaflet/dist/leaflet.css";
 const SEOUL_CENTER = [37.5665, 126.978];
 const START_ZOOM = 12;
 
+// 마커의 부드러운 이동 (핵심 기능 2번: "다음 좌표까지 부드럽게 이동시킨다")
+// 새 좌표가 오면 그 자리로 순간이동하지 않고, MOVE_MS 동안 조금씩 옮긴다.
+const MOVE_MS = 4000; // 옮기는 데 쓰는 시간. 갱신 주기(15초)보다 짧아야 다음 좌표가 오기 전에 끝난다
+const MAX_GLIDE_M = 2000; // 이보다 멀리 뛰면 이동이 아니라 초기화로 보고 바로 옮긴다 (server/main.py의 MAX_JUMP_M과 같다)
+const MIN_GLIDE_M = 1; // 이보다 적게 움직였으면 그냥 옮긴다
+
 // 지도 타일: 브라우저가 CARTO에서 직접 받는다. (우리 서버는 타일을 중계하지 않는다.)
 // {z}/{x}/{y}는 확대 정도와 타일 위치이다.
 // CARTO 키는 client/.env의 VITE_CARTO_KEY에서 읽는다. (.env는 커밋하지 않는다)
@@ -61,6 +67,33 @@ function applyBusStyle(marker, bus) {
   }
 }
 
+// 마커를 지금 보이는 자리에서 to([위도, 경도])까지 MOVE_MS 동안 곧은 선을 따라 옮긴다.
+// 플러그인(Leaflet.MovingMarker) 없이 브라우저의 requestAnimationFrame으로 한다. (회전을 CSS로 하는 것과 같은 이유)
+// 바로 옮기는 때: 너무 멀리 뛰었을 때, 거의 안 움직였을 때, 탭이 안 보일 때(브라우저가 그리기를 멈춘다),
+//               사용자가 기기에서 "움직임 줄이기"를 켜 두었을 때.
+function glideTo(marker, to) {
+  stopGlide(marker); // 앞의 이동이 덜 끝났으면 멈추고, 지금 보이는 자리에서 새로 시작한다
+  const from = marker.getLatLng();
+  const dist = from.distanceTo(to);
+  const still = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+  if (still || document.hidden || dist > MAX_GLIDE_M || dist < MIN_GLIDE_M) {
+    marker.setLatLng(to);
+    return;
+  }
+  const startedAt = performance.now();
+  const step = (now) => {
+    const t = Math.min(1, (now - startedAt) / MOVE_MS); // 0(출발) ~ 1(도착)
+    marker.setLatLng([from.lat + (to[0] - from.lat) * t, from.lng + (to[1] - from.lng) * t]);
+    marker.glideFrame = t < 1 ? requestAnimationFrame(step) : null;
+  };
+  marker.glideFrame = requestAnimationFrame(step);
+}
+
+function stopGlide(marker) {
+  if (marker.glideFrame) cancelAnimationFrame(marker.glideFrame);
+  marker.glideFrame = null;
+}
+
 // 혼잡도 코드 → 글자 (server/main.py의 CONGESTION과 같은 기준)
 const CONGESTION = { 0: "정보 없음", 3: "여유", 4: "보통", 5: "혼잡", 6: "매우 혼잡" };
 
@@ -104,6 +137,7 @@ export default function MapView({ buses, receivedAt }) {
     // 화면에서 사라질 때 지도를 정리한다.
     // (개발 모드의 StrictMode는 일부러 한 번 만들고 지웠다가 다시 만든다. 이 정리가 없으면 오류가 난다.)
     return () => {
+      for (const marker of markersRef.current.values()) stopGlide(marker);
       map.remove();
       mapRef.current = null;
       markersRef.current.clear();
@@ -125,7 +159,7 @@ export default function MapView({ buses, receivedAt }) {
       const marker = markers.get(bus.vehId);
       if (marker) {
         // 이미 있는 버스: 위치와 팝업만 바꾼다. (마커를 새로 만들면 열어 둔 팝업이 닫힌다.)
-        marker.setLatLng(pos);
+        glideTo(marker, pos); // 새 자리까지 부드럽게 옮긴다. 열려 있는 팝업도 따라간다
         marker.setPopupContent(popupHtml(bus));
         applyBusStyle(marker, bus);
       } else {
@@ -139,6 +173,7 @@ export default function MapView({ buses, receivedAt }) {
     // 이번 응답에 없는 버스(운행 종료 등)는 지도에서 지운다.
     for (const [vehId, marker] of markers) {
       if (!seen.has(vehId)) {
+        stopGlide(marker);
         marker.remove();
         markers.delete(vehId);
       }
