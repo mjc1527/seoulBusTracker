@@ -71,40 +71,46 @@ body {
   --c: #dc2626;
 }
 
-/* 화살표: 방향이 바뀔 때 0.5초 동안 부드럽게 돈다. */
-.bus-arrow {
-  width: 24px;
-  height: 24px;
-  transition: transform 0.5s;
+/* 두 겹을 같은 자리에 포갠다. 아래 겹(.bus-arrow)은 돌고, 위 겹(.bus-face)은 돌지 않는다. */
+.bus-arrow,
+.bus-face {
+  position: absolute;
+  inset: 0;
 }
-.bus-arrow svg {
+.bus-icon svg {
   display: block;
-  filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.6));
 }
-.bus-arrow path {
+
+/* 아래 겹: 뾰족한 끝이 달린 물방울. 방향이 바뀔 때 0.5초 동안 부드럽게 돈다. */
+.bus-arrow {
+  transition: transform 0.5s;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45));
+}
+.bus-pin,
+.bus-round {
   fill: var(--c);
   stroke: #fff;
   stroke-width: 1.5;
   stroke-linejoin: round;
 }
-
-/* 동그라미: 방향을 아직 모를 때만 보인다. */
-.bus-dot {
-  display: none;
-  width: 14px;
-  height: 14px;
-  margin: 5px;
-  border-radius: 50%;
-  background: var(--c);
-  border: 2px solid #fff;
-  box-shadow: 0 0 2px rgba(0, 0, 0, 0.6);
-  box-sizing: border-box;
-}
-.bus-icon.no-bearing .bus-arrow {
+/* 방향을 알 때는 물방울만, 모를 때는 끝이 없는 원만 보인다. */
+.bus-round {
   display: none;
 }
-.bus-icon.no-bearing .bus-dot {
+.bus-icon.no-bearing .bus-pin {
+  display: none;
+}
+.bus-icon.no-bearing .bus-round {
   display: block;
+}
+
+/* 위 겹: 흰 동그라미 안에 버스 그림. 버스는 상태 색, 유리와 전조등은 흰색. */
+.bus-hole,
+.bus-glass {
+  fill: #fff;
+}
+.bus-body {
+  fill: var(--c);
 }
 
 /* "내 위치" 단추 (MapView.jsx의 LocateControl). 확대·축소 단추와 같은 크기와 모양으로 맞춘다. */

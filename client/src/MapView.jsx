@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
+import { REFRESH_MS } from "./api.js";
 
 // 지도를 처음 보여 줄 위치와 확대 정도 (서울시청 부근)
 const SEOUL_CENTER = [37.5665, 126.978];
@@ -8,7 +9,10 @@ const START_ZOOM = 12;
 
 // 마커의 부드러운 이동 (핵심 기능 2번: "다음 좌표까지 부드럽게 이동시킨다")
 // 새 좌표가 오면 그 자리로 순간이동하지 않고, MOVE_MS 동안 조금씩 옮긴다.
-const MOVE_MS = 4000; // 옮기는 데 쓰는 시간. 갱신 주기(15초)보다 짧아야 다음 좌표가 오기 전에 끝난다
+// MOVE_MS는 갱신 주기(15초)와 같게 둔다. 그래야 도착할 때쯤 다음 좌표가 와서 멈추지 않고 이어서 움직인다.
+// (짧게 잡으면 잠깐 움직이고 나머지 시간은 서 있는 것처럼 보인다.)
+// 대신 마커는 받은 좌표보다 늘 한 주기만큼 뒤를 따라간다. 받은 그대로의 시각은 팝업의 "n초 전"에 있다.
+const MOVE_MS = REFRESH_MS;
 const MAX_GLIDE_M = 2000; // 이보다 멀리 뛰면 이동이 아니라 초기화로 보고 바로 옮긴다 (server/main.py의 MAX_JUMP_M과 같다)
 const MIN_GLIDE_M = 1; // 이보다 적게 움직였으면 그냥 옮긴다
 
@@ -36,18 +40,33 @@ const TILE_ATTRIBUTION =
   '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors ' +
   '&copy; <a href="https://carto.com/attributions">CARTO</a>';
 
-// 버스 마커 모양: 화살표(진행 방향이 있을 때)와 동그라미(아직 방향을 모를 때)를 함께 넣고,
-// CSS로 둘 중 하나만 보이게 한다. (index.css의 .bus-icon)
-// 화살표는 위쪽(북쪽)을 향하게 그려 두고, bearing(0 = 북쪽, 시계 방향)만큼 돌린다.
+// 버스 마커 모양: 버스 그림이 든 동그란 핀. 핀의 뾰족한 끝이 버스가 가는 쪽을 가리킨다. (색과 겹침은 index.css의 .bus-icon)
+// 두 겹으로 그린다.
+//   아래 겹(.bus-arrow): 뾰족한 끝이 달린 물방울 모양. 위쪽(북쪽)을 향하게 그려 두고 bearing(0 = 북쪽, 시계 방향)만큼 돌린다.
+//   위 겹(.bus-face):   흰 동그라미와 버스 그림. 돌리지 않는다. 그래서 버스 그림은 늘 똑바로 서 있다.
+// 방향을 아직 모를 때는 아래 겹의 뾰족한 끝을 감춰서 동그라미만 보인다.
 // 회전은 CSS transform으로 한다. 그래서 leaflet-rotatedmarker 플러그인은 쓰지 않는다.
+// 그림은 48×48 칸에 직접 그린 것이다. 가운데 (24, 24)가 버스 좌표다.
 const BUS_ICON = L.divIcon({
   className: "bus-icon",
   html:
-    '<div class="bus-arrow"><svg viewBox="0 0 24 24" width="24" height="24">' +
-    '<path d="M12 2 L20 21 L12 16 L4 21 Z" /></svg></div>' +
-    '<div class="bus-dot"></div>',
-  iconSize: [24, 24],
-  iconAnchor: [12, 12], // 아이콘 가운데가 버스 좌표에 오도록
+    // 아래 겹: 반지름 11의 원에 (24, 2)의 뾰족한 끝을 접선으로 이은 물방울, 그리고 끝이 없는 원.
+    // 끝이 가운데에서 반지름의 2배만큼 떨어져 있어 끝의 각이 60°다. 더 가까우면 끝이 뭉툭해서 방향이 잘 안 읽힌다.
+    '<div class="bus-arrow"><svg viewBox="0 0 48 48" width="48" height="48">' +
+    '<path class="bus-pin" d="M24 2 L33.53 18.5 A11 11 0 1 1 14.47 18.5 Z" />' +
+    '<circle class="bus-round" cx="24" cy="24" r="11" /></svg></div>' +
+    // 위 겹: 흰 동그라미 + 앞에서 본 버스 (몸통, 앞유리, 전조등 둘, 바퀴 둘)
+    '<div class="bus-face"><svg viewBox="0 0 48 48" width="48" height="48">' +
+    '<circle class="bus-hole" cx="24" cy="24" r="8.3" />' +
+    '<rect class="bus-body" x="20.1" y="27.6" width="2" height="2" rx="0.5" />' +
+    '<rect class="bus-body" x="25.9" y="27.6" width="2" height="2" rx="0.5" />' +
+    '<rect class="bus-body" x="19.2" y="18.4" width="9.6" height="10.2" rx="1.8" />' +
+    '<rect class="bus-glass" x="20.6" y="20" width="6.8" height="3.8" rx="0.7" />' +
+    '<circle class="bus-glass" cx="21.5" cy="26.2" r="0.9" />' +
+    '<circle class="bus-glass" cx="26.5" cy="26.2" r="0.9" /></svg></div>',
+  iconSize: [48, 48],
+  iconAnchor: [24, 24], // 아이콘 가운데(동그라미의 가운데)가 버스 좌표에 오도록
+  popupAnchor: [0, -13], // 팝업은 동그라미 바로 위에 뜬다
 });
 
 // 서버가 준 stopped 값 → 상태 이름 (CSS 색과 팝업 글자에 쓴다)
@@ -68,7 +87,7 @@ function applyBusStyle(marker, bus) {
 
   const arrow = el.querySelector(".bus-arrow");
   if (bus.bearing == null) {
-    el.classList.add("no-bearing"); // 방향을 모르면 동그라미로 보인다.
+    el.classList.add("no-bearing"); // 방향을 모르면 뾰족한 끝 없이 동그라미만 보인다.
     arrow.style.transform = "";
   } else {
     el.classList.remove("no-bearing");
