@@ -92,6 +92,18 @@ export function getPosition() {
   });
 }
 
+// 내 위치가 바뀔 때마다 onChange({ lat, lng, accuracy })를 부른다. 지도의 "내 위치" 점이 나를 따라오게 하는 데 쓴다.
+// 그만두는 함수를 돌려준다. 위치는 이 브라우저 안에서만 쓰고 서버로 보내지 않는다.
+export function watchPosition(onChange) {
+  if (FAKE_POSITION || !("geolocation" in navigator)) return () => {};
+  const watchId = navigator.geolocation.watchPosition(
+    (p) => onChange(toPosition(p)),
+    () => {}, // 못 받으면 다음 값을 기다린다. 점은 마지막 자리에 남는다
+    { enableHighAccuracy: true, maximumAge: 5_000 }
+  );
+  return () => navigator.geolocation.clearWatch(watchId);
+}
+
 function positionErrorText(e) {
   if (e.code === 1) return "위치 권한이 꺼져 있습니다. 브라우저에서 위치를 허용해 주세요.";
   if (e.code === 3) return "위치를 제때 받지 못했습니다. 다시 눌러 주세요.";

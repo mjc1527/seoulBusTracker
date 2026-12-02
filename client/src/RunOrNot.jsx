@@ -46,7 +46,8 @@ const NEAREST = "__nearest__"; // 정류소 목록의 맨 위 "가장 가까운 
 // 위치의 오차가 이보다 크면 답 아래에 알린다(m). 답이 틀릴 수 있어서 사용자가 알아야 한다.
 const WARN_ACCURACY_M = 50;
 
-export default function RunOrNot() {
+// onPosition: 내 위치를 받을 때마다 부른다. 지도에 "내 위치" 점을 찍는 데 쓴다 (App.jsx).
+export default function RunOrNot({ onPosition }) {
   // 정류소 목록은 거의 바뀌지 않으므로 한 번만 받는다.
   const stopsQuery = useQuery({
     queryKey: ["stops", ROUTE_ID],
@@ -83,7 +84,9 @@ export default function RunOrNot() {
   async function chooseNearest() {
     setError(null);
     try {
-      const near = nearestStop(stops, await getPosition());
+      const position = await getPosition();
+      onPosition?.(position);
+      const near = nearestStop(stops, position);
       if (near) choose(stopKey(near));
     } catch (e) {
       setError(e.message);
@@ -105,6 +108,7 @@ export default function RunOrNot() {
     const askedAt = Date.now();
     try {
       const position = await getPosition();
+      onPosition?.(position);
       const place = findPlace(loadPlaces(), position); // 이 근처에서 저장해 둔 "건물 나오는 시간"
       const exitSec = place?.exitSec ?? 0;
       const answer = await askRunOrNot({ routeId: ROUTE_ID, stop, position, exitSec });
