@@ -60,9 +60,10 @@ body {
 }
 
 /* 버스 마커 (MapView.jsx의 BUS_ICON)
-   --c: 상태별 색. 운행 중 초록, 정차 중 빨강, 판정 전 회색 */
+   --c: 상태별 색. 운행 중 초록, 정차 중 빨강.
+   판정 전(첫 보고)은 사용자에게 따로 보이지 않는다. 운행 중인 버스이므로 운행 중과 같은 초록으로 그린다. */
 .bus-icon {
-  --c: #6b7280;
+  --c: #16a34a;
 }
 .bus-icon[data-state="moving"] {
   --c: #16a34a;
@@ -102,6 +103,28 @@ body {
 }
 .bus-icon.no-bearing .bus-round {
   display: block;
+}
+
+/* 노선 번호 이름표: 핀 아래에 작게. 여러 노선을 한 지도에 띄울 때만 글자가 들어간다. */
+.bus-label {
+  position: absolute;
+  left: 50%;
+  top: 38px;
+  transform: translateX(-50%);
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: 0 0 2px rgba(0, 0, 0, 0.4);
+  font: 700 11px/15px system-ui, sans-serif;
+  color: #1f2328;
+  white-space: nowrap;
+}
+.bus-label:empty {
+  display: none;
+}
+/* 고른 경로에 없는 노선의 버스는 흐리게 */
+.bus-icon.dim {
+  opacity: 0.45;
 }
 
 /* 위 겹: 흰 동그라미 안에 버스 그림. 버스는 상태 색, 유리와 전조등은 흰색. */
@@ -195,4 +218,141 @@ body {
     padding: 2px 12px;
     font-size: 11px;
   }
+}
+
+/* 탈 버스 (MapView.jsx의 targetVehId): 크게, 금빛 테두리, 밖으로 퍼지는 고리 두 겹, 파란 이름표.
+   상태 색(초록·빨강·회색)은 그대로 둔다. 색에는 이미 뜻이 있어서다.
+   scale은 transform과 따로 걸리는 속성이라, 방향 회전(transform: rotate)과 함께 쓸 수 있다. */
+.bus-halo {
+  display: none;
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 34px;
+  height: 34px;
+  margin: -17px 0 0 -17px;
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+.bus-icon.target .bus-halo {
+  display: block;
+  border: 3px solid #f59e0b;
+  box-shadow: 0 0 12px 4px rgba(245, 158, 11, 0.7);
+  animation: bus-halo 1.6s ease-out infinite;
+}
+
+.bus-icon.target .bus-halo.late {
+  animation-delay: 0.8s;
+}
+
+@keyframes bus-halo {
+  from {
+    transform: scale(0.9);
+    opacity: 1;
+  }
+  to {
+    transform: scale(2.4);
+    opacity: 0;
+  }
+}
+
+.bus-icon.target .bus-arrow,
+.bus-icon.target .bus-face {
+  scale: 1.35;
+}
+
+.bus-icon.target .bus-arrow {
+  filter: drop-shadow(0 0 3px #fbbf24) drop-shadow(0 0 8px rgba(245, 158, 11, 0.9));
+}
+
+.bus-icon.target .bus-pin,
+.bus-icon.target .bus-round {
+  stroke: #fbbf24;
+  stroke-width: 2.5;
+}
+
+.bus-icon.target .bus-label {
+  top: 44px;
+  padding: 1px 7px;
+  background: linear-gradient(90deg, #1e6fd9, #7c3aed);
+  color: #fff;
+  font-size: 12px;
+  box-shadow: 0 0 6px rgba(124, 58, 237, 0.6);
+}
+
+
+/* 흐리게 그리는 규칙(.dim)보다 앞선다. 탈 버스는 늘 또렷하게. */
+.bus-icon.target.dim {
+  opacity: 1;
+}
+
+/* 기기에서 "움직임 줄이기"를 켜 두면 고리는 퍼지지 않고 한 겹만 그대로 보인다. */
+@media (prefers-reduced-motion: reduce) {
+  .bus-icon.target .bus-halo {
+    animation: none;
+  }
+  .bus-icon.target .bus-halo.late {
+    display: none;
+  }
+}
+
+/* 놓치면 탈 버스: 탈 버스보다 한 단계 덜. 조금 크게, 옅은 금빛 고리 한 겹(퍼지지 않음), 흰 이름표. */
+.bus-icon.backup .bus-halo:not(.late) {
+  display: block;
+  border: 2px solid rgba(245, 158, 11, 0.55);
+  box-shadow: 0 0 6px 1px rgba(245, 158, 11, 0.35);
+}
+
+.bus-icon.backup .bus-arrow,
+.bus-icon.backup .bus-face {
+  scale: 1.15;
+}
+
+.bus-icon.backup .bus-label {
+  top: 41px;
+  border: 1px solid #f59e0b;
+}
+
+
+.bus-icon.backup.dim {
+  opacity: 1;
+}
+
+/* 못 타는 버스 (지금 가도 늦는 이번 버스): 흐리게, 회색으로. 이름표는 노선 번호만 */
+.bus-icon.missed {
+  opacity: 0.55;
+  filter: grayscale(1);
+}
+
+.bus-icon.missed .bus-label {
+  background: #f1f5f9;
+  color: #475569;
+}
+
+
+/* 안내 중인 노선인데 지금 탈 버스가 아닌 것 (지나간 버스, 반대 방향, 한참 뒤): 흐리게 */
+.bus-icon.away {
+  opacity: 0.3;
+}
+
+/* 지도의 목적지 마커: 장소 종류의 아이콘 (MapView.jsx의 destIcon, placeIcon.js) */
+.dest-icon span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  box-sizing: border-box;
+  border: 3px solid;
+  border-radius: 50%;
+  background: #fff;
+  font-size: 17px;
+  line-height: 1;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+
+/* 안내 중에 숨기는 버스 (카드의 자세히 보기를 펼치면 다시 보인다) */
+.bus-icon.hidden-bus {
+  display: none;
 }

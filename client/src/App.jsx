@@ -1,26 +1,84 @@
-import { useEffect, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 import MapView from "./MapView.jsx";
-import RunOrNot from "./RunOrNot.jsx";
-import { fetchBuses, fetchPath, ROUTE_ID, USE_MOCK, REFRESH_MS } from "./api.js";
-import { fetchStops, getPosition, watchPosition } from "./runornot.js";
+import TripCard from "./TripCard.jsx";
+import "./theme.css"; // 겉모습. 다른 CSS 위에 덧씌우므로 맨 나중에 불러온다
+import { fetchBuses, fetchPath, USE_MOCK, REFRESH_MS } from "./api.js";
+import { getPosition, watchPosition } from "./runornot.js";
+import { MULTI_REFRESH_MS, tripRoutes } from "./trip.js";
+
+const NO_BACKUPS = []; // 매번 새 빈 배열을 만들면 지도가 바뀐 줄 알고 다시 그린다
 
 export default function App() {
-  // useQuery: fetchBuses를 부르고, REFRESH_MS(15초)마다 다시 부른다.
-  // 브라우저 탭이 안 보일 때는 다시 부르지 않는다(기본값). 호출 한도를 아끼는 데 도움이 된다.
-  const { data, error, isPending, dataUpdatedAt } = useQuery({
-    queryKey: ["buses", ROUTE_ID],
-    queryFn: () => fetchBuses(ROUTE_ID),
-    refetchInterval: REFRESH_MS,
-    retry: 1, // 실패하면 한 번만 다시 시도 (기본값 3번은 서버 요청 제한에 걸리기 쉽다)
+  // 목적지 경로 카드가 알려 주는 것 { dest, candidates, chosen, legs, active }. 목적지를 고르기 전에는 null.
+  const [trip, setTrip] = useState(null);
+
+  // 지도에 버스를 띄울 노선들.
+  //   목적지를 고르기 전: 없다. 지도는 내 주변을 보여 주고, 서울시 API도 부르지 않는다
+  //   경로 후보가 나온 뒤: 후보들에 나오는 노선 전부 (고른 후보의 노선이 먼저, 많아야 MAX_MAP_ROUTES개)
+  const candidates = useMemo(() => trip?.candidates ?? [], [trip?.candidates]);
+  const legs = trip?.legs ?? null; // 지금 안내하는 경로의 구간들
+  // 안내 중이면 카드가 정한 노선만(지금 타라고 한 노선, 갈아탈 노선, 다음 버스의 노선). 아니면 후보들의 노선(많아야 4개).
+  const mapRouteIds = trip?.mapRouteIds ?? null;
+  const mapRoutesKey = (mapRouteIds ?? []).join(",");
+  const routes = useMemo(() => {
+    const all = tripRoutes(candidates, legs);
+    if (!mapRouteIds) return all;
+    const names = new Map();
+    for (const c of [{ legs: legs ?? [] }, ...candidates]) for (const l of c.legs) names.set(l.routeId, l.routeName);
+    return mapRouteIds.map((routeId) => ({ routeId, routeName: names.get(routeId) }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [candidates, legs, mapRoutesKey]);
+  const chosenRoutes = useMemo(() => (legs ? new Set(legs.map((l) => l.routeId)) : null), [legs]);
+
+  // 노선마다 버스 위치를 받는다. 브라우저 탭이 안 보일 때는 다시 부르지 않는다(기본값).
+  // 노선이 여럿이면 간격을 늘린다. 노선마다 서울시 API를 부르므로, 4개를 15초마다 부르면 하루 한도를 한 시간 안에 쓴다.
+  const refreshMs = routes.length > 1 ? MULTI_REFRESH_MS : REFRESH_MS;
+  const results = useQueries({
+    queries: routes.map((r) => ({
+      queryKey: ["buses", r.routeId],
+      queryFn: () => fetchBuses(r.routeId),
+      refetchInterval: trip?.paused ? false : refreshMs, // 오래 켜 두어 멈췄으면 버스 위치도 더 받지 않는다
+      retry: 1, // 실패하면 한 번만 다시 시도 (기본값 3번은 서버 요청 제한에 걸리기 쉽다)
+    })),
   });
 
-  const buses = data?.buses ?? [];
+  // 모든 노선의 버스를 한 목록으로. 버스마다 어느 노선인지 붙이고, 고른 경로에 없는 노선은 흐리게 한다.
+  const stamp = results.map((q) => q.dataUpdatedAt).join(","); // 어느 노선이든 새로 받으면 바뀐다
+  const buses = useMemo(() => {
+    const all = [];
+    results.forEach((q, i) => {
+      const r = routes[i];
+      for (const b of q.data?.buses ?? []) {
+        all.push({
+          ...b,
+          routeId: r.routeId,
+          routeName: r.routeName, // 마커의 이름표. 위쪽 줄에 노선 이름을 쓰지 않으므로 노선이 하나여도 붙인다
+          dim: chosenRoutes != null && !chosenRoutes.has(r.routeId),
+        });
+      }
+    });
+    return all;
+    // results는 렌더마다 새 배열이다. 안의 값이 바뀔 때(stamp)만 다시 만든다.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stamp, routes, chosenRoutes]);
+  const receivedAt = Math.max(0, ...results.map((q) => q.dataUpdatedAt || 0));
+  const error = results.find((q) => q.error)?.error ?? null;
+  const stale = results.map((q) => q.data).find((d) => d?.stale);
+
+  // 지도에 그릴 것 { dest, legs }. 목적지를 고르면 목적지를, 경로까지 고르면 그 경로도 그린다.
+  // 바뀔 때만 새로 만든다(지도가 다시 그리고, 내 위치와 함께 보이게 다시 맞춘다).
+  const dest = trip?.dest ?? null;
+  const drawn = useMemo(() => (dest ? { dest, legs: legs ?? [] } : null), [legs, dest]);
 
   // 내 위치 ({ lat, lng, accuracy }). 지도에 파란 점으로 찍는다. 이 브라우저 안에서만 쓰고 서버로 보내지 않는다.
-  // 처음에는 모른다. 지도의 "내 위치" 단추나 달릴지 말지 카드가 위치를 한 번 받으면 그때부터 안다.
+  // 화면을 열면 한 번 청해서 내 주변부터 보여 준다. (처음 열 때 브라우저가 위치 권한을 묻는다)
+  // 거절하거나 받지 못하면 서울시청 부근을 보여 주고, 지도의 "내 위치" 단추로 다시 청할 수 있다.
   const [myPosition, setMyPosition] = useState(null);
   const knowsPosition = myPosition != null;
+  useEffect(() => {
+    getPosition().then(setMyPosition).catch(() => {});
+  }, []);
 
   // 한 번 받은 뒤에는(= 사용자가 위치를 허용했다) 움직일 때마다 점을 옮긴다.
   // 화면을 열자마자 위치를 청하지는 않는다. 누르지도 않았는데 권한을 묻는 창이 뜨면 놀란다.
@@ -29,13 +87,13 @@ export default function App() {
     return watchPosition(setMyPosition);
   }, [knowsPosition]);
 
-  // 지도가 버스를 눌렀을 때 부른다. 노선의 경로([[위도, 경도], ...])를 돌려준다.
-  // 처음 누를 때 한 번만 서버에서 받고, 그 뒤로는 받아 둔 것을 쓴다(staleTime: Infinity).
+  // 노선의 경로([[위도, 경도], ...]). 버스를 누를 때와 고른 경로를 그릴 때 지도가 부른다.
+  // 노선마다 처음 한 번만 서버에서 받고, 그 뒤로는 받아 둔 것을 쓴다(staleTime: Infinity).
   const queryClient = useQueryClient();
-  async function loadPath() {
+  async function loadPath(routeId) {
     const data = await queryClient.fetchQuery({
-      queryKey: ["path", ROUTE_ID],
-      queryFn: () => fetchPath(ROUTE_ID),
+      queryKey: ["path", routeId],
+      queryFn: () => fetchPath(routeId),
       staleTime: Infinity,
     });
     return data.path;
@@ -50,61 +108,44 @@ export default function App() {
 
   return (
     <div className="app">
-      <header className="header">
-        <h1>서울 실시간 버스 위치</h1>
-        <StatusBar
-          isPending={isPending}
-          error={error}
-          data={data}
-          count={buses.length}
-          updatedAt={dataUpdatedAt}
-        />
-      </header>
-      {/* 지도 위에 달릴지 말지 카드(이슈 #14)를 띄운다. ron-stage는 둘을 함께 담는 틀이다 (runornot.css) */}
+      {/* 제목·범례 판은 두지 않는다(2026-12-02 사용자 결정). 버스 위치가 틀릴 수 있을 때의 경고만, 있을 때 띄운다. */}
+      {(error || stale || USE_MOCK) && (
+        <header className="header">
+          <StatusBar error={error} stale={stale} />
+        </header>
+      )}
+      {/* 지도 위에 목적지 경로 카드를 띄운다. ron-stage는 둘을 함께 담는 틀이다 (runornot.css) */}
       <div className="ron-stage">
         <MapView
           buses={buses}
-          receivedAt={dataUpdatedAt}
+          receivedAt={receivedAt}
           myPosition={myPosition}
           onLocate={locate}
           loadPath={loadPath}
+          moveMs={refreshMs}
+          trip={drawn}
+          targetVehId={trip?.targetVehId ?? null}
+          backupVehIds={trip?.backupVehIds ?? NO_BACKUPS}
+          missedVehIds={trip?.missedVehIds ?? NO_BACKUPS}
+          showAllBuses={Boolean(trip?.showAll)}
+          overlay={trip?.overlay ?? null}
         />
-        <RunOrNot onPosition={setMyPosition} />
+        <TripCard onPosition={setMyPosition} onTripChange={setTrip} />
       </div>
       <footer className="footer">
-        버스 위치 데이터: 서울특별시 (공공데이터포털)
+        버스 데이터: 서울특별시 (공공데이터포털) · 장소 검색: TMAP
       </footer>
     </div>
   );
 }
 
-// 지도 위쪽 상태 줄: 노선, 버스 수, 마지막 갱신 시각, 오류와 지연 안내
-function StatusBar({ isPending, error, data, count, updatedAt }) {
-  const time = updatedAt ? new Date(updatedAt).toLocaleTimeString("ko-KR") : "-";
-  // 사람들이 쓰는 노선 번호("753"). 달릴지 말지 카드가 받는 정류소 목록에 들어 있어서 그것을 같이 쓴다(한 번만 받는다).
-  const routeName = useQuery({ queryKey: ["stops", ROUTE_ID], queryFn: () => fetchStops(ROUTE_ID), staleTime: Infinity, retry: 1 })
-    .data?.routeName;
-
+// 지도 위쪽의 경고: 서울시 응답이 늦어 예전 위치를 보여 줄 때, 버스 위치를 받지 못했을 때. (개발 중에는 MOCK 표시)
+function StatusBar({ error, stale }) {
   return (
     <div className="status">
-      <span>{routeName ? `${routeName}번` : `노선 ${ROUTE_ID}`}</span>
       {USE_MOCK && <span className="badge">MOCK 데이터</span>}
-      {isPending && <span>불러오는 중…</span>}
-      {data && (
-        <span>
-          버스 {count}대 · 마지막 갱신 {time}
-        </span>
-      )}
-      {/* stale: 서울시 API가 실패해서 서버가 예전 데이터를 대신 준 경우 */}
-      {data?.stale && <span className="warn">서울시 API 응답 지연 중: {data.ageSeconds}초 전 데이터</span>}
-      {/* 이전 데이터가 있어도 이번 요청이 실패하면 알려 준다. 지도에는 이전 위치가 남는다. */}
-      {error && <span className="warn">{error.message}</span>}
-      {/* 범례: 마커 색의 뜻 (index.css의 .bus-icon 색과 같다) */}
-      <span className="legend">
-        <span><i style={{ background: "#16a34a" }} />운행 중</span>
-        <span><i style={{ background: "#dc2626" }} />정차 중</span>
-        <span><i style={{ background: "#6b7280" }} />판정 전</span>
-      </span>
+      {stale && <span className="warn">서울시 응답이 늦어요: {stale.ageSeconds}초 전 위치</span>}
+      {error && <span className="warn">버스 위치를 받지 못했어요</span>}
     </div>
   );
 }

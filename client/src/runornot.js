@@ -19,7 +19,6 @@ export const COARSE_MAX_AGE_MS = 60_000; // 덜 정밀한 위치는 1분 안에 
 const FAKE_POSITION = parsePosition(import.meta.env.VITE_FAKE_POSITION);
 
 const PLACES_KEY = "runornot.places"; // 저장해 둔 장소들 (이 브라우저에만 있다. 서버로 보내지 않는다)
-const STOP_KEY = "runornot.stop"; // 마지막으로 고른 정류소
 
 function parsePosition(text) {
   const [lat, lng] = String(text ?? "").split(",").map(Number);
@@ -31,11 +30,6 @@ async function getJson(url, options) {
   const res = await fetch(url, options);
   if (!res.ok) throw new Error(`서버 응답 오류 (${res.status})`);
   return res.json();
-}
-
-// 노선의 정류소 목록. { routeId, stops: [{ seq, id, arsId, name, lat, lng, direction }] }
-export function fetchStops(routeId) {
-  return getJson(USE_MOCK ? "/mock-stops.json" : `/api/stops/${routeId}`);
 }
 
 // 달릴지 말지를 묻는다. 내 위치는 주소(URL)에 넣지 않고 본문으로 보낸다.
@@ -117,15 +111,6 @@ export function distanceM(a, b) {
   return Math.hypot(dx, dy);
 }
 
-export function nearestStop(stops, position) {
-  let best = null;
-  for (const stop of stops) {
-    const d = distanceM(position, stop);
-    if (!best || d < best.d) best = { stop, d };
-  }
-  return best?.stop ?? null;
-}
-
 // ---------------------------------------------------------------- 건물 나오는 시간 (이슈의 6번)
 // 저장하는 모양: [{ lat, lng, exitSec, savedAt }]
 // 내 위치와 저장한 장소는 이 브라우저의 localStorage에만 둔다.
@@ -205,21 +190,6 @@ export function measureExit(start, startedAt, onDone) {
   );
   const timer = setTimeout(stop, EXIT_MEASURE_MAX_SEC * 1000);
   return stop;
-}
-
-// ---------------------------------------------------------------- 고른 정류소 기억하기
-export function loadStopKey() {
-  const key = readJson(STOP_KEY, null);
-  return typeof key === "string" ? key : null;
-}
-
-export function saveStopKey(key) {
-  writeJson(STOP_KEY, key);
-}
-
-// 같은 정류소 ID가 노선에 두 번 나올 수 있어서 순번을 같이 쓴다.
-export function stopKey(stop) {
-  return `${stop.id}:${stop.seq}`;
 }
 
 // ---------------------------------------------------------------- 알리기 (이슈의 10번)
