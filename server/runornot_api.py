@@ -373,6 +373,9 @@ def build_answer(
         # 이번 버스가 바로 앞 구간에 들어와 있는가. 그때는 여유를 더 두고, miss 대신 tight나 unlikely로 답한다
         "busInLastSection": last_section,
         "nextBusSec": None if next_bus is None else round(next_bus),
+        # 이번 버스·다음 버스의 차량 ID. 버스 위치 응답의 vehId와 같아서, 화면이 지도에서 탈 버스를 눈에 띄게 한다
+        "busVehId": coming[0].veh_id if coming else None,
+        "nextBusVehId": coming[1].veh_id if len(coming) > 1 else None,
         "mySec": {name: round(sec) for name, sec in my_sec.items()},
         "walkM": round(walk_m),
         "walkSource": source,             # tmap: 걷는 길, straight: 남북 + 동서 거리로 대신함 (횡단보도 대기 없음)
@@ -393,10 +396,13 @@ def far_answer(stop, away_m: float) -> dict:
     계산해 봐야 뜻이 없고, 걷는 길(TMAP)과 신호를 부르면 한도만 쓴다. 그래서 그 전에 가려낸다.
     """
     km = away_m / 1000
-    detail = [f"약 {km:.0f} km 떨어져 있어요" if km >= 10 else f"약 {km:.1f} km 떨어져 있어요"]
+    distance = f"약 {km:.0f} km" if km >= 10 else f"약 {km:.1f} km"
+    detail = [f"{distance} 떨어져 있어요"]
     return {
-        "answer": "far", "headline": headline("far"), "detail": detail, "message": ". ".join([headline("far")] + detail) + ".",
-        "busEtaSec": None, "busInLastSection": False, "nextBusSec": None, "mySec": None,
+        "answer": "far", "headline": headline("far"), "detail": detail,
+        "message": f"{headline('far')}. 정류소가 {distance} 떨어져 있습니다.",
+        "busEtaSec": None, "busInLastSection": False, "nextBusSec": None, "busVehId": None, "nextBusVehId": None,
+        "mySec": None,
         "walkM": round(away_m), "walkSource": "straight", "crosswalks": [], "unknownSignals": None, "unknownWaitSec": 0,
         "stop": {"id": stop.stop_id, "seq": stop.seq, "name": stop.name},
     }

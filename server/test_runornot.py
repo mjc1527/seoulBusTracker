@@ -374,9 +374,11 @@ def test_detail_leaves_out_a_time_it_does_not_know():
 
 
 def test_message_joins_the_headline_and_the_detail_for_speech():
-    assert message("walk", next_bus_sec=2400, bus_eta_sec=1186) == "걸으세요. 버스 19분 뒤."
-    assert message("run", 540, 200) == "뛰세요. 버스 3분 뒤. 다음 버스 9분 뒤."
-    assert message("tight", 540, 50) == "전속력으로 달리세요. 버스 곧 도착. 놓칠 수도 있어요. 다음 버스 9분 뒤."
+    # 소리는 문장으로 말한다 (2026-12-02 사용자 요청: "몇 분 뒤 도착합니다")
+    assert message("walk", next_bus_sec=2400, bus_eta_sec=1186) == "걸으세요. 버스는 19분 뒤 도착합니다."
+    assert message("run", 540, 200) == "뛰세요. 버스는 3분 뒤 도착합니다. 다음 버스는 9분 뒤 도착합니다."
+    assert message("tight", 540, 50) == ("전속력으로 달리세요. 버스가 곧 도착합니다. 놓칠 수도 있습니다. "
+                                         "다음 버스는 9분 뒤 도착합니다.")
     assert message("miss") == "다음 버스를 타세요."
     assert message("unknown") == "버스 정보가 없어요. 잠시 뒤에 다시 눌러 주세요."
 

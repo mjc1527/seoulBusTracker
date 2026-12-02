@@ -88,7 +88,7 @@ def test_bus_times_feeds_the_verdict():
     # 그대로 판정과 알리는 말에 들어간다.
     answer = decide(this_bus, {"walk": 500, "run": 300, "sprint": 200}, margin_sec=30)
     assert answer == "run"
-    assert message(answer, next_bus, this_bus) == "뛰세요. 버스 7분 뒤. 다음 버스 17분 뒤."
+    assert message(answer, next_bus, this_bus) == "뛰세요. 버스는 7분 뒤 도착합니다. 다음 버스는 17분 뒤 도착합니다."
 
 
 def test_bus_times_tells_unknown_apart():
