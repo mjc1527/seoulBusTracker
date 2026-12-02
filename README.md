@@ -54,8 +54,7 @@ Ubuntu 기본 apt의 Node 18에서는 `npm run dev`가 실행되지 않으므로
 2. `client/.env` 파일을 만든다. 이 파일은 커밋하지 않는다.
    ```
    VITE_CARTO_KEY=발급받은키
-   # 아래 두 줄은 선택
-   VITE_ROUTE_ID=100100118   # 보여 줄 노선 ID(9자리). 없으면 100100118
+   # 아래 줄은 선택
    VITE_USE_MOCK=1           # 1이면 서버 대신 client/public/mock-buses.json을 읽는다
    ```
 3. (mock 모드가 아니면) 서버를 먼저 켠다: `server/` 폴더에서 `python -m uvicorn main:app`
@@ -66,7 +65,7 @@ Ubuntu 기본 apt의 Node 18에서는 `npm run dev`가 실행되지 않으므로
    npm run dev        # 개발 서버 실행
    ```
 
-브라우저에서 http://localhost:5173 을 열면 노선의 버스가 지도에 보이고 15초마다 갱신된다. 마커는 버스 그림이 든 동그란 핀이며, 핀의 뾰족한 끝이 진행 방향을 가리킨다. 색은 초록(운행 중)·빨강(정차 중)·회색(판정 전)이다. 방향을 아직 모르는 버스(첫 보고)는 끝이 없는 동그라미로 보인다.
+브라우저에서 http://localhost:5173 을 열면 내 위치를 묻고 내 주변 지도를 보여 준다. 목적지를 찾으면 그 경로에 나오는 노선들의 버스가 지도에 보이고 갱신된다(노선 하나면 15초, 여럿이면 30초마다). 마커는 버스 그림이 든 동그란 핀이며, 핀의 뾰족한 끝이 진행 방향을 가리킨다. 색은 초록(운행 중)·빨강(정차 중)이다. 첫 보고라 아직 판정하지 못한 버스도 초록으로 그린다. 방향을 아직 모르는 버스(첫 보고)는 끝이 없는 동그라미로 보인다.
 
 - 부드러운 이동: 새 좌표가 오면 마커가 순간이동하지 않고 15초(갱신 주기)에 걸쳐 그 자리로 옮겨 간다. 그래서 마커는 받은 좌표보다 한 주기 늦게 따라간다. 받은 좌표의 시각은 팝업의 "n초 전"에 있다.
 - 노선 보기: 버스를 누르면 그 노선의 경로가 파란 선으로 그려지고, 팝업을 닫으면 사라진다. 경로는 서버의 `/api/path/{노선ID}`에서 받는다(서버가 좌표 보정에 쓰려고 받아 둔 것이라 서울시 API를 더 부르지 않는다).
@@ -75,7 +74,7 @@ Ubuntu 기본 apt의 Node 18에서는 `npm run dev`가 실행되지 않으므로
 
 ### 호출 한도 주의
 
-화면을 열어 두면 15초마다 서버를 부르고, 서버는 캐시가 끝날 때마다 서울시 API를 1번 부른다. 시간당 약 240건이므로 하루 한도(약 1,000건)를 4시간 남짓이면 다 쓴다.
+화면을 열어 두면 15초마다 서버를 부르고, 서버는 캐시가 끝날 때마다 서울시 API를 1번 부른다. 시간당 약 240건이다. 버스위치 API는 운영 계정이라 하루 10,000건까지 부를 수 있고, 서버는 9,000건에서 스스로 멈춘다(`DAILY_LIMIT`). 개발 계정 키(하루 약 1,000건)로 돌릴 때는 `DAILY_LIMIT=900`으로 둔다.
 화면 모양을 고칠 때는 `VITE_USE_MOCK=1`로 개발하고, 실제 API는 마지막 확인에만 쓴다. 탭이 보이지 않을 때는 화면이 서버를 부르지 않는다.
 
 ## Docker로 실행
@@ -131,12 +130,14 @@ Docker와 Docker Compose가 필요하다(Windows·macOS는 Docker Desktop, Ubunt
 | Vite | 화면 개발 서버·빌드 | MIT | https://github.com/vitejs/vite |
 | Leaflet | 지도 표시 | BSD-2-Clause | https://github.com/Leaflet/Leaflet |
 | TanStack Query | 서버 데이터를 15초마다 받아 오기 | MIT | https://github.com/TanStack/query |
+| Pretendard | 화면 글꼴 (CDN으로 받는다) | SIL OFL 1.1 | https://github.com/orioncactus/pretendard |
 | Docker Compose | 서버와 화면을 한 번에 실행 | Apache-2.0 | https://github.com/docker/compose |
 | nginx | Docker로 켤 때 화면 파일을 내보내고 `/api` 요청을 서버로 넘기기 | BSD-2-Clause | https://github.com/nginx/nginx |
 
 ## 데이터와 지도 출처
 
-- 버스 위치 데이터: 서울특별시 (공공데이터포털)
+- 버스 위치·도착·노선·환승경로 데이터: 서울특별시 (공공데이터포털, 공공누리 제1유형 출처표시)
+- 장소 검색: TMAP (SK open API)
 - 지도: © OpenStreetMap contributors, © CARTO (CARTO Basemaps 이용 조건에 따라 키를 받아 쓴다)
 
 각 라이선스는 2026-11-29에 해당 저장소의 LICENSE 파일(SQLite는 공식 copyright 페이지)에서 확인했다. Docker Compose와 nginx는 2026-11-30에 확인했다.
@@ -166,7 +167,7 @@ POST /api/run-or-not
 | `SIGNAL_INTERSECTIONS_CSV` | 신호 교차로 목록 파일의 경로 (아래 도구로 만든다) | 실시간 신호를 받을 교차로를 찾지 못한다 |
 | `SIGNAL_STORE` | 재 둔 신호 모양 파일의 경로. 기본 `signal_patterns.json` | 실시간 신호를 받아도 닿는 순간의 신호를 계산하지 못한다 |
 | `ALLOWED_ROUTES` | 쉼표로 나눈 노선 ID. 적으면 그 노선만 받는다 | 모든 노선을 받는다 |
-| `RUN_TMAP_DAILY_LIMIT` 등 | 하루에 부르는 횟수의 자체 상한. `RUN_ARRIVE_`, `RUN_STOPS_`, `RUN_TMAP_`, `RUN_TDATA_` + `DAILY_LIMIT` | 기본 800, 50, 800, 800 |
+| `RUN_TMAP_DAILY_LIMIT` 등 | 하루에 부르는 횟수의 자체 상한. `RUN_ARRIVE_`, `RUN_STOPS_`, `RUN_TMAP_`, `RUN_TDATA_` + `DAILY_LIMIT` | 기본 9000, 9000, 800, 800 |
 
 이름이 비슷한 "국토교통부_(TAGO)_버스도착정보"는 서울을 다루지 않는다. 서울특별시의 것을 신청한다.
 키와 위 파일들은 저장소에 올리지 않는다.
@@ -205,7 +206,7 @@ python measure_signals.py 2589       # 교차로 하나의 보행 신호를 5분
 | `unknown` | 버스 정보가 없어요 | 잠시 뒤에 다시 눌러 주세요 |
 | `far` | 정류소가 너무 멀어요 | 약 12 km 떨어져 있어요 (정류소가 3 km보다 멀 때. 걷는 길과 신호를 부르지 않는다) |
 
-말은 서버가 만든다(`runornot.py`의 `ANSWERS`, `NOTES`). 소리로 읽는 말(`message`)은 위 둘을 이은 것이다.
+말은 서버가 만든다(`runornot.py`의 `ANSWERS`, `NOTES`). 소리로 읽는 말(`message`)은 같은 내용을 문장으로 말한다(`SPOKEN_NOTES`, `arrives`). 예: "뛰세요. 버스는 3분 뒤 도착합니다. 다음 버스는 9분 뒤 도착합니다."
 
 - 화면 코드는 `client/src/RunOrNot.jsx`(패널), `runornot.js`(서버에 묻기·위치·저장·알리기), `runornot.css`에 있다. `App.jsx`에는 지도와 카드를 함께 담는 틀(`ron-stage`)만 넣었다.
 - 정류소 목록은 서버의 `GET /api/stops/{노선 ID}`에서 받는다.
@@ -215,7 +216,7 @@ python measure_signals.py 2589       # 교차로 하나의 보행 신호를 5분
 - 내 위치와 저장한 장소는 이 브라우저(localStorage)에만 둔다. 서버에 저장하지 않는다.
 - 브라우저의 위치 기능은 `localhost`나 HTTPS에서만 켜진다. 휴대폰으로 여는 방법은 아래 "휴대폰으로 열기"에 있다.
 - 책상에서 확인할 때는 `client/.env`에 `VITE_FAKE_POSITION=37.4961,126.9571`처럼 적으면 그 좌표를 내 위치로 쓴다. 노트북의 위치는 수백 m씩 틀리기 때문이다. 시연할 때는 지운다.
-- `VITE_USE_MOCK=1`이면 정류소 목록과 답도 `client/public/`의 `mock-stops.json`, `mock-run-or-not.json`에서 읽는다. 답은 지어낸 값이다.
+- `VITE_USE_MOCK=1`이면 장소·경로·답도 `client/public/`의 `mock-places.json`, `mock-trip.json`, `mock-run-or-not.json`에서 읽는다. 모두 지어낸 값이다.
 
 ### 휴대폰으로 열기 (안드로이드, 아이폰)
 
@@ -253,3 +254,16 @@ cd server
 pip install -r requirements-dev.txt
 pytest
 ```
+
+## 목적지 경로
+
+목적지를 이름으로 찾으면, 버스로 가는 경로 후보를 "지금 출발하면 언제 도착하나" 순서로 줄 세우고 고르지 않아도 1등 경로로 바로 안내한다. 1등 경로의 정류소에서 탈 수 있는 버스들(그 정류소에서 타는 모든 후보의 이번 버스·다음 버스)을 목적지에 닿는 순서로 늘어놓은 "프런티어"의 맨 앞 버스를 타라고 하고, 놓치면 탈 다음 버스도 같이 알려 준다. 정류소로 가는 동안·기다리는 동안 30초마다 프런티어를 다시 구해(`POST /api/frontier`), 맨 앞 버스를 놓치면 다음 버스를 맨 앞으로 올리고 소리로 알린다("506번은 놓쳤어요. 501번을 타세요…"). 정류소에 닿았다가 150 m 넘게 멀어지면 버스를 탄 것으로 보고 그만 구한다. 다른 정류소에서 타는 경로는 "다른 경로"에 접어 둔다. 버스를 타고 가다 내릴 정류소에 가까워지면 누르지 않아도 "곧 내리세요"와 갈아탈 버스의 걸으세요/뛰세요를 소리로 알린다. 지도에는 후보들에 나오는 노선의 버스를 모두 띄우고(고른 경로에 없는 노선은 흐리게), 고른 경로의 탈 곳·갈아탈 곳·내릴 곳과 그 사이의 노선 선, 목적지를 그린다.
+
+- 목적지는 TMAP 장소 검색(`/tmap/pois`, 걷는 길과 같은 `TMAP_APP_KEY`)으로 찾는다. 건물·학교·역·가게·주소를 찾고, TMAP이 안 되면 서울시 장소 검색(정류소·역 위주)으로 찾는다. 찾은 결과는 6시간만 기억한다(TMAP 자료는 24시간 넘게 둘 수 없다).
+- 경로 후보는 서울시 "대중교통환승경로 조회 서비스"(getPathInfoByBus)에서 받는다. 공공데이터포털에서 따로 활용신청해야 한다(같은 `SEOUL_BUS_KEY`).
+- 서울시의 소요 시간은 "버스가 바로 온다"고 본 값이다. 서버(`server/trip.py`)가 후보마다 다시 계산한다: 첫 정류소까지 걸리는 시간과 실시간 도착으로 탈 수 있는 버스를 고르고(달릴지 말지와 같은 계산), 그 버스가 내릴 정류소에 닿는 시각, 환승 정류소에서 기다리는 시간, 목적지까지 걷는 시간을 더해 도착이 빠른 순서로 줄 세운다. 도착 예측에 그 버스가 없으면 노선의 "정류소 하나 지나는 시간"으로 늘려 잡고 "예상"이라고 표시한다.
+- 주소: `GET /api/places?q=이름`, `POST /api/trip`(본문 `lat, lng, destLat, destLng`). 갈아탈 버스의 안내는 기존 `POST /api/run-or-not`을 쓴다.
+- 자동 안내는 휴대폰 화면이 켜져 있어야 한다. 화면이 꺼지거나 다른 앱으로 가면 브라우저가 위치와 소리를 멈춘다.
+- 호출 한도: 검색 한 번에 경로 조회 1번, 후보에 나오는 노선마다 도착정보 1번(20초 기억), 첫 정류소마다 TMAP 1번을 부른다. 지도는 노선이 여럿이면 버스 위치를 30초마다(노선 하나면 15초) 받고, 노선은 많아야 4개만 띄운다(`client/src/trip.js`의 `MAX_MAP_ROUTES`, `MULTI_REFRESH_MS`).
+- 설정(`server/.env`, 모두 선택): `RUN_PATH_DAILY_LIMIT`·`RUN_PLACE_DAILY_LIMIT`·`RUN_POI_DAILY_LIMIT`(하루 자체 상한, 기본 9000 · 9000 · 300), `BUS_PATHINFO_API_BASE`.
+- 버스만 다룬다. 지하철이 섞인 경로는 빼고, 버스만으로 된 후보만 보여 준다.
