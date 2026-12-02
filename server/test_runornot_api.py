@@ -32,6 +32,7 @@ def test_build_answer_with_everything_available():
     answer = build_answer(STOP, START, [stop_row()], ROUTE, [SIGNAL, NO_SIGNAL], [GATE], store_at(NOW),
                           {"2589": (NOW - 1, row)}, NOW)
     assert answer["busEtaSec"] == 460 and answer["nextBusSec"] == 1047
+    assert answer["busVehId"] == "111033035" and answer["nextBusVehId"] == "111033543"   # 지도에서 탈 버스를 찾는 데 쓴다
     assert answer["walkM"] == 190 and answer["walkSource"] == "tmap"
     assert answer["crosswalks"] == [{"atM": 152, "lengthM": 20, "signal": "live"}]
     assert answer["unknownSignals"] == 0
@@ -39,7 +40,7 @@ def test_build_answer_with_everything_available():
     assert answer["mySec"]["walk"] == 218
     assert answer["answer"] == "walk"
     assert (answer["headline"], answer["detail"]) == ("걸으세요", ["버스 7분 뒤"])
-    assert answer["message"] == "걸으세요. 버스 7분 뒤."
+    assert answer["message"] == "걸으세요. 버스는 7분 뒤 도착합니다."
     assert answer["stop"] == {"id": "119000076", "seq": 51, "name": "숭실대중문앞"}
 
 
@@ -154,7 +155,7 @@ def test_endpoint_answers(client):
     r = client.post("/api/run-or-not", json=BODY)
     assert r.status_code == 200
     data = r.json()
-    assert data["answer"] == "walk" and data["message"] == "걸으세요. 버스 7분 뒤."
+    assert data["answer"] == "walk" and data["message"] == "걸으세요. 버스는 7분 뒤 도착합니다."
     assert data["busEtaSec"] == pytest.approx(460, abs=2)
     assert data["stop"]["name"] == "숭실대중문앞"
     # 걷는 길은 내 위치에서 정류소까지로 묻고, 신호는 횡단보도 곁의 교차로만 받는다.

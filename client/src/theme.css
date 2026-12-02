@@ -1,0 +1,682 @@
+/* 화면의 겉모습 (2026-12-02)
+   index.css·runornot.css 위에 덧씌운다. 이 파일을 빼면 예전 모양으로 돌아간다 (App.jsx의 import 한 줄).
+
+   방향: 웹 디자인 수상작 모음(Awwwards, CSS Design Awards, Siteinspire, GDWEB)에서 자주 보이는 것을 버스 화면에 맞게 가져왔다.
+     - 지도를 화면 가득. 제목·범례·카드는 지도 위에 떠 있는 반투명 유리판
+     - 글자는 크고 굵게, 자간은 조금 좁게 (Pretendard)
+     - 색은 하나로 강조: 진한 남색 바탕의 단추, 답의 종류는 색이 칠해진 판
+     - 바닥 지도는 연한 회색(CARTO Positron)이라 노선 선과 빛나는 탈 버스가 눈에 띈다 */
+
+:root {
+  --ink: #0f172a;          /* 글자 */
+  --ink-soft: #475569;     /* 덜 중요한 글자 */
+  --line: rgba(15, 23, 42, 0.08);
+  --brand: #1d4ed8;        /* 강조 단추 */
+  --brand-2: #4f46e5;
+  --glass: rgba(255, 255, 255, 0.82);
+  --glass-line: rgba(255, 255, 255, 0.7);
+  --shadow: 0 18px 50px rgba(15, 23, 42, 0.18), 0 2px 6px rgba(15, 23, 42, 0.08);
+  --radius: 24px;
+}
+
+body {
+  font-family: "Pretendard Variable", Pretendard, system-ui, -apple-system, "Segoe UI", "Noto Sans KR", sans-serif;
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+  word-break: keep-all; /* 한국어를 낱말 단위로 줄바꿈한다 ("달리세/요"처럼 끊기지 않게) */
+}
+
+/* ---------------------------------------------------------------- 화면 짜임: 지도가 가득, 나머지는 위에 뜬다 */
+.app {
+  position: relative;
+}
+
+.header {
+  position: absolute;
+  top: 14px;
+  left: 62px; /* 확대·축소 단추 오른쪽 */
+  z-index: 1200;
+  padding: 10px 16px;
+  border: 1px solid var(--glass-line);
+  border-bottom: 1px solid var(--glass-line);
+  border-radius: 18px;
+  background: var(--glass);
+  backdrop-filter: blur(16px) saturate(1.4);
+  -webkit-backdrop-filter: blur(16px) saturate(1.4);
+  box-shadow: var(--shadow);
+}
+
+.header h1 {
+  font-size: 17px;
+  font-weight: 800;
+  letter-spacing: -0.4px;
+}
+
+.status {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+.legend {
+  gap: 12px;
+}
+
+.legend i {
+  width: 8px;
+  height: 8px;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.9);
+}
+
+.footer {
+  position: absolute;
+  right: 8px;
+  bottom: 22px; /* 지도 출처(OpenStreetMap, CARTO) 바로 위 */
+  z-index: 1000;
+  padding: 1px 6px;
+  border: 0;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.75);
+  font-size: 11px;
+  color: var(--ink-soft);
+}
+
+/* ---------------------------------------------------------------- 지도 단추 */
+.leaflet-bar {
+  border: 0 !important;
+  border-radius: 14px !important;
+  overflow: hidden;
+  box-shadow: var(--shadow) !important;
+}
+
+.leaflet-bar a,
+.locate-btn {
+  color: var(--ink) !important;
+}
+
+/* ---------------------------------------------------------------- 카드: 유리판 */
+.ron {
+  bottom: 30px;
+  left: 16px;
+  width: min(380px, calc(100% - 32px));
+  padding: 18px;
+  border: 1px solid var(--glass-line);
+  border-radius: var(--radius);
+  background: var(--glass);
+  backdrop-filter: blur(18px) saturate(1.5);
+  -webkit-backdrop-filter: blur(18px) saturate(1.5);
+  box-shadow: var(--shadow);
+  color: var(--ink);
+}
+
+/* 검색: 둥근 칸 + 돋보기 */
+.trip-input {
+  height: 52px;
+  padding: 0 18px 0 46px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #fff
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.4' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='7'/%3E%3Cpath d='M20 20l-3.5-3.5'/%3E%3C/svg%3E")
+    no-repeat 16px center;
+  font-weight: 600;
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+.trip-input:focus {
+  outline: none;
+  border-color: var(--brand);
+  box-shadow: 0 0 0 4px rgba(29, 78, 216, 0.15);
+}
+
+/* 단추: 모두 알약 모양. 강조 단추는 남색→보라 */
+.ron-pill {
+  height: 48px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #fff;
+  font-weight: 700;
+  letter-spacing: -0.2px;
+  transition: transform 0.12s, box-shadow 0.12s, background 0.12s;
+}
+
+.ron-pill:hover {
+  background: #f8fafc;
+}
+
+.ron-pill:active {
+  transform: scale(0.97);
+}
+
+.ron-primary,
+.ron-primary:hover {
+  border: 0;
+  background: linear-gradient(135deg, var(--brand), var(--brand-2));
+  color: #fff;
+  box-shadow: 0 8px 20px rgba(79, 70, 229, 0.35);
+}
+
+.ron-pill:disabled {
+  border: 0;
+  background: #e2e8f0;
+  color: #94a3b8;
+  box-shadow: none;
+}
+
+.trip-go {
+  padding: 0 20px;
+}
+
+/* 도착·추천 꼬리표 */
+.ron-route {
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--ink);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+}
+
+.trip-dest-name {
+  font-size: 17px;
+  font-weight: 800;
+  letter-spacing: -0.4px;
+}
+
+.trip-link {
+  font-weight: 600;
+  color: var(--brand);
+}
+
+.trip-pick {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+/* 구간 목록: 타는 차례를 숫자 동그라미로 */
+.trip-legs {
+  margin: 12px 0 10px;
+  padding: 0;
+  list-style: none;
+  counter-reset: leg;
+  font-size: 14px;
+}
+
+.trip-legs li {
+  position: relative;
+  padding: 2px 0 2px 30px;
+  counter-increment: leg;
+}
+
+.trip-legs li::before {
+  content: counter(leg);
+  position: absolute;
+  left: 0;
+  top: 2px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #e2e8f0;
+  color: var(--ink-soft);
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 20px;
+  text-align: center;
+}
+
+.trip-legs li.now::before {
+  background: var(--brand);
+  color: #fff;
+}
+
+/* ---------------------------------------------------------------- 답: 색이 칠해진 판 */
+.ron-answer {
+  margin-top: 6px;
+  padding: 16px 18px;
+  border: 0;
+  border-radius: 20px;
+  background: linear-gradient(135deg, #64748b, #94a3b8);
+  color: #fff;
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.15);
+}
+
+.ron-answer.ron-good {
+  background: linear-gradient(135deg, #059669, #22c55e);
+}
+
+.ron-answer.ron-hurry {
+  background: linear-gradient(135deg, #d97706, #fbbf24);
+}
+
+.ron-answer.ron-rush {
+  background: linear-gradient(135deg, #dc2626, #f97316);
+}
+
+.ron-answer.ron-wait {
+  background: linear-gradient(135deg, #334155, #64748b);
+}
+
+.ron-head {
+  font-size: 28px;
+  font-weight: 800;
+  letter-spacing: -1px;
+}
+
+.ron-rest {
+  font-size: 16px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.9);
+}
+
+.ron-caution {
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.ron-caution::before {
+  content: "⚠ ";
+}
+
+/* 놓치면 탈 버스 */
+.trip-backup {
+  margin-top: 10px;
+  padding: 10px 14px;
+  border: 1px dashed rgba(245, 158, 11, 0.6);
+  border-radius: 16px;
+  background: rgba(255, 251, 235, 0.8);
+}
+
+.trip-backup-title {
+  font-weight: 700;
+  color: #b45309;
+}
+
+/* 목록 줄 (찾은 장소, 경로 후보) */
+.trip-row {
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.9);
+  transition: transform 0.12s, box-shadow 0.12s;
+}
+
+.trip-row:hover {
+  background: #fff;
+  transform: translateY(-1px);
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.08);
+}
+
+.trip-row.cand.picked {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.18);
+}
+
+.cand-head {
+  font-weight: 700;
+}
+
+.ron-warn {
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: #fef2f2;
+}
+
+.trip-others,
+.ron-more {
+  border-top-color: var(--line);
+}
+
+/* 움직임 줄이기 */
+@media (prefers-reduced-motion: reduce) {
+  .ron-pill,
+  .trip-row {
+    transition: none;
+  }
+}
+
+/* 좁은 화면: 카드는 아래쪽에 가득, 제목판은 위에 가득 */
+@media (max-width: 600px) {
+  .header {
+    left: 56px;
+    right: 8px;
+    top: 8px;
+    padding: 8px 12px;
+  }
+
+  .ron {
+    left: 8px;
+    bottom: 26px;
+    width: calc(100% - 16px);
+    padding: 14px;
+    border-radius: 22px;
+  }
+
+  .ron-head {
+    font-size: 26px;
+  }
+
+  /* 탄 뒤의 경유 정류소: 휴대폰에서는 다섯 줄쯤만 보이고 나머지는 넘겨 본다. 카드가 지도를 다 가리지 않게 */
+  .ron .trip-ride-stops {
+    max-height: 150px;
+  }
+}
+
+/* 놓친 버스 (카드): 정류소에 오지만 지금 가도 늦는 버스 */
+.trip-missed {
+  margin-top: 8px;
+  padding: 8px 14px;
+  border-radius: 14px;
+  background: #f1f5f9;
+  font-size: 14px;
+  color: #64748b;
+}
+
+.trip-missed-row {
+  display: block;
+}
+
+.trip-missed-row b {
+  color: #475569;
+}
+
+.trip-missed-title {
+  display: block;
+  font-size: 12px;
+  font-weight: 700;
+  color: #64748b;
+}
+
+/* 다른 경로: 한 줄 ("501 숭실대입구역 | 13:51 도착 (53분) 예상"). 넘치면 끝을 … 으로 */
+.trip-other {
+  min-height: 40px;
+  padding: 9px 14px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 14px;
+  color: var(--ink-soft);
+}
+
+.trip-other b {
+  margin-right: 4px;
+  color: var(--ink);
+  font-size: 15px;
+}
+
+.trip-other-sep {
+  margin: 0 4px;
+  color: #cbd5e1;
+}
+
+.trip-others .trip-list {
+  gap: 4px;
+}
+
+/* 맨 위의 그림 단추 두 개 (↻ 다시 확인, ✕ 끝내기) */
+.trip-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: #f1f5f9;
+  color: var(--ink-soft);
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, transform 0.12s;
+}
+
+.trip-icon:hover {
+  background: #e2e8f0;
+  color: var(--ink);
+}
+
+.trip-icon:active {
+  transform: scale(0.92);
+}
+
+.trip-icon:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.trip-icon:disabled svg {
+  animation: trip-spin 0.9s linear infinite; /* 확인하는 동안 돈다 */
+}
+
+@keyframes trip-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* 답 판: 누르면 자세히가 펼쳐진다. 오른쪽 아래의 작은 꺾쇠가 그걸 알린다 */
+.trip-answer {
+  position: relative;
+  border-radius: 20px;
+  cursor: pointer;
+  outline: none;
+}
+
+.trip-answer:focus-visible {
+  box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.4);
+}
+
+.trip-answer::after {
+  content: "";
+  position: absolute;
+  right: 18px;
+  bottom: 16px;
+  width: 8px;
+  height: 8px;
+  border-right: 2.5px solid rgba(255, 255, 255, 0.85);
+  border-bottom: 2.5px solid rgba(255, 255, 255, 0.85);
+  transform: rotate(45deg);
+  transition: transform 0.15s;
+}
+
+.trip-answer.open::after {
+  bottom: 12px;
+  transform: rotate(-135deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trip-icon:disabled svg {
+    animation: none;
+  }
+}
+
+/* 자세히: 정류소까지 거리 한 줄 + 버스 시간 대 걸음 셋의 막대.
+   세로 점선이 버스가 오는 시간이다. 막대가 그 안에 들면 탈 수 있다. 지금 답의 막대만 답의 색 */
+.ron-facts2 {
+  --tone: #64748b;
+  font-size: 13px;
+}
+
+.ron-facts2.tone-good {
+  --tone: #16a34a;
+}
+
+.ron-facts2.tone-hurry {
+  --tone: #f59e0b;
+}
+
+.ron-facts2.tone-rush {
+  --tone: #ea580c;
+}
+
+.facts-stop {
+  margin: 0 0 10px;
+  font-size: 14px;
+  color: var(--ink-soft);
+}
+
+.facts-stop b {
+  color: var(--ink);
+}
+
+.facts-exit {
+  font-size: 12px;
+}
+
+.facts-bars {
+  position: relative;
+  display: grid;
+  gap: 7px;
+  padding-top: 18px; /* 버스 꼬리표 자리 */
+}
+
+.facts-row {
+  display: grid;
+  grid-template-columns: 44px 1fr 62px;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-soft);
+}
+
+.facts-track {
+  height: 8px;
+  border-radius: 999px;
+  background: #eef2f7;
+  overflow: hidden;
+}
+
+.facts-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: #cbd5e1;
+}
+
+.facts-time {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.facts-row.on {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.facts-row.on .facts-fill {
+  background: var(--tone);
+}
+
+/* 버스가 오는 시간: 막대 칸 위의 세로 점선과 꼬리표 (자리는 RunOrNot.jsx가 left로 정한다) */
+.facts-bus {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 0;
+  border-left: 2px dashed var(--ink);
+  transform: translateX(-1px);
+  pointer-events: none;
+}
+
+.facts-bus span {
+  position: absolute;
+  top: -2px;
+  left: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+/* 탄 뒤: 경유 정류소 목록. 왼쪽 세로선에 점을 찍고, 내릴 정류소는 진하게 */
+.trip-ride {
+  margin-top: 6px;
+}
+
+.trip-ride-title {
+  margin: 0 0 8px;
+  font-size: 15px;
+  color: var(--ink-soft);
+}
+
+.trip-ride-title b {
+  color: var(--ink);
+}
+
+.trip-ride-stops {
+  position: relative;
+  max-height: 240px;
+  margin: 0;
+  padding: 0 0 0 18px;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.trip-ride-stops::before {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: 8px;
+  bottom: 8px;
+  width: 2px;
+  background: #cbd5e1;
+}
+
+.trip-ride-stops li {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 0;
+  font-size: 14px;
+}
+
+.trip-ride-stops li::before {
+  content: "";
+  position: absolute;
+  left: -17px;
+  width: 10px;
+  height: 10px;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background: #94a3b8;
+  box-shadow: 0 0 0 1px #cbd5e1;
+}
+
+.trip-ride-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trip-ride-time {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-soft);
+}
+
+.trip-ride-stops li.off {
+  font-weight: 800;
+}
+
+.trip-ride-stops li.off::before {
+  background: var(--brand);
+  box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.25);
+}
+
+.trip-ride-stops li.off .trip-ride-time {
+  color: var(--ink);
+}
+
+.trip-ride-tag {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--brand);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+}

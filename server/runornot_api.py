@@ -41,7 +41,7 @@ main.py에는 이 파일의 router를 붙이는 줄을 넣었고, 브라우저�
     SIGNAL_STORE         재 둔 신호 모양 파일의 경로 (기본 signal_patterns.json, measure_signals.py가 만든다)
     ALLOWED_ROUTES       쉼표로 나눈 노선 ID. 적으면 그 노선만 받는다 (main.py와 같은 뜻)
     RUN_ARRIVE_DAILY_LIMIT · RUN_STOPS_DAILY_LIMIT · RUN_TMAP_DAILY_LIMIT · RUN_TDATA_DAILY_LIMIT
-                         하루에 부르는 횟수의 자체 상한 (기본 800 · 50 · 800 · 800)
+                         하루에 부르는 횟수의 자체 상한 (기본 9000 · 9000 · 800 · 800. 서울시는 운영 계정 10,000회, TMAP·T Data는 1,000회)
     BUS_ARRIVE_API_BASE · BUS_PATH_API_BASE   서울시 API의 주소 (기본값이 있다)
 """
 import asyncio
@@ -91,8 +91,8 @@ TIMEOUT_SEC = 8.0
 # 횟수는 이 서버가 켜져 있는 동안만 센다. 서버를 다시 켜면 0부터 세고, measure_signals.py나
 # fetch_intersections.py가 같은 키로 부른 횟수는 들어가지 않는다. 그 도구를 쓴 날은 상한을 그만큼 낮춘다.
 DAILY_LIMITS = {
-    "arrive": int(os.getenv("RUN_ARRIVE_DAILY_LIMIT", "800")),
-    "stops": int(os.getenv("RUN_STOPS_DAILY_LIMIT", "50")),
+    "arrive": int(os.getenv("RUN_ARRIVE_DAILY_LIMIT", "9000")),   # 서울시 운영 계정 하루 10,000회
+    "stops": int(os.getenv("RUN_STOPS_DAILY_LIMIT", "9000")),
     "tmap": int(os.getenv("RUN_TMAP_DAILY_LIMIT", "800")),
     "tdata": int(os.getenv("RUN_TDATA_DAILY_LIMIT", "800")),
 }
@@ -325,6 +325,34 @@ def signal_store() -> dict:
 
 
 # ---------------------------------------------------------------- 답 만들기 (계산만)
+def ground_times(start: tuple[float, float], target: tuple[float, float], walk_json: dict | None, infos: list,
+                 intersections: list, store: dict, received: dict, now: float, exit_sec: float = 0.0) -> tuple[dict, dict]:
+    """지금 위치 → target(정류소, 또는 지하철역)까지 땅 위로 걸리는 시간. 걷기·뛰기·전속력마다(신호 대기 포함).
+    버스(build_answer)와 지하철(subway_api)이 같이 쓴다.
+    돌려주는 것: (my_sec, {"walkM", "walkSource", "crosswalks", "unknownSignals", "unknownWaitSec", "_crosswalks"})"""
+    route = parse_tmap_route(walk_json) if walk_json else None
+    if route is not None:
+        crosswalks, unknown = crosswalks_with_signals(route, infos, intersections, store, received, now)
+        walk_m, flat_m, source = route.total_m, route.flat_m, "tmap"
+    else:
+        # 걷는 길을 못 받았다. 남북 거리 + 동서 거리로 대신한다. 어느 횡단보도를 건너는지 알 수 없어서
+        # 횡단보도에서 기다리는 시간이 빠진다. 답이 실제보다 빠르게 나올 수 있다.
+        crosswalks, unknown = [], None
+        walk_m = flat_m = manhattan_m(start[0], start[1], target[0], target[1])
+        source = "straight"
+
+    my_sec = times_by_speed(flat_m, exit_sec, crosswalks)
+    # 신호를 알 수 없는 횡단보도는 위 계산에 없다. 한 곳마다 정해 둔 시간을 기다린다고 보고 더한다.
+    unknown_wait = (unknown or 0) * runornot.UNKNOWN_SIGNAL_WAIT_SEC
+    my_sec = {name: sec + unknown_wait for name, sec in my_sec.items()}
+    return my_sec, {
+        "walkM": round(walk_m), "walkSource": source,
+        "crosswalks": [{"atM": round(c.at_m), "lengthM": round(c.length_m),
+                        "signal": "live" if c.signal is not None else "range"} for c in crosswalks],
+        "unknownSignals": unknown, "unknownWaitSec": round(unknown_wait), "_crosswalks": crosswalks,
+    }
+
+
 def build_answer(
     stop,
     start: tuple[float, float],
@@ -347,21 +375,9 @@ def build_answer(
     next_bus = coming[1].eta_sec if len(coming) > 1 else None
     last_section = bool(coming) and coming[0].in_last_section   # 이번 버스가 내 정류소의 바로 앞 구간에 들어와 있는가
 
-    route = parse_tmap_route(walk_json) if walk_json else None
-    if route is not None:
-        crosswalks, unknown = crosswalks_with_signals(route, infos, intersections, store, received, now)
-        walk_m, flat_m, source = route.total_m, route.flat_m, "tmap"
-    else:
-        # 걷는 길을 못 받았다. 남북 거리 + 동서 거리로 대신한다. 어느 횡단보도를 건너는지 알 수 없어서
-        # 횡단보도에서 기다리는 시간이 빠진다. 답이 실제보다 빠르게 나올 수 있다.
-        crosswalks, unknown = [], None
-        walk_m = flat_m = manhattan_m(start[0], start[1], stop.lat, stop.lng)
-        source = "straight"
-
-    my_sec = times_by_speed(flat_m, exit_sec, crosswalks)
-    # 신호를 알 수 없는 횡단보도는 위 계산에 없다. 한 곳마다 정해 둔 시간을 기다린다고 보고 더한다.
-    unknown_wait = (unknown or 0) * runornot.UNKNOWN_SIGNAL_WAIT_SEC
-    my_sec = {name: sec + unknown_wait for name, sec in my_sec.items()}
+    my_sec, g = ground_times(start, (stop.lat, stop.lng), walk_json, infos, intersections, store, received, now, exit_sec)
+    walk_m, source, crosswalks, unknown, unknown_wait = (g["walkM"], g["walkSource"], g["_crosswalks"],
+                                                         g["unknownSignals"], g["unknownWaitSec"])
     # 버스 시간을 모르면 "다음 버스를 타세요"가 아니라 "모른다"고 답한다.
     answer = "unknown" if this_bus is None else decide(this_bus, my_sec, in_last_section=last_section)
     return {
@@ -373,6 +389,9 @@ def build_answer(
         # 이번 버스가 바로 앞 구간에 들어와 있는가. 그때는 여유를 더 두고, miss 대신 tight나 unlikely로 답한다
         "busInLastSection": last_section,
         "nextBusSec": None if next_bus is None else round(next_bus),
+        # 이번 버스·다음 버스의 차량 ID. 버스 위치 응답의 vehId와 같아서, 화면이 지도에서 탈 버스를 눈에 띄게 한다
+        "busVehId": coming[0].veh_id if coming else None,
+        "nextBusVehId": coming[1].veh_id if len(coming) > 1 else None,
         "mySec": {name: round(sec) for name, sec in my_sec.items()},
         "walkM": round(walk_m),
         "walkSource": source,             # tmap: 걷는 길, straight: 남북 + 동서 거리로 대신함 (횡단보도 대기 없음)
@@ -393,10 +412,13 @@ def far_answer(stop, away_m: float) -> dict:
     계산해 봐야 뜻이 없고, 걷는 길(TMAP)과 신호를 부르면 한도만 쓴다. 그래서 그 전에 가려낸다.
     """
     km = away_m / 1000
-    detail = [f"약 {km:.0f} km 떨어져 있어요" if km >= 10 else f"약 {km:.1f} km 떨어져 있어요"]
+    distance = f"약 {km:.0f} km" if km >= 10 else f"약 {km:.1f} km"
+    detail = [f"{distance} 떨어져 있어요"]
     return {
-        "answer": "far", "headline": headline("far"), "detail": detail, "message": ". ".join([headline("far")] + detail) + ".",
-        "busEtaSec": None, "busInLastSection": False, "nextBusSec": None, "mySec": None,
+        "answer": "far", "headline": headline("far"), "detail": detail,
+        "message": f"{headline('far')}. 정류소가 {distance} 떨어져 있습니다.",
+        "busEtaSec": None, "busInLastSection": False, "nextBusSec": None, "busVehId": None, "nextBusVehId": None,
+        "mySec": None,
         "walkM": round(away_m), "walkSource": "straight", "crosswalks": [], "unknownSignals": None, "unknownWaitSec": 0,
         "stop": {"id": stop.stop_id, "seq": stop.seq, "name": stop.name},
     }

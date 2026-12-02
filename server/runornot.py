@@ -445,9 +445,41 @@ def detail_parts(answer: str, next_bus_sec: float | None = None, bus_eta_sec: fl
     return parts
 
 
-def message(answer: str, next_bus_sec: float | None = None, bus_eta_sec: float | None = None) -> str:
-    """소리와 알림으로 알릴 말. 한마디와 그 아래의 말들을 이어 붙인다. "뛰세요. 버스 3분 뒤. 다음 버스 9분 뒤."
+# 소리로 알릴 때 쓰는 문장. 화면의 짧은 말("버스 3분 뒤")과 달리 끝까지 말하는 문장이다 (합니다체).
+SPOKEN_NOTES = {
+    "tight": "놓칠 수도 있습니다.",
+    "unlikely": "이번 버스는 어렵습니다.",
+    "unknown": "잠시 뒤에 다시 눌러 주세요.",
+}
 
-    화면은 한마디(headline)와 아래의 말들(detail_parts)을 따로 받아 크기를 달리해 쓴다.
+
+def arrives(seconds, subject: str = "버스는") -> str | None:
+    """남은 시간을 문장으로. "버스는 3분 뒤 도착합니다." / 1분이 안 되면 "버스가 곧 도착합니다." 모르면 None.
+
+    subject는 "버스는" 또는 "다음 버스는"처럼 말의 첫머리다. 곧 도착할 때는 "는"을 "가"로 바꾼다.
     """
-    return ". ".join([headline(answer)] + detail_parts(answer, next_bus_sec, bus_eta_sec)) + "."
+    when = _when(seconds)
+    if when is None:
+        return None
+    if when == "곧 도착":
+        return f"{subject[:-1]}가 곧 도착합니다."
+    return f"{subject} {when} 도착합니다."
+
+
+def message(answer: str, next_bus_sec: float | None = None, bus_eta_sec: float | None = None) -> str:
+    """소리와 알림으로 알릴 말. 화면에 쓰는 것과 같은 내용을 문장으로 말한다.
+        "뛰세요. 버스는 3분 뒤 도착합니다. 다음 버스는 9분 뒤 도착합니다."
+    어떤 말을 넣는지는 detail_parts()와 같다 (이번 버스, 덧붙이는 말, 다음 버스).
+    """
+    parts = [headline(answer) + "."]
+    if answer in ("walk", "run", "sprint", "tight", "unlikely"):
+        said = arrives(bus_eta_sec, "버스는")
+        if said:
+            parts.append(said)
+    if answer in SPOKEN_NOTES:
+        parts.append(SPOKEN_NOTES[answer])
+    if answer not in ("walk", "unknown"):
+        said = arrives(next_bus_sec, "다음 버스는")
+        if said:
+            parts.append(said)
+    return " ".join(parts)

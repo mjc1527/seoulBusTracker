@@ -2,6 +2,8 @@ import { useEffect, useRef } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { REFRESH_MS } from "./api.js";
+import { placeIcon } from "./placeIcon.js";
+import { lineColor } from "./trip.js";
 
 // 지도를 처음 보여 줄 위치와 확대 정도 (서울시청 부근)
 const SEOUL_CENTER = [37.5665, 126.978];
@@ -9,18 +11,27 @@ const START_ZOOM = 12;
 
 // 마커의 부드러운 이동 (핵심 기능 2번: "다음 좌표까지 부드럽게 이동시킨다")
 // 새 좌표가 오면 그 자리로 순간이동하지 않고, MOVE_MS 동안 조금씩 옮긴다.
-// MOVE_MS는 갱신 주기(15초)와 같게 둔다. 그래야 도착할 때쯤 다음 좌표가 와서 멈추지 않고 이어서 움직인다.
+// 옮기는 시간은 갱신 주기와 같게 둔다(App.jsx가 moveMs로 넘긴다. 노선 하나면 15초, 여럿이면 30초).
+// 그래야 도착할 때쯤 다음 좌표가 와서 멈추지 않고 이어서 움직인다.
 // (짧게 잡으면 잠깐 움직이고 나머지 시간은 서 있는 것처럼 보인다.)
 // 대신 마커는 받은 좌표보다 늘 한 주기만큼 뒤를 따라간다. 받은 그대로의 시각은 팝업의 "n초 전"에 있다.
-const MOVE_MS = REFRESH_MS;
 const MAX_GLIDE_M = 2000; // 이보다 멀리 뛰면 이동이 아니라 초기화로 보고 바로 옮긴다 (server/main.py의 MAX_JUMP_M과 같다)
 const MIN_GLIDE_M = 1; // 이보다 적게 움직였으면 그냥 옮긴다
 
 // 내 위치 표시
 const LOCATE_ZOOM = 16; // "내 위치" 단추를 눌렀을 때 적어도 이만큼은 확대한다 (정류소와 길이 보이는 정도)
 const ME_COLOR = "#1e6fd9"; // 파랑. 버스 마커의 색(초록·빨강·회색)과 겹치지 않는다
-// 버스를 눌렀을 때 그리는 노선 선. 버스 마커(초록·빨강·회색)가 그 위에서 잘 보이게 옅은 파랑으로 한다.
-const PATH_STYLE = { color: "#1e6fd9", weight: 5, opacity: 0.55, interactive: false };
+// 버스를 눌렀을 때 그리는 노선 선. 노선 전체(가는 길과 오는 길)라서 같은 길에 두 줄로 보이기도 한다.
+// 고른 경로의 선(LEG_COLORS, 굵은 실선)과 헷갈리지 않게 회색 점선으로 가늘게 그린다.
+const PATH_STYLE = { color: "#6b7280", weight: 3, opacity: 0.7, dashArray: "4 6", interactive: false };
+// 고른 경로를 그리는 색. 구간(버스 한 번)마다 하나씩 차례로 쓴다.
+const LEG_COLORS = ["#1e6fd9", "#9333ea", "#ea580c"];
+const DEST_COLOR = "#dc2626";
+// 버스가 탈 정류소까지 오는 길. 탈 버스는 금빛 실선, 놓치면 탈 버스는 옅은 금빛 점선 (마커의 금빛 고리와 같은 색)
+const APPROACH_STYLE = {
+  target: { color: "#f59e0b", weight: 6, opacity: 0.95, interactive: false },
+  backup: { color: "#f59e0b", weight: 4, opacity: 0.6, dashArray: "2 8", lineCap: "round", interactive: false },
+};
 
 const LOCATE_NOTE_MS = 5000; // 위치를 못 받았을 때 안내를 보여 주는 시간
 // 단추의 그림: 과녁 모양 (가운데 점 + 둘레 + 네 방향 눈금)
@@ -33,7 +44,8 @@ const LOCATE_SVG =
 // {z}/{x}/{y}는 확대 정도와 타일 위치이다.
 // CARTO 키는 client/.env의 VITE_CARTO_KEY에서 읽는다. (.env는 커밋하지 않는다)
 const CARTO_KEY = import.meta.env.VITE_CARTO_KEY;
-const TILE_URL = `https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png?key=${CARTO_KEY}`;
+// Positron(light_all): 연한 회색 지도. 노선 선과 버스 마커가 눈에 띈다. (제안서의 타일. 그전에는 voyager였다)
+const TILE_URL = `https://basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png?key=${CARTO_KEY}`;
 
 // 저작자 표시: 지우면 안 된다. (OpenStreetMap, CARTO 이용 조건)
 const TILE_ATTRIBUTION =
@@ -47,6 +59,22 @@ const TILE_ATTRIBUTION =
 // 방향을 아직 모를 때는 아래 겹의 뾰족한 끝을 감춰서 동그라미만 보인다.
 // 회전은 CSS transform으로 한다. 그래서 leaflet-rotatedmarker 플러그인은 쓰지 않는다.
 // 그림은 48×48 칸에 직접 그린 것이다. 가운데 (24, 24)가 버스 좌표다.
+// 지도를 경로에 맞출 때, 안내 카드에 가려지는 부분을 빼고 맞춘다. 카드가 왼쪽에 있으면(넓은 화면) 왼쪽을,
+// 아래에 가로로 걸쳐 있으면(휴대폰) 아래를 비운다. 남는 곳이 너무 좁으면 카드 생각 없이 맞춘다.
+function cardPadding(map) {
+  const base = { paddingTopLeft: [60, 60], paddingBottomRight: [60, 60] };
+  const card = document.querySelector(".ron.trip");
+  if (!card) return base;
+  const box = map.getContainer().getBoundingClientRect();
+  const c = card.getBoundingClientRect();
+  if (c.width < box.width / 2) {
+    const left = c.right - box.left + 30;
+    return box.width - left > 220 ? { ...base, paddingTopLeft: [left, 60] } : base;
+  }
+  const bottom = box.bottom - c.top + 30;
+  return box.height - bottom > 160 ? { ...base, paddingBottomRight: [60, bottom] } : base;
+}
+
 const BUS_ICON = L.divIcon({
   className: "bus-icon",
   html:
@@ -58,12 +86,24 @@ const BUS_ICON = L.divIcon({
     // 위 겹: 흰 동그라미 + 앞에서 본 버스 (몸통, 앞유리, 전조등 둘, 바퀴 둘)
     '<div class="bus-face"><svg viewBox="0 0 48 48" width="48" height="48">' +
     '<circle class="bus-hole" cx="24" cy="24" r="8.3" />' +
+    '<g class="face-bus">' +
     '<rect class="bus-body" x="20.1" y="27.6" width="2" height="2" rx="0.5" />' +
     '<rect class="bus-body" x="25.9" y="27.6" width="2" height="2" rx="0.5" />' +
     '<rect class="bus-body" x="19.2" y="18.4" width="9.6" height="10.2" rx="1.8" />' +
     '<rect class="bus-glass" x="20.6" y="20" width="6.8" height="3.8" rx="0.7" />' +
     '<circle class="bus-glass" cx="21.5" cy="26.2" r="0.9" />' +
-    '<circle class="bus-glass" cx="26.5" cy="26.2" r="0.9" /></svg></div>',
+    '<circle class="bus-glass" cx="26.5" cy="26.2" r="0.9" /></g>' +
+    // 지하철 열차일 때 (.train): 앞에서 본 전동차 (둥근 몸통, 큰 앞창, 전조등 둘, 아래로 벌어진 다리 둘)
+    '<g class="face-train">' +
+    '<path class="train-leg" d="M21.4 28.2 L19.8 30.4 M26.6 28.2 L28.2 30.4" />' +
+    '<rect class="bus-body" x="19.4" y="17.4" width="9.2" height="11.2" rx="2.8" />' +
+    '<rect class="bus-glass" x="20.7" y="19.2" width="6.6" height="3.9" rx="1" />' +
+    '<circle class="bus-glass" cx="21.9" cy="25.9" r="0.85" />' +
+    '<circle class="bus-glass" cx="26.1" cy="25.9" r="0.85" /></g></svg></div>' +
+    // 노선 번호 이름표. 여러 노선을 한 지도에 띄울 때 어느 노선인지 알게 한다. 비어 있으면 안 보인다 (index.css)
+    '<span class="bus-label"></span>' +
+    // 탈 버스일 때만 보이는 빛나는 고리 두 겹 (index.css의 .bus-icon.target)
+    '<span class="bus-halo"></span><span class="bus-halo late"></span>',
   iconSize: [48, 48],
   iconAnchor: [24, 24], // 아이콘 가운데(동그라미의 가운데)가 버스 좌표에 오도록
   popupAnchor: [0, -13], // 팝업은 동그라미 바로 위에 뜬다
@@ -77,13 +117,20 @@ function busState(bus) {
   return "unknown";
 }
 
-const STATE_TEXT = { moving: "운행 중", stopped: "정차 중", unknown: "판정 전" };
+// 판정 전(첫 보고라 아직 모른다)은 사용자에게 따로 알리지 않는다. 운행 중인 버스이므로 "운행 중"으로 보여 준다.
+// 다음 보고(약 15~20초 뒤)부터 운행 중·정차 중이 정해진다.
+const STATE_TEXT = { moving: "운행 중", stopped: "정차 중", unknown: "운행 중" };
 
 // 마커의 색(상태)과 회전(방향)을 버스 값에 맞춘다.
 function applyBusStyle(marker, bus) {
   const el = marker.getElement(); // 지도에 그려진 마커의 HTML 요소
   if (!el) return;
   el.dataset.state = busState(bus); // CSS의 [data-state="..."]가 색을 정한다.
+  el.querySelector(".bus-label").textContent = bus.routeName ?? "";
+  el.classList.toggle("dim", Boolean(bus.dim)); // 고른 경로에 없는 노선의 버스는 흐리게
+  // 지하철 열차: 노선 색으로 그린다 (index.css의 .bus-icon.train)
+  el.classList.toggle("train", bus.mode === "subway");
+  if (bus.mode === "subway") el.style.setProperty("--line", lineColor(bus.line));
 
   const arrow = el.querySelector(".bus-arrow");
   if (bus.bearing == null) {
@@ -99,11 +146,11 @@ function applyBusStyle(marker, bus) {
   }
 }
 
-// 마커를 지금 보이는 자리에서 to([위도, 경도])까지 MOVE_MS 동안 곧은 선을 따라 옮긴다.
+// 마커를 지금 보이는 자리에서 to([위도, 경도])까지 moveMs 동안 곧은 선을 따라 옮긴다.
 // 플러그인(Leaflet.MovingMarker) 없이 브라우저의 requestAnimationFrame으로 한다. (회전을 CSS로 하는 것과 같은 이유)
 // 바로 옮기는 때: 너무 멀리 뛰었을 때, 거의 안 움직였을 때, 탭이 안 보일 때(브라우저가 그리기를 멈춘다),
 //               사용자가 기기에서 "움직임 줄이기"를 켜 두었을 때.
-function glideTo(marker, to) {
+function glideTo(marker, to, moveMs) {
   stopGlide(marker); // 앞의 이동이 덜 끝났으면 멈추고, 지금 보이는 자리에서 새로 시작한다
   const from = marker.getLatLng();
   const dist = from.distanceTo(to);
@@ -114,7 +161,7 @@ function glideTo(marker, to) {
   }
   const startedAt = performance.now();
   const step = (now) => {
-    const t = Math.min(1, (now - startedAt) / MOVE_MS); // 0(출발) ~ 1(도착)
+    const t = Math.min(1, (now - startedAt) / moveMs); // 0(출발) ~ 1(도착)
     marker.setLatLng([from.lat + (to[0] - from.lat) * t, from.lng + (to[1] - from.lng) * t]);
     marker.glideFrame = t < 1 ? requestAnimationFrame(step) : null;
   };
@@ -132,13 +179,24 @@ const CONGESTION = { 0: "정보 없음", 3: "여유", 4: "보통", 5: "혼잡", 
 // 팝업 내용. 서버에서 온 글자는 escape해서 넣는다(HTML로 해석되지 않게).
 // passedSec: 서버에서 받은 뒤 지난 초. 받은 순간의 dataAgeSec에 더해 "지금 기준 몇 초 전"을 만든다.
 function popupHtml(bus, passedSec = 0) {
+  if (bus.mode === "subway") {
+    // 열차: 노선 · 방면(다음 역) · 종착역 · 지금 있는 역 · 급행/막차
+    const age = bus.dataAgeSec == null ? "-" : `${bus.dataAgeSec + passedSec}초 전`;
+    const tags = [bus.express ? "급행" : "", bus.last ? "막차" : ""].filter(Boolean).join(" · ");
+    return (
+      `<b>${escapeHtml(bus.routeName ?? "")} ${escapeHtml(bus.toward ?? "")}</b>` +
+      `<br>${escapeHtml(bus.dest ?? "")}행 · 열차 ${escapeHtml(bus.plate ?? "")}${tags ? ` · ${tags}` : ""}` +
+      `<br>지금: ${escapeHtml(bus.station ?? "-")}<br>위치 시각: ${age}`
+    );
+  }
   const plate = escapeHtml(bus.plate);
   const load = CONGESTION[bus.congestion] ?? "정보 없음";
   const age = bus.dataAgeSec == null ? "-" : `${bus.dataAgeSec + passedSec}초 전`;
   const state = STATE_TEXT[busState(bus)];
   const heading = bus.bearing == null ? "-" : `${Math.round(bus.bearing)}°`;
+  const route = bus.routeName ? `${escapeHtml(bus.routeName)}번 · ` : "";
   return (
-    `<b>${plate}</b><br>상태: ${state}<br>방향: ${heading}` +
+    `<b>${route}${plate}</b><br>상태: ${state}<br>방향: ${heading}` +
     `<br>혼잡도: ${load}<br>위치 시각: ${age}`
   );
 }
@@ -149,20 +207,50 @@ function escapeHtml(text) {
 
 // myPosition: 내 위치({ lat, lng, accuracy }). 모르면 null이고, 그때는 점을 그리지 않는다.
 // onLocate: "내 위치" 단추를 누르면 부른다. 위치를 받아서 돌려주는 함수 (App.jsx).
-// loadPath: 버스를 누르면 부른다. 노선의 경로([[위도, 경도], ...])를 받아서 돌려주는 함수 (App.jsx).
-export default function MapView({ buses, receivedAt, myPosition, onLocate, loadPath }) {
+// loadPath(노선ID): 노선의 경로([[위도, 경도], ...])를 받아서 돌려주는 함수 (App.jsx). 버스를 누를 때와 경로를 그릴 때 쓴다.
+// moveMs: 마커를 옮기는 시간(ms). 갱신 주기와 같게 넘긴다.
+// targetVehId: 지금 타라고 한 버스의 차량 ID. 그 버스의 마커를 크게, 빛나게, 맨 위에 그린다. 없으면 null.
+// backupVehIds: 놓치면 탈 버스들의 차량 ID. 탈 버스보다 덜 눈에 띄게(조금 크게, 옅은 고리, 퍼지지 않음) 그린다.
+// missedVehIds: 지금 가도 못 타는 버스들의 차량 ID. 흐리게 그린다. (이름표는 다른 버스처럼 노선 번호만)
+//   안내 중인 경로의 노선이면서 탈 버스·놓치면 탈 버스·못 타는 버스가 아닌 버스(지나간 버스, 반대 방향, 한참 뒤)도 흐리게 그린다.
+// showAllBuses: 안내 중에는 탈 버스·놓치면 탈 버스·못 타는 버스만 보이고 나머지(다른 노선, 지나간·반대 방향·한참 뒤)는 숨긴다.
+//   카드의 자세히 보기를 펼치면 true가 되어 숨긴 버스도 흐리게 보여 준다. (2026-12-02 사용자 결정)
+// overlay: { approaches } 덧그릴 길 (TripCard.jsx). 버스가 정류소까지 오는 길.
+// trip: 고른 경로({ dest: {name, lat, lng}, legs: [...] }). 있으면 탈 곳·갈아탈 곳·내릴 곳과 그 사이의 노선 선,
+//       목적지를 그리고 그 둘레로 지도를 맞춘다. 없으면 null. legs의 모양은 서버의 POST /api/trip 응답이다.
+export default function MapView({
+  buses,
+  receivedAt,
+  myPosition,
+  onLocate,
+  loadPath,
+  moveMs = REFRESH_MS,
+  trip = null,
+  targetVehId = null,
+  backupVehIds = [],
+  missedVehIds = [],
+  showAllBuses = false,
+  overlay = null,
+}) {
   // useRef: 화면이 다시 그려져도 값이 유지되는 상자
   const containerRef = useRef(null); // 지도가 들어갈 <div>
   const mapRef = useRef(null); // 만든 Leaflet 지도 객체
   const markersRef = useRef(new Map()); // 차량 ID(vehId) → 그 버스의 마커
   const busesRef = useRef(new Map()); // 차량 ID(vehId) → 마지막으로 받은 그 버스의 정보
-  const fittedRef = useRef(false); // 처음 데이터가 왔을 때 한 번만 버스들에 맞춰 확대하기 위한 표시
+  const centeredRef = useRef(false); // 내 위치로 한 번 옮겼는가. 처음 받았을 때 한 번만 옮긴다
+  const myPositionRef = useRef(myPosition);
+  myPositionRef.current = myPosition;
   const meRef = useRef(null); // 내 위치 표시: { dot(파란 점), ring(오차 범위) }
   const onLocateRef = useRef(onLocate); // 단추는 지도를 만들 때 한 번만 만든다. 누를 때는 가장 새 함수를 부른다
   onLocateRef.current = onLocate;
   const loadPathRef = useRef(loadPath);
   loadPathRef.current = loadPath;
-  const pathRef = useRef(null); // 지도에 그려 둔 노선 선. 안 그렸으면 null
+  const pathRef = useRef(null); // 버스를 눌러서 그린 노선 선 { routeId, line }. 안 그렸으면 null
+  const tripLayerRef = useRef(null); // 고른 경로를 그린 것들을 담는 묶음
+  const tripRoutesRef = useRef(new Set()); // 고른 경로에 들어 있는 노선 ID들
+  const overlayLayerRef = useRef(null); // 덧그린 길(버스가 정류소까지 오는 길)을 담는 묶음
+  const moveMsRef = useRef(moveMs);
+  moveMsRef.current = moveMs;
   const wantPathRef = useRef(false); // 지금 버스가 골라져 있는가 (팝업이 열려 있는가)
 
   // 1) 지도 만들기: 화면에 <div>가 생긴 뒤에 한 번 실행된다.
@@ -210,15 +298,25 @@ export default function MapView({ buses, receivedAt, myPosition, onLocate, loadP
     map.addControl(new LocateControl());
 
     // 버스를 누르면(팝업이 열리면) 그 버스가 다니는 노선을 선으로 그리고, 팝업을 닫으면 지운다.
-    // 팝업은 버스 마커에만 달려 있으므로, 지도에서 팝업이 열렸다 = 버스를 골랐다.
-    map.on("popupopen", async () => {
+    // 팝업은 버스 마커에만 달려 있으므로, 지도에서 팝업이 열렸다 = 버스를 골랐다. 노선은 마커에 적어 둔 routeId다.
+    map.on("popupopen", async (e) => {
       wantPathRef.current = true;
-      if (pathRef.current || !loadPathRef.current) return; // 이미 그려져 있다 (다른 버스로 옮겨 눌렀을 때)
+      const routeId = e.popup._source?.routeId;
+      if (!routeId || !loadPathRef.current || String(routeId).startsWith("subway:")) return; // 열차는 노선 선을 받지 않는다
+      // 고른 경로에 이미 그려진 노선이면 다시 그리지 않는다. 같은 길에 선이 겹쳐 헷갈린다.
+      if (tripRoutesRef.current.has(routeId)) {
+        pathRef.current?.line.remove();
+        pathRef.current = null;
+        return;
+      }
+      if (pathRef.current?.routeId === routeId) return; // 이미 그려져 있다 (같은 노선의 다른 버스로 옮겨 눌렀을 때)
+      pathRef.current?.line.remove(); // 다른 노선의 선이 남아 있으면 지운다
+      pathRef.current = null;
       try {
-        const points = await loadPathRef.current();
+        const points = await loadPathRef.current(routeId);
         // 받는 사이에 팝업을 닫았거나, 지도가 없어졌거나, 다른 누름이 먼저 그렸으면 그리지 않는다.
         if (!wantPathRef.current || mapRef.current !== map || pathRef.current) return;
-        pathRef.current = L.polyline(points, PATH_STYLE).addTo(map);
+        pathRef.current = { routeId, line: L.polyline(points, PATH_STYLE).addTo(map) };
       } catch {
         // 경로를 못 받으면 선만 그리지 않는다. 버스와 팝업은 그대로 보인다.
       }
@@ -228,7 +326,7 @@ export default function MapView({ buses, receivedAt, myPosition, onLocate, loadP
       // 다른 버스를 누르면 닫힘 → 열림이 잇달아 온다. 잠깐 기다렸다가, 그래도 닫혀 있을 때만 지운다(깜빡이지 않게).
       setTimeout(() => {
         if (wantPathRef.current || !pathRef.current) return;
-        pathRef.current.remove();
+        pathRef.current.line.remove();
         pathRef.current = null;
       }, 0);
     });
@@ -242,8 +340,10 @@ export default function MapView({ buses, receivedAt, myPosition, onLocate, loadP
       markersRef.current.clear();
       meRef.current = null;
       pathRef.current = null;
+      tripLayerRef.current = null;
+      overlayLayerRef.current = null;
       wantPathRef.current = false;
-      fittedRef.current = false;
+      centeredRef.current = false;
     };
   }, []);
 
@@ -261,12 +361,14 @@ export default function MapView({ buses, receivedAt, myPosition, onLocate, loadP
       const marker = markers.get(bus.vehId);
       if (marker) {
         // 이미 있는 버스: 위치와 팝업만 바꾼다. (마커를 새로 만들면 열어 둔 팝업이 닫힌다.)
-        glideTo(marker, pos); // 새 자리까지 부드럽게 옮긴다. 열려 있는 팝업도 따라간다
+        glideTo(marker, pos, moveMsRef.current); // 새 자리까지 부드럽게 옮긴다. 열려 있는 팝업도 따라간다
+        marker.routeId = bus.routeId;
         marker.setPopupContent(popupHtml(bus));
         applyBusStyle(marker, bus);
       } else {
         // 처음 보는 버스: 마커를 새로 만든다.
         const m = L.marker(pos, { icon: BUS_ICON }).bindPopup(popupHtml(bus)).addTo(map);
+        m.routeId = bus.routeId; // 누르면 이 노선의 선을 그린다
         applyBusStyle(m, bus); // addTo(map) 뒤에야 마커 HTML 요소가 생긴다.
         markers.set(bus.vehId, m);
       }
@@ -281,12 +383,139 @@ export default function MapView({ buses, receivedAt, myPosition, onLocate, loadP
       }
     }
 
-    // 처음 버스가 들어왔을 때 한 번만, 모든 버스가 보이게 지도를 맞춘다.
-    if (!fittedRef.current && buses.length > 0) {
-      map.fitBounds(buses.map((b) => [b.lat, b.lng]), { padding: [40, 40] });
-      fittedRef.current = true;
-    }
+    // 지도를 버스들에 맞추지는 않는다. 버스는 노선 전체에 흩어져 있어서 서울 전체로 빠진다.
+    // 지도는 내 위치(처음)와 목적지·고른 경로(trip)에 맞춘다.
   }, [buses]);
+
+  // 탈 버스: 그 마커만 .target을 붙이고 다른 마커들보다 위에 그린다. 버스 목록이 바뀔 때(새 마커가 생길 때)도 다시 붙인다.
+  useEffect(() => {
+    const backups = new Set(backupVehIds);
+    const missed = new Set(missedVehIds);
+    // 안내 중인가: 탈 버스나 놓치면 탈 버스나 못 타는 버스가 하나라도 있으면
+    const guiding = targetVehId != null || backups.size > 0 || missed.size > 0;
+    for (const [vehId, marker] of markersRef.current) {
+      const on = targetVehId != null && vehId === targetVehId;
+      const backup = !on && backups.has(vehId);
+      const miss = !on && !backup && missed.has(vehId);
+      // 안내 중인 경로의 노선인데 지금 이 정류소에 탈 버스가 아니다: 지나간 버스, 반대 방향, 한참 뒤에 올 버스
+      const routeId = busesRef.current.get(vehId)?.routeId;
+      const away = targetVehId != null && !on && !backup && !miss && tripRoutesRef.current.has(routeId);
+      // 안내 중에 사용자가 알 필요 없는 버스(다른 노선, 지나간·반대 방향·한참 뒤)는 숨긴다. 자세히 보기를 펼치면 보인다.
+      const hide = guiding && !showAllBuses && !on && !backup && !miss;
+      const el = marker.getElement();
+      el?.classList.toggle("hidden-bus", hide);
+      el?.classList.toggle("target", on);
+      el?.classList.toggle("backup", backup);
+      el?.classList.toggle("missed", miss);
+      el?.classList.toggle("away", away);
+      marker.setZIndexOffset(on ? 1000 : backup ? 500 : 0);
+    }
+  }, [targetVehId, backupVehIds, missedVehIds, showAllBuses, buses, trip]);
+
+  // 덧그리는 길. 버스가 움직이므로 버스 위치가 새로 올 때마다 다시 그린다.
+  //   오는 길: 노선 경로에서 그 버스의 자리부터 탈 정류소까지 (탈 버스는 금빛 실선, 놓치면 탈 버스는 옅은 금빛 점선)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    let cancelled = false;
+    const layer = L.layerGroup();
+    const draw = async () => {
+      const lines = [];
+      // 놓치면 탈 버스를 먼저, 탈 버스를 나중에 그려서 탈 버스의 길이 위에 오게 한다.
+      const ordered = [...(overlay?.approaches ?? [])].sort((a, b) => (a.kind === "target") - (b.kind === "target"));
+      for (const a of ordered) {
+        const bus = busesRef.current.get(a.vehId);
+        if (!bus) continue; // 지도에 없는 버스(아직 버스 위치를 안 받은 노선)
+        if (String(a.routeId).startsWith("subway:")) continue; // 열차가 역까지 오는 길은 그리지 않는다 (노선 선이 없다)
+        const path = await loadPathRef.current?.(a.routeId).catch(() => null);
+        const part = path && slicePath(path, [bus.lat, bus.lng], [a.stop.lat, a.stop.lng]);
+        if (part) lines.push(L.polyline(part, APPROACH_STYLE[a.kind]));
+      }
+      if (cancelled) return;
+      overlayLayerRef.current?.remove();
+      for (const line of lines) line.addTo(layer);
+      layer.addTo(map);
+      overlayLayerRef.current = layer;
+    };
+    if (overlay) draw();
+    else {
+      overlayLayerRef.current?.remove();
+      overlayLayerRef.current = null;
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [overlay, buses]);
+
+  // 고른 경로: 구간마다 탈 곳에서 내릴 곳까지의 노선 선, 정류소 점, 목적지. 바뀌면 지우고 새로 그린다.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    tripLayerRef.current?.remove();
+    tripLayerRef.current = null;
+    tripRoutesRef.current = new Set(trip ? trip.legs.map((l) => l.routeId) : []);
+    if (trip && pathRef.current && tripRoutesRef.current.has(pathRef.current.routeId)) {
+      pathRef.current.line.remove(); // 버스를 눌러 그려 둔 선이 고른 경로와 겹치면 지운다
+      pathRef.current = null;
+    }
+    if (!trip) return;
+    const layer = L.layerGroup().addTo(map);
+    tripLayerRef.current = layer;
+    let cancelled = false;
+
+    const points = [[trip.dest.lat, trip.dest.lng]];
+    const me = myPositionRef.current;
+    if (me) points.push([me.lat, me.lng]);
+    // 탈 버스도 화면 안에 들어오게 한다. (정류소에 오고 있는 버스가 지도 밖에 있으면 어디 있는지 모른다)
+    const target = targetVehId != null ? markersRef.current.get(targetVehId) : null;
+    if (target) points.push(target.getLatLng());
+    // 목적지: 장소 종류의 아이콘을 담은 빨간 테두리 동그라미 (index.css의 .dest-icon)
+    const destIcon = L.divIcon({
+      className: "dest-icon",
+      html: `<span style="border-color:${DEST_COLOR}">${placeIcon(trip.dest.kind)}</span>`,
+      iconSize: [32, 32],
+      iconAnchor: [16, 16],
+    });
+    L.marker([trip.dest.lat, trip.dest.lng], { icon: destIcon, zIndexOffset: 800, keyboard: false })
+      .bindTooltip(`목적지 · ${escapeHtml(trip.dest.name)}`, { direction: "top" })
+      .addTo(layer);
+    trip.legs.forEach((leg, i) => {
+      const subwayLeg = leg.mode === "subway";
+      const color = subwayLeg ? lineColor(leg.line) : LEG_COLORS[i % LEG_COLORS.length];
+      const board = [leg.board.lat, leg.board.lng];
+      const alight = [leg.alight.lat, leg.alight.lng];
+      points.push(board, alight);
+      const what = i === 0 ? "타는 곳" : "갈아타는 곳";
+      const name = subwayLeg ? `${leg.routeName} ${leg.toward ?? ""}`.trim() : `${leg.routeName}번`;
+      stopDot(board, color, `${what} · ${escapeHtml(leg.board.name)} (${escapeHtml(name)})`).addTo(layer);
+      stopDot(alight, color, `내리는 곳 · ${escapeHtml(leg.alight.name)}`).addTo(layer);
+      if (subwayLeg) {
+        // 지하철: 서버가 준 지나는 역들의 좌표를 이어 그린다 (노선 색)
+        const line = (leg.path?.length ?? 0) >= 2 ? leg.path : [board, alight];
+        L.polyline(line, { color, weight: 6, opacity: 0.85, interactive: false }).addTo(layer);
+        for (const p of line.slice(1, -1)) {
+          L.circleMarker(p, { radius: 3, color: "#fff", weight: 1.5, fillColor: color, fillOpacity: 1, interactive: false }).addTo(layer);
+        }
+        return;
+      }
+      // 노선 선은 받아 와야 한다. 오기 전에는 두 정류소를 잇는 점선을 그려 둔다.
+      const guess = L.polyline([board, alight], { color, weight: 3, opacity: 0.6, dashArray: "6 6", interactive: false }).addTo(layer);
+      loadPathRef.current?.(leg.routeId)
+        .then((path) => {
+          if (cancelled) return;
+          const part = slicePath(path, board, alight);
+          if (!part) return; // 경로에서 두 정류소를 찾지 못했다. 점선을 그대로 둔다
+          guess.remove();
+          L.polyline(part, { color, weight: 6, opacity: 0.8, interactive: false }).addTo(layer);
+        })
+        .catch(() => {}); // 경로를 못 받으면 점선을 그대로 둔다
+    });
+    map.fitBounds(points, { ...cardPadding(map), maxZoom: 16 });
+    centeredRef.current = true; // 목적지에 맞췄으니 내 위치를 처음 받아도 옮기지 않는다
+    return () => {
+      cancelled = true;
+    };
+  }, [trip, targetVehId]);
 
   // 내 위치: 파란 점과, 그 둘레의 옅은 원(오차 범위 — 실제 위치는 이 원 안 어딘가이다).
   useEffect(() => {
@@ -294,6 +523,11 @@ export default function MapView({ buses, receivedAt, myPosition, onLocate, loadP
     if (!map || !myPosition) return;
     const at = [myPosition.lat, myPosition.lng];
     const radius = Math.max(0, myPosition.accuracy || 0); // m
+    // 처음 받았을 때 한 번만 내 주변으로 옮긴다. 그 뒤로는 사용자가 움직인 지도를 따라 옮기지 않는다.
+    if (!centeredRef.current) {
+      centeredRef.current = true;
+      map.setView(at, Math.max(map.getZoom(), LOCATE_ZOOM));
+    }
     if (meRef.current) {
       meRef.current.ring.setLatLng(at).setRadius(radius);
       meRef.current.dot.setLatLng(at);
@@ -323,3 +557,60 @@ export default function MapView({ buses, receivedAt, myPosition, onLocate, loadP
 
   return <div ref={containerRef} className="map" />;
 }
+
+// 정류소 점. 눌러도 반응하지 않고, 마우스를 올리면 이름이 보인다.
+function stopDot(at, color, label) {
+  return L.circleMarker(at, { radius: 7, color: "#fff", weight: 3, fillColor: color, fillOpacity: 1 })
+    .bindTooltip(label, { direction: "top" });
+}
+
+// 노선 경로([[위도, 경도], ...])에서 탈 곳부터 내릴 곳까지만 잘라 낸다. 못 찾으면 null.
+// 경로는 운행 순서다. 같은 길을 가고 오는 노선은 한 정류소 곁을 두 번 지난다(길 양쪽).
+// 그래서 탈 곳·내릴 곳 곁을 지나는 곳을 모두 찾고, 그 가운데 "탈 곳에서 앞으로 가서 내릴 곳에 닿는 길이"가 가장 짧은 짝을 쓴다.
+// (예전에는 탈 곳에 가장 가까운 점 하나만 잡아서, 길 건너편을 잡으면 노선을 한 바퀴 돌아오는 선이 그려졌다)
+// 순환 노선(예: 040번)은 경로의 끝이 처음으로 이어진다. 내릴 곳이 탈 곳보다 앞에 있으면 끝에서 처음으로 이어서 잰다.
+// 버스가 정류소까지 오는 길(버스 위치 → 탈 곳)도 이 함수로 자른다.
+function slicePath(path, board, alight) {
+  if (!Array.isArray(path) || path.length < 2) return null;
+  const pts = path.map((p) => L.latLng(p));
+  const along = [0]; // 경로의 처음부터 그 점까지의 길이(m)
+  for (let i = 1; i < pts.length; i++) along.push(along[i - 1] + pts[i - 1].distanceTo(pts[i]));
+  const total = along[along.length - 1];
+
+  // 점 p의 곁을 지나는 곳마다(SLICE_MAX_M 안에 드는 연속한 구간마다) 가장 가까운 점 하나씩
+  const passes = (p) => {
+    const found = [];
+    let best = -1;
+    let bestD = Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const d = pts[i].distanceTo(p);
+      if (d <= SLICE_MAX_M) {
+        if (d < bestD) {
+          best = i;
+          bestD = d;
+        }
+      } else if (best >= 0) {
+        found.push(best);
+        best = -1;
+        bestD = Infinity;
+      }
+    }
+    if (best >= 0) found.push(best);
+    return found;
+  };
+  const froms = passes(board);
+  const tos = passes(alight);
+  let pick = null;
+  for (const a of froms) {
+    for (const b of tos) {
+      const wrap = b <= a;
+      const length = wrap ? total - along[a] + along[b] : along[b] - along[a];
+      if (!pick || length < pick.length) pick = { a, b, wrap, length };
+    }
+  }
+  if (!pick) return null;
+  // 정류소는 보도 위에 있고 노선 선은 차도 위에 있다. 둘을 잇는 짧은 꺾임이 생기지 않게 선은 노선 위의 점만 쓴다.
+  return pick.wrap ? [...path.slice(pick.a), ...path.slice(0, pick.b + 1)] : path.slice(pick.a, pick.b + 1);
+}
+
+const SLICE_MAX_M = 150; // 정류소가 경로에서 이보다 멀면 찾지 못한 것으로 본다

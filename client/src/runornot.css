@@ -244,3 +244,171 @@
   color: #374151;
   cursor: pointer;
 }
+
+/* ---------------------------------------------------------------- 목적지 경로 카드 (TripCard.jsx) */
+.trip-search {
+  display: flex;
+  gap: 8px;
+}
+
+.trip-input {
+  flex: 1;
+  min-width: 0;
+  height: 46px;
+  padding: 0 12px;
+  box-sizing: border-box;
+  border: 1px solid #d1d5db;
+  border-radius: 12px;
+  font: inherit;
+  font-size: 16px; /* 16px보다 작으면 아이폰이 화면을 확대한다 */
+}
+
+.trip-go {
+  flex: none !important;
+}
+
+.trip-dest {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+}
+
+.trip-dest-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 700;
+}
+
+.trip-link {
+  border: 0;
+  background: none;
+  color: var(--ron-blue);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.trip-list {
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.trip-row {
+  display: block;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 10px;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  background: #fff;
+  font: inherit;
+  text-align: left;
+  color: var(--ron-ink);
+  cursor: pointer;
+}
+
+.trip-row:hover {
+  background: #f9fafb;
+}
+
+/* 경로 후보: 왼쪽 색 띠가 첫 버스의 답(걸으세요·뛰세요…)을 알린다. 고른 것은 파란 테두리. */
+.trip-row.cand {
+  border-left-width: 5px;
+}
+
+.trip-row.cand.picked {
+  border-color: var(--ron-blue);
+  box-shadow: 0 0 0 2px #bfd5f6;
+}
+
+.cand-head {
+  display: block;
+  font-weight: 700;
+}
+
+.cand-time {
+  font-weight: 400;
+  color: #4b5563;
+}
+
+.cand-sub {
+  display: block;
+  margin-top: 2px;
+  font-size: 14px;
+  color: var(--ron-sub);
+}
+
+/* 출발한 뒤의 구간 목록: 지금 구간은 굵게, 지난 구간은 흐리게 */
+.trip-legs {
+  margin: 10px 0 6px;
+  padding-left: 20px;
+  font-size: 14px;
+  color: #4b5563;
+}
+
+.trip-legs .now {
+  color: var(--ron-ink);
+  font-weight: 600;
+}
+
+.trip-legs .past {
+  color: #9ca3af;
+  text-decoration: line-through;
+}
+
+/* 경로 후보를 계산하지 못한 까닭 */
+.cand-problem {
+  color: #b45309;
+}
+
+/* 안내 중인 추천 경로의 도착 시각 */
+.trip-pick {
+  margin: 10px 0 0;
+  font-size: 15px;
+  color: #374151;
+}
+
+/* 다른 경로 (접어 둔다) */
+.trip-others {
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px solid #ececec;
+}
+
+/* 단추가 셋 이상이면(안내 중) 좁은 카드에서 글자가 세로로 쪼개지지 않게 줄을 넘긴다. */
+.trip .ron-actions {
+  flex-wrap: wrap;
+}
+
+.trip .ron-pill {
+  white-space: nowrap;
+  padding: 0 14px;
+}
+
+/* 놓치면 탈 버스 (프런티어의 다음 버스들) */
+.trip-backup {
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #f3f4f6;
+  font-size: 14px;
+  color: #374151;
+}
+
+.trip-backup-title {
+  display: block;
+  font-size: 12px;
+  color: var(--ron-sub);
+}
+
+.trip-backup-row {
+  display: block;
+}
