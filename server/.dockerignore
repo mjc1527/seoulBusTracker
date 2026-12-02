@@ -1,0 +1,17 @@
+# 이미지에 넣지 않는 것
+# 키는 이미지에 넣지 않고, 실행할 때 compose.yaml의 env_file로 넘긴다.
+.env
+__pycache__/
+.pytest_cache/
+*.pyc
+# 기록과 받아 둔 자료 (PC마다 다르다)
+*.db
+*.jsonl
+*.csv
+*.csv.next
+signal_patterns.json
+# 테스트는 실행에 필요 없다
+test_*.py
+requirements-dev.txt
+Dockerfile
+.dockerignore

@@ -1,0 +1,28 @@
+# 서버와 화면을 한 번에 켠다.  docker compose up --build   (자세한 순서는 README의 "Docker로 실행")
+#
+#   브라우저 ──▶ web (nginx, 화면 파일) ──/api/...──▶ server (FastAPI) ──▶ 서울시 API
+#
+# 먼저 server/.env(키)와 client/.env(지도 키)를 만들어 둔다. 두 파일은 커밋하지 않는다.
+services:
+  server:
+    build: ./server
+    env_file: server/.env        # 키는 이미지에 넣지 않고, 켤 때 넘긴다
+    environment:
+      DB_PATH: /data/bus_log.db  # 기록 파일은 아래 volume에 둔다 (컨테이너를 지워도 남는다)
+      COUNTDOWN: "0"             # "다음 호출까지 N초" 줄은 터미널용이다. 로그에서는 끈다
+      PRINT_BUSES: "0"           # 요청마다 찍는 버스 표도 끈다
+    volumes:
+      - bus-data:/data
+    restart: unless-stopped
+    # 포트를 밖으로 열지 않는다. 서버는 web을 거쳐서만 부른다. (내 PC의 8000번과도 겹치지 않는다)
+
+  web:
+    build: ./client
+    ports:
+      - "127.0.0.1:8080:80"      # 내 PC에서만 http://localhost:8080 으로 연다
+    depends_on:
+      - server
+    restart: unless-stopped
+
+volumes:
+  bus-data:
