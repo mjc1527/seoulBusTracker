@@ -41,7 +41,7 @@ main.py에는 이 파일의 router를 붙이는 줄을 넣었고, 브라우저�
     SIGNAL_STORE         재 둔 신호 모양 파일의 경로 (기본 signal_patterns.json, measure_signals.py가 만든다)
     ALLOWED_ROUTES       쉼표로 나눈 노선 ID. 적으면 그 노선만 받는다 (main.py와 같은 뜻)
     RUN_ARRIVE_DAILY_LIMIT · RUN_STOPS_DAILY_LIMIT · RUN_TMAP_DAILY_LIMIT · RUN_TDATA_DAILY_LIMIT
-                         하루에 부르는 횟수의 자체 상한 (기본 800 · 50 · 800 · 800)
+                         하루에 부르는 횟수의 자체 상한 (기본 9000 · 9000 · 800 · 800. 서울시는 운영 계정 10,000회, TMAP·T Data는 1,000회)
     BUS_ARRIVE_API_BASE · BUS_PATH_API_BASE   서울시 API의 주소 (기본값이 있다)
 """
 import asyncio
@@ -91,8 +91,8 @@ TIMEOUT_SEC = 8.0
 # 횟수는 이 서버가 켜져 있는 동안만 센다. 서버를 다시 켜면 0부터 세고, measure_signals.py나
 # fetch_intersections.py가 같은 키로 부른 횟수는 들어가지 않는다. 그 도구를 쓴 날은 상한을 그만큼 낮춘다.
 DAILY_LIMITS = {
-    "arrive": int(os.getenv("RUN_ARRIVE_DAILY_LIMIT", "800")),
-    "stops": int(os.getenv("RUN_STOPS_DAILY_LIMIT", "50")),
+    "arrive": int(os.getenv("RUN_ARRIVE_DAILY_LIMIT", "9000")),   # 서울시 운영 계정 하루 10,000회
+    "stops": int(os.getenv("RUN_STOPS_DAILY_LIMIT", "9000")),
     "tmap": int(os.getenv("RUN_TMAP_DAILY_LIMIT", "800")),
     "tdata": int(os.getenv("RUN_TDATA_DAILY_LIMIT", "800")),
 }

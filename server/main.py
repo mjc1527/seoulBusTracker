@@ -64,7 +64,7 @@ PATH_ERROR_TTL = 300   # 노선 경로 호출이 실패하면 보정 없이 동�
 MAX_UPSTREAM_BYTES = 2_000_000   # 비정상적으로 큰 상위 API 응답은 거부
 MAX_UPSTREAM_CONCURRENCY = 5     # 모든 노선을 합쳐 동시에 보낼 수 있는 상위 API 호출 수
 MAX_ITEMS_PER_ROUTE = 500        # 노선 하나당 버스 수에 대한 안전 상한
-DAILY_LIMIT = int(os.getenv("DAILY_LIMIT", "900"))  # 개발 계정은 하루 약 1,000회; 0이면 자체 상한 없음
+DAILY_LIMIT = int(os.getenv("DAILY_LIMIT", "9000"))  # 운영 계정은 하루 10,000회(개발 계정은 약 1,000회 → DAILY_LIMIT=900); 0이면 자체 상한 없음
 
 RATE_LIMIT = 30        # 구간당 클라이언트 IP별 요청 수
 RATE_WINDOW = 60.0     # 구간 길이(초)
