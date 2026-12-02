@@ -1,0 +1,442 @@
+"""trip.py (목적지 경로의 계산)와 trip_api.py (주소)의 테스트. 바깥 API는 부르지 않는다.
+
+응답은 2026-12-02에 본 실제 응답의 모양만 본떠 지어낸 값이다.
+"""
+from datetime import datetime
+
+import pytest
+
+import runornot
+import trip
+from trip import (Candidate, catch_after, frontier, parse_candidates, parse_places, plan, rank, reach_sec,
+                  sec_per_stop, stop_order, vehicle_etas)
+from arrivals import Arrival, KST
+
+NOW = datetime(2026, 12, 2, 14, 0, 0, tzinfo=KST).timestamp()
+MADE = "2026-12-02 14:00:00.0"   # 도착 예측이 만들어진 시각 = NOW (묵지 않았다)
+
+
+def leg(route="100100081", name="506", fid="119000073", tid="101000007", rail=None):
+    return {"routeId": route, "routeNm": name, "fid": fid, "fname": "탈곳", "fx": "126.9537", "fy": "37.4964",
+            "tid": tid, "tname": "내릴곳", "tx": "126.9729", "ty": "37.5553", "railLinkList": rail}
+
+
+def row(st_id, seq, veh1="", t1=None, veh2="", t2=None, msg1="5분후[3번째 전]", msg2="12분후[7번째 전]"):
+    return {"stId": st_id, "staOrd": str(seq), "mkTm": MADE,
+            "vehId1": veh1 or "0", "traTime1": str(t1) if t1 is not None else "0", "arrmsg1": msg1,
+            "vehId2": veh2 or "0", "traTime2": str(t2) if t2 is not None else "0", "arrmsg2": msg2}
+
+
+# 노선 하나: 10번(탈 곳) … 20번(내릴 곳). 버스 A는 10번에 300초, 14번에 700초 뒤(정류소 하나에 100초).
+ROUTE_ITEMS = [
+    row("119000073", 10, "A", 300, "B", 900),
+    row("x12", 12, "A", 500),
+    row("x14", 14, "A", 700),
+    row("101000007", 20, "C", 60),
+]
+
+
+# ---------------------------------------------------------------- 응답 읽기
+def test_parse_places_keeps_only_rows_with_coordinates():
+    items = [{"poiNm": "서울역", "gpsX": "126.972", "gpsY": "37.558"},
+             {"poiNm": "좌표없음", "gpsX": None, "gpsY": "37.5"},
+             {"poiNm": "", "gpsX": "126.9", "gpsY": "37.5"},
+             {"poiNm": "바깥", "gpsX": "0", "gpsY": "0"}]
+    assert parse_places(items) == [trip.Place("서울역", 37.558, 126.972)]
+    assert parse_places(items)[0].addr == ""
+
+
+def test_parse_candidates_keeps_bus_only_and_drops_duplicates():
+    items = [
+        {"time": "37", "distance": "8096", "pathList": [leg()]},
+        {"time": "37", "distance": "8096", "pathList": [leg()]},                       # 똑같은 후보
+        {"time": "40", "distance": "9000", "pathList": [leg(), leg(route=None, name="2호선", rail=[{}])]},  # 지하철
+        {"time": "54", "distance": "14000", "pathList": [leg(name="040"), leg(route="100100057", name="360")]},
+    ]
+    got = parse_candidates(items)
+    assert [tuple(l.route_name for l in c.legs) for c in got] == [("506",), ("040", "360")]
+    assert got[0].api_min == 37 and got[0].legs[0].board_lat == pytest.approx(37.4964)
+
+
+def test_parse_candidates_accepts_a_single_leg_given_as_a_dict():
+    assert len(parse_candidates([{"time": "10", "distance": "1", "pathList": leg()}])) == 1
+
+
+# ---------------------------------------------------------------- 도착 예측에서 읽기
+def test_stop_order_finds_the_alighting_stop_after_boarding():
+    items = [row("S", 3), row("T", 5), row("S", 9)]
+    assert stop_order(items, "S") == 3
+    assert stop_order(items, "S", after=3) == 9
+    assert stop_order(items, "nope") is None
+
+
+def test_sec_per_stop_from_one_bus_seen_at_several_stops():
+    etas = vehicle_etas(ROUTE_ITEMS, NOW)
+    assert etas["A"] == [(10, 300), (12, 500), (14, 700)]
+    assert sec_per_stop(etas) == 100
+
+
+def test_sec_per_stop_falls_back_when_no_bus_is_seen_twice():
+    assert sec_per_stop({"A": [(10, 300)]}) == trip.DEFAULT_SEC_PER_STOP
+
+
+def test_reach_sec_extends_from_the_last_stop_where_the_bus_is_listed():
+    etas = vehicle_etas(ROUTE_ITEMS, NOW)
+    assert reach_sec(etas, "A", 12, 10, 300, 100) == (500, False)          # 나와 있다
+    assert reach_sec(etas, "A", 20, 10, 300, 100) == (700 + 6 * 100, True)  # 14번에서 6정거장 늘림
+    assert reach_sec(etas, None, 20, 10, 300, 100) == (300 + 10 * 100, True)  # 버스를 모른다: 탈 곳에서 늘림
+
+
+def arr(veh, eta):
+    return Arrival(veh, eta, None, "", False)
+
+
+def test_catch_after_takes_the_first_bus_with_margin():
+    margin = runornot.MARGIN_SEC
+    assert catch_after([arr("A", 100), arr("B", 500)], 100 - margin) == (100, "A", False)
+    assert catch_after([arr("A", 100), arr("B", 500)], 101 - margin) == (500, "B", False)
+
+
+def test_catch_after_extends_by_headway_when_both_buses_are_missed():
+    # 두 대가 400초 간격이다. 1,000초 뒤에 서 있으면 900, 1,300초의 버스가 있다고 본다.
+    assert catch_after([arr("A", 100), arr("B", 500)], 1000 - runornot.MARGIN_SEC) == (1300, None, True)
+
+
+def test_catch_after_with_no_buses_waits_half_a_default_headway():
+    sec, veh, guess = catch_after([], 100)
+    assert veh is None and guess and sec == 100 + runornot.MARGIN_SEC + trip.DEFAULT_HEADWAY_SEC / 2
+
+
+# ---------------------------------------------------------------- 후보 하나
+ONE = parse_candidates([{"time": "30", "distance": "5000", "pathList": [leg()]}])[0]
+DEST_AT_ALIGHT = (37.5553, 126.9729)   # 내릴 곳 그대로 (마지막 걷기 0초)
+
+
+def first(answer="walk", walk=200):
+    return {"answer": answer, "mySec": {"walk": walk, "run": walk / 2, "sprint": walk / 3}}
+
+
+def test_plan_catches_this_bus_when_the_answer_says_go():
+    p = plan(ONE, first("run"), {"100100081": ROUTE_ITEMS}, DEST_AT_ALIGHT, NOW)
+    l = p["legs"][0]
+    assert l["boardInSec"] == 300 and l["board"]["seq"] == 10 and l["alight"]["seq"] == 20
+    assert l["alightInSec"] == 700 + 6 * 100 and l["estimated"]
+    assert p["totalSec"] == 1300 and p["endWalkSec"] == 0
+
+
+def test_plan_takes_the_next_bus_when_this_one_is_missed():
+    # 놓친다는 답은 전속력으로도 이번 버스(300초)에 못 닿는다는 뜻이다. 그러면 걷는 시간도 그보다 길다(400초).
+    p = plan(ONE, first("miss", walk=400), {"100100081": ROUTE_ITEMS}, DEST_AT_ALIGHT, NOW)
+    assert p["legs"][0]["boardInSec"] == 900                     # 다음 버스 B
+    assert p["legs"][0]["alightInSec"] == 900 + 10 * 100         # B는 다른 곳에 안 나온다: 탈 곳에서 늘림
+
+
+@pytest.mark.parametrize("answer", ["unknown", "far", None])
+def test_plan_cannot_rank_without_a_usable_first_answer(answer):
+    p = plan(ONE, None if answer is None else first(answer), {"100100081": ROUTE_ITEMS}, DEST_AT_ALIGHT, NOW)
+    assert p["totalSec"] is None
+
+
+def test_plan_cannot_rank_when_the_stop_is_not_in_the_arrivals():
+    assert plan(ONE, first(), {"100100081": []}, DEST_AT_ALIGHT, NOW)["totalSec"] is None
+
+
+def test_plan_with_a_transfer_waits_for_the_next_routes_bus():
+    two = parse_candidates([{"time": "54", "distance": "1", "pathList": [
+        leg(), leg(route="100100057", name="360", fid="101000007", tid="T2")]}])[0]
+    second_items = [row("101000007", 5, "X", 1000, "Y", 1500), row("T2", 9, "Y", 1900)]
+    p = plan(two, first("walk"), {"100100081": ROUTE_ITEMS, "100100057": second_items}, DEST_AT_ALIGHT, NOW)
+    a, b = p["legs"]
+    assert a["alightInSec"] == 1300
+    # 같은 정류소에서 갈아탄다(걷기 0초). 1,300 + 여유 30초 뒤에 오는 첫 버스는 Y(1,500초).
+    assert b["walkToSec"] == 0 and b["boardInSec"] == 1500 and b["waitSec"] == 200
+    assert b["alightInSec"] == 1900 and not b["estimated"]
+
+
+def test_rank_puts_unknown_last_and_keeps_one_per_route_numbers():
+    def p(total, api, names):
+        return {"totalSec": total, "apiMinutes": api, "legs": [{"routeName": n} for n in names]}
+    got = rank([p(None, 10, ["1"]), p(900, 30, ["2"]), p(800, 40, ["3"]), p(850, 40, ["3"])])
+    assert [(x["totalSec"], x["legs"][0]["routeName"]) for x in got] == [(800, "3"), (900, "2"), (None, "1")]
+
+
+# ---------------------------------------------------------------- 주소 (바깥을 부르지 않는다)
+@pytest.fixture
+def client(monkeypatch):
+    import os
+    os.environ.setdefault("SEOUL_BUS_KEY", "test-key")
+    os.environ["DB_PATH"] = ""
+    os.environ["COUNTDOWN"] = "0"
+    from fastapi.testclient import TestClient
+    import main
+    import runornot_api as ron
+    import trip_api
+    main._hits.clear()
+    ron._cache.clear()
+
+    async def fake_seoul(client, kind, op, params):
+        if op == "getLocationInfo":
+            return [{"poiNm": "서울역", "gpsX": "126.972", "gpsY": "37.558"}]
+        return [{"time": "30", "distance": "5000", "pathList": [leg()]}]
+
+    async def fake_arrivals(client, route_id):
+        return ROUTE_ITEMS
+
+    async def fake_walk(client, start, end):
+        return None   # 걷는 길이 없으면 남북 + 동서 거리로 계산한다
+
+    async def no_tmap(client, word):
+        return None   # TMAP 장소 검색은 부르지 않는다 (.env에 키가 있어도). 쓰는 테스트에서 따로 바꿔 끼운다
+
+    monkeypatch.setattr(trip_api, "_seoul", fake_seoul)
+    monkeypatch.setattr(trip_api, "_tmap_places", no_tmap)
+    monkeypatch.setattr(ron, "fetch_arrivals", fake_arrivals)
+    monkeypatch.setattr(ron, "fetch_walk", fake_walk)
+    # 가짜 도착 예측은 NOW(12-02 14:00)에 만든 것이다. 서버의 "지금"도 NOW로 고정해야 날짜·시각과 상관없이 같은 답이 나온다
+    import types
+    monkeypatch.setattr(trip_api, "time", types.SimpleNamespace(time=lambda: NOW))
+    return TestClient(main.app, base_url="http://localhost")
+
+
+def test_places_endpoint(client):
+    got = client.get("/api/places", params={"q": "서울역"})
+    assert got.status_code == 200
+    assert got.json() == {"places": [{"name": "서울역", "lat": 37.558, "lng": 126.972, "addr": "", "kind": ""}]}
+
+
+def test_places_rejects_an_empty_query(client):
+    assert client.get("/api/places", params={"q": " "}).status_code == 400
+
+
+def test_trip_endpoint_returns_ranked_candidates(client):
+    got = client.post("/api/trip", json={"lat": 37.4960, "lng": 126.9537, "destLat": 37.5553, "destLng": 126.9729})
+    assert got.status_code == 200
+    cands = got.json()["candidates"]
+    assert len(cands) == 1 and cands[0]["legs"][0]["routeName"] == "506"
+    assert cands[0]["first"]["answer"] in ("walk", "run", "sprint", "tight", "miss", "unlikely", "unknown")
+
+
+def test_trip_rejects_a_position_outside_korea(client):
+    assert client.post("/api/trip", json={"lat": 0, "lng": 0, "destLat": 37.5, "destLng": 127}).status_code == 422
+
+
+def test_places_with_no_result_is_an_empty_list_and_tries_a_shorter_word(client, monkeypatch):
+    import trip_api
+    asked = []
+
+    async def fake_seoul(client, kind, op, params):
+        asked.append(params["stSrch"])
+        if params["stSrch"] == "숭실대":
+            return [{"poiNm": "숭실대입구역", "gpsX": "126.9537", "gpsY": "37.4964"}]
+        return []   # "결과가 없습니다"
+
+    monkeypatch.setattr(trip_api, "_seoul", fake_seoul)
+    got = client.get("/api/places", params={"q": "숭실대학교"})
+    assert got.status_code == 200 and [p["name"] for p in got.json()["places"]] == ["숭실대입구역"]
+    assert asked == ["숭실대학교", "숭실대"]
+    assert client.get("/api/places", params={"q": "없는곳"}).json() == {"places": []}
+
+
+def test_no_result_header_is_not_a_failure():
+    import trip_api
+    assert trip_api._no_result({"msgHeader": {"headerCd": "4", "headerMsg": "결과가 없습니다."}})
+    assert not trip_api._no_result({"msgHeader": {"headerCd": "0"}})
+    assert not trip_api._no_result(None)
+
+
+def test_trip_with_no_route_returns_no_candidates(client, monkeypatch):
+    import trip_api
+
+    async def fake_seoul(client, kind, op, params):
+        return []
+
+    monkeypatch.setattr(trip_api, "_seoul", fake_seoul)
+    got = client.post("/api/trip", json={"lat": 37.4960, "lng": 126.9537, "destLat": 37.5553, "destLng": 126.9729})
+    assert got.status_code == 200 and got.json() == {"candidates": []}
+
+
+def test_plan_does_not_guess_when_the_transfer_route_has_no_buses():
+    # 새벽 버스처럼 지금 다니지 않는 노선으로 갈아타는 후보. 기다리는 시간을 어림하지 않고 계산하지 못한 것으로 둔다.
+    two = parse_candidates([{"time": "30", "distance": "1", "pathList": [
+        leg(), leg(route="101000010", name="새벽A504", fid="101000007", tid="T2")]}])[0]
+    p = plan(two, first("walk"), {"100100081": ROUTE_ITEMS, "101000010": [row("101000007", 5), row("T2", 9)]},
+             DEST_AT_ALIGHT, NOW)
+    assert p["totalSec"] is None and p["problem"] == "갈아탈 새벽A504번 버스 정보가 없어요"
+
+
+# ---------------------------------------------------------------- 프런티어
+def test_frontier_lists_every_catchable_bus_at_the_stop_in_arrival_order():
+    # 같은 정류소(10번)에서 타는 두 노선. A노선: 300초·900초 버스, B노선: 500초 버스. 모두 20번에서 내린다.
+    b_items = [row("119000073", 10, "Q", 500), row("x12", 12, "Q", 600), row("101000007", 20, "Q", 1500)]
+    cands = parse_candidates([
+        {"time": "30", "distance": "1", "pathList": [leg()]},
+        {"time": "30", "distance": "1", "pathList": [leg(route="100100999", name="B")]},
+    ])
+    arrivals = {"100100081": ROUTE_ITEMS, "100100999": b_items}
+    got = frontier(cands, "119000073", first("walk", walk=200), arrivals, DEST_AT_ALIGHT, NOW)
+    # A의 300초 버스는 20번에 1,300초, B의 500초 버스는 1,500초(나와 있다), A의 900초 버스는 1,900초.
+    assert [(e["routeName"], e["vehId"], e["totalSec"]) for e in got] == [("506", "A", 1300), ("B", "Q", 1500),
+                                                                          ("506", "B", 1900)]
+    assert got[0]["answer"] == "walk" and got[0]["busEtaSec"] == 300
+
+
+def test_frontier_drops_buses_you_cannot_reach():
+    # 걸어서 400초, 전속력으로 133초. 300초 버스는 걸어서는 못 타지만 뛰면 탄다. 100초 버스는 전속력으로도 못 탄다.
+    items = [row("119000073", 10, "A", 100, "B", 300), row("101000007", 20, "B", 1300)]
+    got = frontier([ONE], "119000073", first("walk", walk=400), {"100100081": items}, DEST_AT_ALIGHT, NOW)
+    assert [(e["vehId"], e["answer"]) for e in got] == [("B", "run")]
+
+
+def test_frontier_ignores_candidates_that_board_elsewhere():
+    elsewhere = parse_candidates([{"time": "30", "distance": "1", "pathList": [leg(fid="OTHER")]}])
+    assert frontier(elsewhere, "119000073", first(), {"100100081": ROUTE_ITEMS}, DEST_AT_ALIGHT, NOW) == []
+
+
+def test_trip_endpoint_returns_a_frontier_for_the_best_stop(client):
+    got = client.post("/api/trip", json={"lat": 37.4960, "lng": 126.9537, "destLat": 37.5553, "destLng": 126.9729})
+    front = got.json()["frontier"]
+    assert front["stop"]["id"] == "119000073"
+    assert [o["vehId"] for o in front["options"]] in (["A", "B"], ["B"])
+
+
+def test_frontier_endpoint_recomputes_from_the_candidates_sent_back(client):
+    cand = client.post("/api/trip", json={"lat": 37.4960, "lng": 126.9537, "destLat": 37.5553,
+                                          "destLng": 126.9729}).json()["candidates"][0]
+    body = {"lat": 37.4964, "lng": 126.9537, "destLat": 37.5553, "destLng": 126.9729, "stopId": "119000073",
+            "candidates": [{"legs": cand["legs"], "apiMinutes": 30}]}
+    got = client.post("/api/frontier", json=body)
+    assert got.status_code == 200 and got.json()["options"][0]["vehId"] == "A"
+
+
+def test_frontier_endpoint_rejects_a_stop_no_candidate_boards_at(client):
+    cand = client.post("/api/trip", json={"lat": 37.4960, "lng": 126.9537, "destLat": 37.5553,
+                                          "destLng": 126.9729}).json()["candidates"][0]
+    body = {"lat": 37.4964, "lng": 126.9537, "destLat": 37.5553, "destLng": 126.9729, "stopId": "999",
+            "candidates": [{"legs": cand["legs"]}]}
+    assert client.post("/api/frontier", json=body).status_code == 400
+
+
+# ---------------------------------------------------------------- TMAP 장소 검색
+POI_RESPONSE = {"searchPoiInfo": {"totalCount": "2", "pois": {"poi": [
+    {"name": "숭실대학교", "frontLat": "37.49546206", "frontLon": "126.95677501", "noorLat": "37.49640641",
+     "noorLon": "126.95741381", "upperAddrName": "서울", "middleAddrName": "동작구", "lowerAddrName": "상도동"},
+    {"name": "좌표 없음", "frontLat": "", "frontLon": "", "noorLat": None, "noorLon": None},
+]}}}
+
+
+def test_parse_pois_uses_the_entrance_and_builds_an_address():
+    assert trip.parse_pois(POI_RESPONSE) == [trip.Place("숭실대학교", 37.49546206, 126.95677501, "서울 동작구 상도동")]
+
+
+def test_parse_pois_falls_back_to_the_building_centre_and_ignores_bad_shapes():
+    one = {"searchPoiInfo": {"pois": {"poi": {"name": "가운데만", "noorLat": "37.5", "noorLon": "127.0"}}}}
+    assert trip.parse_pois(one) == [trip.Place("가운데만", 37.5, 127.0, "")]
+    assert trip.parse_pois(None) == [] and trip.parse_pois({"error": 1}) == []
+
+
+@pytest.mark.parametrize("biz, kind", [
+    # 2026-12-02 실제 TMAP 응답의 업종 이름
+    (("교통편의", "교통시설", "지하철역", "1호선"), "subway"),
+    (("교통편의", "교통시설", "기차역", "KTX정차역"), "train"),
+    (("교통편의", "자동차시설", "주차장", "공영주차장"), "parking"),
+    (("공공편의", "교육기관", "대학교", "대학교"), "school"),
+    (("건물/시설", "구역내시설물", "학교내시설물", "기타"), "school"),
+    (("생활편의", "음식점", "한식", "갈비/고깃집"), "food"),
+    # 카페는 음식점 안에 있어도 카페로
+    (("생활편의", "음식점", "카페", "커피전문점"), "cafe"),
+    (("생활편의", "기타시설", "", ""), "other"),
+    ((None, None, None, None), ""),
+])
+def test_place_kind(biz, kind):
+    assert trip.place_kind(*biz) == kind
+
+
+def test_parse_pois_keeps_the_kind():
+    poi = {"name": "서울역[수도권1호선]", "frontLat": "37.555", "frontLon": "126.972",
+           "upperBizName": "교통편의", "middleBizName": "교통시설", "lowerBizName": "지하철역", "detailBizName": "1호선"}
+    got = trip.parse_pois({"searchPoiInfo": {"pois": {"poi": [poi]}}})
+    assert got[0].kind == "subway" and got[0]._asdict()["kind"] == "subway"
+
+
+def test_places_uses_tmap_first(client, monkeypatch):
+    import trip_api
+
+    async def fake_tmap(client, word):
+        return trip.parse_pois(POI_RESPONSE)
+
+    async def no_seoul(*args):
+        raise AssertionError("TMAP이 찾았으면 서울시는 부르지 않는다")
+
+    monkeypatch.setattr(trip_api, "_tmap_places", fake_tmap)
+    monkeypatch.setattr(trip_api, "_seoul_places", no_seoul)
+    got = client.get("/api/places", params={"q": "숭실대학교"}).json()["places"]
+    assert got == [{"name": "숭실대학교", "lat": 37.49546206, "lng": 126.95677501, "addr": "서울 동작구 상도동", "kind": ""}]
+
+
+@pytest.mark.parametrize("tmap", [None, []])   # TMAP이 실패했거나, 아무것도 못 찾았을 때
+def test_places_falls_back_to_seoul(client, monkeypatch, tmap):
+    import trip_api
+
+    async def fake_tmap(client, word):
+        return tmap
+
+    monkeypatch.setattr(trip_api, "_tmap_places", fake_tmap)
+    got = client.get("/api/places", params={"q": "서울역"}).json()["places"]
+    assert [p["name"] for p in got] == ["서울역"]   # 위 client 고정의 가짜 서울시 응답
+
+
+def test_missed_at_lists_the_buses_you_cannot_reach():
+    # 걸어서 400초, 전속력으로 133초. 100초 버스는 전속력 + 여유 30초로도 늦다. 300초 버스는 탈 수 있다.
+    items = [row("119000073", 10, "A", 100, "B", 300), row("101000007", 20, "B", 1300)]
+    got = trip.missed_at([ONE], "119000073", first("walk", walk=400), {"100100081": items}, NOW)
+    assert got == [{"vehId": "A", "routeId": "100100081", "routeName": "506", "busEtaSec": 100}]
+
+
+def test_trip_frontier_includes_missed(client):
+    front = client.post("/api/trip", json={"lat": 37.4960, "lng": 126.9537, "destLat": 37.5553,
+                                           "destLng": 126.9729}).json()["frontier"]
+    assert "missed" in front and isinstance(front["missed"], list)
+
+
+# ---------------------------------------------------------------- 타고 가는 동안
+def test_ride_stops_lists_the_stops_ahead_with_times():
+    # A를 10번에서 탔다. A는 12번에 500초, 14번에 700초로 나와 있다. 20번(내릴 곳)은 늘려 잡는다(정류소 하나 100초).
+    items = [row("119000073", 10, "A", 300), row("x11", 11, "A", 400, msg1="곧 도착"), row("x12", 12, "A", 500),
+             row("x14", 14, "A", 700), row("101000007", 20, "C", 60)]
+    for it in items:
+        it["stNm"] = "정류소" + it["staOrd"]
+    got = trip.ride_stops(items, "A", 10, "101000007", NOW)
+    assert got["alightSeq"] == 20
+    assert [(s["seq"], s["etaSec"], s["estimated"]) for s in got["stops"]] == [
+        (11, 400, False), (12, 500, False), (14, 700, False), (20, 1300, True)]
+    assert got["stops"][-1]["name"] == "정류소20"
+
+
+def test_ride_stops_drops_stops_the_bus_has_passed():
+    items = [row("119000073", 10), row("x11", 11), row("x12", 12, "A", 60), row("101000007", 13, "A", 160)]
+    got = trip.ride_stops(items, "A", 10, "101000007", NOW)
+    assert [s["seq"] for s in got["stops"]] == [12, 13]
+
+
+def test_ride_stops_without_the_bus_gives_stops_without_times():
+    items = [row("119000073", 10), row("x11", 11), row("101000007", 12)]
+    got = trip.ride_stops(items, "Z", 10, "101000007", NOW)
+    assert [(s["seq"], s["etaSec"]) for s in got["stops"]] == [(11, None), (12, None)]
+
+
+def test_ride_endpoint(client):
+    got = client.get("/api/ride", params={"routeId": "100100081", "vehId": "A", "boardSeq": 10,
+                                          "alightId": "101000007"})
+    assert got.status_code == 422   # 차량 ID는 숫자만 받는다
+    got = client.get("/api/ride", params={"routeId": "100100081", "vehId": "123", "boardSeq": 10,
+                                          "alightId": "101000007"})
+    assert got.status_code == 200 and got.json()["alightSeq"] == 20
+
+
+def test_trip_to_a_near_place_says_walk_without_asking_seoul(client, monkeypatch):
+    import trip_api
+    async def no_seoul(*a, **k):
+        raise AssertionError("가까우면 서울시를 부르지 않는다")
+    monkeypatch.setattr(trip_api, "_seoul", no_seoul)
+    got = client.post("/api/trip", json={"lat": 37.4963, "lng": 126.9575, "destLat": 37.4965, "destLng": 126.9577}).json()
+    assert got["candidates"] == [] and 0 < got["walkSec"] < 120

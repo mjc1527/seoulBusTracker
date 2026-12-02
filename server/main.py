@@ -649,3 +649,9 @@ async def favicon():
 from runornot_api import router as runornot_router  # noqa: E402
 
 app.include_router(runornot_router, dependencies=[Depends(rate_limit)])
+
+# ---------------------------------------------------------------- 목적지 경로
+# 주소(GET /api/places, POST /api/trip)와 코드는 trip_api.py · trip.py에 있다.
+from trip_api import router as trip_router  # noqa: E402
+
+app.include_router(trip_router, dependencies=[Depends(rate_limit)])
