@@ -655,3 +655,9 @@ app.include_router(runornot_router, dependencies=[Depends(rate_limit)])
 from trip_api import router as trip_router  # noqa: E402
 
 app.include_router(trip_router, dependencies=[Depends(rate_limit)])
+
+# ---------------------------------------------------------------- 지하철 (달릴지 말지 · 열차 위치 · 탄 뒤)
+# 주소(POST /api/run-or-not-subway, GET /api/trains, GET /api/subway-ride)와 코드는 subway_api.py에 있다.
+from subway_api import router as subway_router  # noqa: E402
+
+app.include_router(subway_router, dependencies=[Depends(rate_limit)])

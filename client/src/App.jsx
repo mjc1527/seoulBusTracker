@@ -5,7 +5,7 @@ import TripCard from "./TripCard.jsx";
 import "./theme.css"; // 겉모습. 다른 CSS 위에 덧씌우므로 맨 나중에 불러온다
 import { fetchBuses, fetchPath, USE_MOCK, REFRESH_MS } from "./api.js";
 import { getPosition, watchPosition } from "./runornot.js";
-import { MULTI_REFRESH_MS, tripRoutes } from "./trip.js";
+import { MULTI_REFRESH_MS, fetchTrains, tripRoutes } from "./trip.js";
 
 const NO_BACKUPS = []; // 매번 새 빈 배열을 만들면 지도가 바뀐 줄 알고 다시 그린다
 
@@ -35,9 +35,13 @@ export default function App() {
   // 노선이 여럿이면 간격을 늘린다. 노선마다 서울시 API를 부르므로, 4개를 15초마다 부르면 하루 한도를 한 시간 안에 쓴다.
   const refreshMs = routes.length > 1 ? MULTI_REFRESH_MS : REFRESH_MS;
   const results = useQueries({
+    // 지하철 노선("subway:7")은 열차 위치를 받아 버스와 같은 모양({ buses })으로 바꾼다. 지도는 둘을 같은 마커로 그린다.
     queries: routes.map((r) => ({
       queryKey: ["buses", r.routeId],
-      queryFn: () => fetchBuses(r.routeId),
+      queryFn: () =>
+        r.routeId.startsWith("subway:")
+          ? fetchTrains(r.routeId.slice("subway:".length)).then((buses) => ({ buses }))
+          : fetchBuses(r.routeId),
       refetchInterval: trip?.paused ? false : refreshMs, // 오래 켜 두어 멈췄으면 버스 위치도 더 받지 않는다
       retry: 1, // 실패하면 한 번만 다시 시도 (기본값 3번은 서버 요청 제한에 걸리기 쉽다)
     })),
@@ -91,6 +95,7 @@ export default function App() {
   // 노선마다 처음 한 번만 서버에서 받고, 그 뒤로는 받아 둔 것을 쓴다(staleTime: Infinity).
   const queryClient = useQueryClient();
   async function loadPath(routeId) {
+    if (String(routeId).startsWith("subway:")) throw new Error("지하철 노선 선은 구간의 path로 그린다");
     const data = await queryClient.fetchQuery({
       queryKey: ["path", routeId],
       queryFn: () => fetchPath(routeId),

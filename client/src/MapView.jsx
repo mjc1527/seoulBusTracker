@@ -3,6 +3,7 @@ import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { REFRESH_MS } from "./api.js";
 import { placeIcon } from "./placeIcon.js";
+import { lineColor } from "./trip.js";
 
 // 지도를 처음 보여 줄 위치와 확대 정도 (서울시청 부근)
 const SEOUL_CENTER = [37.5665, 126.978];
@@ -85,12 +86,20 @@ const BUS_ICON = L.divIcon({
     // 위 겹: 흰 동그라미 + 앞에서 본 버스 (몸통, 앞유리, 전조등 둘, 바퀴 둘)
     '<div class="bus-face"><svg viewBox="0 0 48 48" width="48" height="48">' +
     '<circle class="bus-hole" cx="24" cy="24" r="8.3" />' +
+    '<g class="face-bus">' +
     '<rect class="bus-body" x="20.1" y="27.6" width="2" height="2" rx="0.5" />' +
     '<rect class="bus-body" x="25.9" y="27.6" width="2" height="2" rx="0.5" />' +
     '<rect class="bus-body" x="19.2" y="18.4" width="9.6" height="10.2" rx="1.8" />' +
     '<rect class="bus-glass" x="20.6" y="20" width="6.8" height="3.8" rx="0.7" />' +
     '<circle class="bus-glass" cx="21.5" cy="26.2" r="0.9" />' +
-    '<circle class="bus-glass" cx="26.5" cy="26.2" r="0.9" /></svg></div>' +
+    '<circle class="bus-glass" cx="26.5" cy="26.2" r="0.9" /></g>' +
+    // 지하철 열차일 때 (.train): 앞에서 본 전동차 (둥근 몸통, 큰 앞창, 전조등 둘, 아래로 벌어진 다리 둘)
+    '<g class="face-train">' +
+    '<path class="train-leg" d="M21.4 28.2 L19.8 30.4 M26.6 28.2 L28.2 30.4" />' +
+    '<rect class="bus-body" x="19.4" y="17.4" width="9.2" height="11.2" rx="2.8" />' +
+    '<rect class="bus-glass" x="20.7" y="19.2" width="6.6" height="3.9" rx="1" />' +
+    '<circle class="bus-glass" cx="21.9" cy="25.9" r="0.85" />' +
+    '<circle class="bus-glass" cx="26.1" cy="25.9" r="0.85" /></g></svg></div>' +
     // 노선 번호 이름표. 여러 노선을 한 지도에 띄울 때 어느 노선인지 알게 한다. 비어 있으면 안 보인다 (index.css)
     '<span class="bus-label"></span>' +
     // 탈 버스일 때만 보이는 빛나는 고리 두 겹 (index.css의 .bus-icon.target)
@@ -119,6 +128,9 @@ function applyBusStyle(marker, bus) {
   el.dataset.state = busState(bus); // CSS의 [data-state="..."]가 색을 정한다.
   el.querySelector(".bus-label").textContent = bus.routeName ?? "";
   el.classList.toggle("dim", Boolean(bus.dim)); // 고른 경로에 없는 노선의 버스는 흐리게
+  // 지하철 열차: 노선 색으로 그린다 (index.css의 .bus-icon.train)
+  el.classList.toggle("train", bus.mode === "subway");
+  if (bus.mode === "subway") el.style.setProperty("--line", lineColor(bus.line));
 
   const arrow = el.querySelector(".bus-arrow");
   if (bus.bearing == null) {
@@ -167,6 +179,16 @@ const CONGESTION = { 0: "정보 없음", 3: "여유", 4: "보통", 5: "혼잡", 
 // 팝업 내용. 서버에서 온 글자는 escape해서 넣는다(HTML로 해석되지 않게).
 // passedSec: 서버에서 받은 뒤 지난 초. 받은 순간의 dataAgeSec에 더해 "지금 기준 몇 초 전"을 만든다.
 function popupHtml(bus, passedSec = 0) {
+  if (bus.mode === "subway") {
+    // 열차: 노선 · 방면(다음 역) · 종착역 · 지금 있는 역 · 급행/막차
+    const age = bus.dataAgeSec == null ? "-" : `${bus.dataAgeSec + passedSec}초 전`;
+    const tags = [bus.express ? "급행" : "", bus.last ? "막차" : ""].filter(Boolean).join(" · ");
+    return (
+      `<b>${escapeHtml(bus.routeName ?? "")} ${escapeHtml(bus.toward ?? "")}</b>` +
+      `<br>${escapeHtml(bus.dest ?? "")}행 · 열차 ${escapeHtml(bus.plate ?? "")}${tags ? ` · ${tags}` : ""}` +
+      `<br>지금: ${escapeHtml(bus.station ?? "-")}<br>위치 시각: ${age}`
+    );
+  }
   const plate = escapeHtml(bus.plate);
   const load = CONGESTION[bus.congestion] ?? "정보 없음";
   const age = bus.dataAgeSec == null ? "-" : `${bus.dataAgeSec + passedSec}초 전`;
@@ -280,7 +302,7 @@ export default function MapView({
     map.on("popupopen", async (e) => {
       wantPathRef.current = true;
       const routeId = e.popup._source?.routeId;
-      if (!routeId || !loadPathRef.current) return;
+      if (!routeId || !loadPathRef.current || String(routeId).startsWith("subway:")) return; // 열차는 노선 선을 받지 않는다
       // 고른 경로에 이미 그려진 노선이면 다시 그리지 않는다. 같은 길에 선이 겹쳐 헷갈린다.
       if (tripRoutesRef.current.has(routeId)) {
         pathRef.current?.line.remove();
@@ -404,6 +426,7 @@ export default function MapView({
       for (const a of ordered) {
         const bus = busesRef.current.get(a.vehId);
         if (!bus) continue; // 지도에 없는 버스(아직 버스 위치를 안 받은 노선)
+        if (String(a.routeId).startsWith("subway:")) continue; // 열차가 역까지 오는 길은 그리지 않는다 (노선 선이 없다)
         const path = await loadPathRef.current?.(a.routeId).catch(() => null);
         const part = path && slicePath(path, [bus.lat, bus.lng], [a.stop.lat, a.stop.lng]);
         if (part) lines.push(L.polyline(part, APPROACH_STYLE[a.kind]));
@@ -457,13 +480,24 @@ export default function MapView({
       .bindTooltip(`목적지 · ${escapeHtml(trip.dest.name)}`, { direction: "top" })
       .addTo(layer);
     trip.legs.forEach((leg, i) => {
-      const color = LEG_COLORS[i % LEG_COLORS.length];
+      const subwayLeg = leg.mode === "subway";
+      const color = subwayLeg ? lineColor(leg.line) : LEG_COLORS[i % LEG_COLORS.length];
       const board = [leg.board.lat, leg.board.lng];
       const alight = [leg.alight.lat, leg.alight.lng];
       points.push(board, alight);
       const what = i === 0 ? "타는 곳" : "갈아타는 곳";
-      stopDot(board, color, `${what} · ${escapeHtml(leg.board.name)} (${escapeHtml(leg.routeName)}번)`).addTo(layer);
+      const name = subwayLeg ? `${leg.routeName} ${leg.toward ?? ""}`.trim() : `${leg.routeName}번`;
+      stopDot(board, color, `${what} · ${escapeHtml(leg.board.name)} (${escapeHtml(name)})`).addTo(layer);
       stopDot(alight, color, `내리는 곳 · ${escapeHtml(leg.alight.name)}`).addTo(layer);
+      if (subwayLeg) {
+        // 지하철: 서버가 준 지나는 역들의 좌표를 이어 그린다 (노선 색)
+        const line = (leg.path?.length ?? 0) >= 2 ? leg.path : [board, alight];
+        L.polyline(line, { color, weight: 6, opacity: 0.85, interactive: false }).addTo(layer);
+        for (const p of line.slice(1, -1)) {
+          L.circleMarker(p, { radius: 3, color: "#fff", weight: 1.5, fillColor: color, fillOpacity: 1, interactive: false }).addTo(layer);
+        }
+        return;
+      }
       // 노선 선은 받아 와야 한다. 오기 전에는 두 정류소를 잇는 점선을 그려 둔다.
       const guess = L.polyline([board, alight], { color, weight: 3, opacity: 0.6, dashArray: "6 6", interactive: false }).addTo(layer);
       loadPathRef.current?.(leg.routeId)

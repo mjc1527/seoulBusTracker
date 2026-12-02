@@ -31,7 +31,7 @@ export function Answer({ result }) {
     <div className={`ron-answer ron-${look.tone}`} aria-live="assertive">
       <p className="ron-head">
         <span className="ron-icon" aria-hidden="true">
-          {look.icon}
+          {a.answer === "miss" && a.mode === "subway" ? "🚇" : look.icon}
         </span>
         {a.headline ?? a.message /* 예전 서버는 headline을 주지 않는다 */}
       </p>

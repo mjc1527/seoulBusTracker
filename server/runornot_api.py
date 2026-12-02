@@ -325,6 +325,34 @@ def signal_store() -> dict:
 
 
 # ---------------------------------------------------------------- 답 만들기 (계산만)
+def ground_times(start: tuple[float, float], target: tuple[float, float], walk_json: dict | None, infos: list,
+                 intersections: list, store: dict, received: dict, now: float, exit_sec: float = 0.0) -> tuple[dict, dict]:
+    """지금 위치 → target(정류소, 또는 지하철역)까지 땅 위로 걸리는 시간. 걷기·뛰기·전속력마다(신호 대기 포함).
+    버스(build_answer)와 지하철(subway_api)이 같이 쓴다.
+    돌려주는 것: (my_sec, {"walkM", "walkSource", "crosswalks", "unknownSignals", "unknownWaitSec", "_crosswalks"})"""
+    route = parse_tmap_route(walk_json) if walk_json else None
+    if route is not None:
+        crosswalks, unknown = crosswalks_with_signals(route, infos, intersections, store, received, now)
+        walk_m, flat_m, source = route.total_m, route.flat_m, "tmap"
+    else:
+        # 걷는 길을 못 받았다. 남북 거리 + 동서 거리로 대신한다. 어느 횡단보도를 건너는지 알 수 없어서
+        # 횡단보도에서 기다리는 시간이 빠진다. 답이 실제보다 빠르게 나올 수 있다.
+        crosswalks, unknown = [], None
+        walk_m = flat_m = manhattan_m(start[0], start[1], target[0], target[1])
+        source = "straight"
+
+    my_sec = times_by_speed(flat_m, exit_sec, crosswalks)
+    # 신호를 알 수 없는 횡단보도는 위 계산에 없다. 한 곳마다 정해 둔 시간을 기다린다고 보고 더한다.
+    unknown_wait = (unknown or 0) * runornot.UNKNOWN_SIGNAL_WAIT_SEC
+    my_sec = {name: sec + unknown_wait for name, sec in my_sec.items()}
+    return my_sec, {
+        "walkM": round(walk_m), "walkSource": source,
+        "crosswalks": [{"atM": round(c.at_m), "lengthM": round(c.length_m),
+                        "signal": "live" if c.signal is not None else "range"} for c in crosswalks],
+        "unknownSignals": unknown, "unknownWaitSec": round(unknown_wait), "_crosswalks": crosswalks,
+    }
+
+
 def build_answer(
     stop,
     start: tuple[float, float],
@@ -347,21 +375,9 @@ def build_answer(
     next_bus = coming[1].eta_sec if len(coming) > 1 else None
     last_section = bool(coming) and coming[0].in_last_section   # 이번 버스가 내 정류소의 바로 앞 구간에 들어와 있는가
 
-    route = parse_tmap_route(walk_json) if walk_json else None
-    if route is not None:
-        crosswalks, unknown = crosswalks_with_signals(route, infos, intersections, store, received, now)
-        walk_m, flat_m, source = route.total_m, route.flat_m, "tmap"
-    else:
-        # 걷는 길을 못 받았다. 남북 거리 + 동서 거리로 대신한다. 어느 횡단보도를 건너는지 알 수 없어서
-        # 횡단보도에서 기다리는 시간이 빠진다. 답이 실제보다 빠르게 나올 수 있다.
-        crosswalks, unknown = [], None
-        walk_m = flat_m = manhattan_m(start[0], start[1], stop.lat, stop.lng)
-        source = "straight"
-
-    my_sec = times_by_speed(flat_m, exit_sec, crosswalks)
-    # 신호를 알 수 없는 횡단보도는 위 계산에 없다. 한 곳마다 정해 둔 시간을 기다린다고 보고 더한다.
-    unknown_wait = (unknown or 0) * runornot.UNKNOWN_SIGNAL_WAIT_SEC
-    my_sec = {name: sec + unknown_wait for name, sec in my_sec.items()}
+    my_sec, g = ground_times(start, (stop.lat, stop.lng), walk_json, infos, intersections, store, received, now, exit_sec)
+    walk_m, source, crosswalks, unknown, unknown_wait = (g["walkM"], g["walkSource"], g["_crosswalks"],
+                                                         g["unknownSignals"], g["unknownWaitSec"])
     # 버스 시간을 모르면 "다음 버스를 타세요"가 아니라 "모른다"고 답한다.
     answer = "unknown" if this_bus is None else decide(this_bus, my_sec, in_last_section=last_section)
     return {

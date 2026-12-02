@@ -46,16 +46,21 @@ def test_parse_places_keeps_only_rows_with_coordinates():
     assert parse_places(items)[0].addr == ""
 
 
-def test_parse_candidates_keeps_bus_only_and_drops_duplicates():
+def test_parse_candidates_keeps_bus_and_subway_and_drops_duplicates():
     items = [
         {"time": "37", "distance": "8096", "pathList": [leg()]},
         {"time": "37", "distance": "8096", "pathList": [leg()]},                       # 똑같은 후보
-        {"time": "40", "distance": "9000", "pathList": [leg(), leg(route=None, name="2호선", rail=[{}])]},  # 지하철
+        # 지하철 구간도 읽는다 (2026-12-02부터). routeId가 null이고 railLinkList가 지나는 정거장마다 하나
+        {"time": "40", "distance": "9000", "pathList": [leg(), leg(route=None, name="2호선", rail=[{}, {}, {}])]},
+        {"time": "45", "distance": "9000", "pathList": [leg(route=None, name="모르는경전철", rail=[{}])]},  # 모르는 노선 → 뺀다
         {"time": "54", "distance": "14000", "pathList": [leg(name="040"), leg(route="100100057", name="360")]},
     ]
     got = parse_candidates(items)
-    assert [tuple(l.route_name for l in c.legs) for c in got] == [("506",), ("040", "360")]
+    assert [tuple(l.route_name for l in c.legs) for c in got] == [("506",), ("506", "2호선"), ("040", "360")]
     assert got[0].api_min == 37 and got[0].legs[0].board_lat == pytest.approx(37.4964)
+    sub = got[1].legs[1]
+    assert (sub.mode, sub.line, sub.hops, sub.route_id) == ("subway", "2", 3, "subway:2")
+    assert got[0].legs[0].mode == "bus"
 
 
 def test_parse_candidates_accepts_a_single_leg_given_as_a_dict():
@@ -440,3 +445,58 @@ def test_trip_to_a_near_place_says_walk_without_asking_seoul(client, monkeypatch
     monkeypatch.setattr(trip_api, "_seoul", no_seoul)
     got = client.post("/api/trip", json={"lat": 37.4963, "lng": 126.9575, "destLat": 37.4965, "destLng": 126.9577}).json()
     assert got["candidates"] == [] and 0 < got["walkSec"] < 120
+
+
+# ---------------------------------------------------------------- 지하철 구간 (2026-12-02)
+import subway as _subway  # noqa: E402
+import subway_data as _sd  # noqa: E402
+
+
+def _subway_ctx(trains):
+    """7호선 세 역 (숭실대입구 - 남성 - 이수). 역 사이 120초 (기본값)."""
+    adj = {"7": {"숭실대입구": {"남성"}, "남성": {"숭실대입구", "이수"}, "이수": {"남성"}}}
+    net = _sd.Network(adj, {}, {}, {})
+    return trip.SubwayCtx(net, None, [], [], {"숭실대입구": trains})
+
+
+def _train(no, lo, toward="남성 방면"):
+    return _subway.TrainArrival(no, "1007", "상행", "", "장암", lo, lo + 60, "99", "", False, False, "", "", toward)
+
+
+SUB_LEG = trip.Leg("subway:7", "7호선", "27400", "숭실대입구", 37.4963, 126.9536,
+                   "27380", "이수", 37.4867, 126.9821, mode="subway", line="7", hops=2)
+
+
+def test_plan_subway_leg_uses_the_train_toward_the_next_station():
+    ctx = _subway_ctx([_train("7001", 600), _train("7002", 120, toward="상도 방면")])
+    first = {"answer": "walk", "mySec": {"walk": 400, "run": 250, "sprint": 200}}
+    p = trip.plan(trip.Candidate((SUB_LEG,), 20, 3000), first, {}, (37.4867, 126.9821), 0, subway=ctx)
+    leg = p["legs"][0]
+    assert leg["mode"] == "subway" and leg["toward"] == "남성 방면"
+    assert leg["stations"] == ["숭실대입구", "남성", "이수"]
+    assert leg["trainNo"] == "7001"                       # 상도 방면 열차는 반대쪽이라 고르지 않는다
+    assert leg["boardInSec"] == 630 and leg["alightInSec"] == 630 + 240
+    assert p["totalSec"] > leg["alightInSec"]             # 나가는 시간 + 걸어가는 시간이 붙는다
+
+
+def test_plan_subway_without_ctx_says_why():
+    first = {"answer": "walk", "mySec": {"walk": 400, "run": 250, "sprint": 200}}
+    p = trip.plan(trip.Candidate((SUB_LEG,), 20, 3000), first, {}, (37.4867, 126.9821), 0, subway=None)
+    assert p["totalSec"] is None and p["problem"]
+
+
+def test_catch_train_skips_trains_that_close_before_i_arrive():
+    trains = [_train("a", 100), _train("b", 400)]
+    assert trip.catch_train(trains, 300)[:2] == (430, "b")
+    eta, no, guess = trip.catch_train(trains, 1000)       # 둘 다 놓치면 배차 간격으로 늘려 잡는다
+    assert no is None and guess and eta + _subway.DOOR_OPEN_SEC >= 1000
+
+
+def test_subway_frontier_splits_catchable_and_missed_trains():
+    ctx = _subway_ctx([_train("7001", 60), _train("7002", 600)])
+    first = {"answer": "walk", "mySec": {"walk": 400, "run": 250, "sprint": 200}}
+    options, missed = trip.subway_frontier([trip.Candidate((SUB_LEG,), 20, 3000)], "27400", first, ctx, {},
+                                           (37.4867, 126.9821), 0)
+    assert [o["vehId"] for o in options] == ["7002"]
+    assert options[0]["mode"] == "subway" and options[0]["toward"] == "남성 방면"
+    assert [m["vehId"] for m in missed] == ["7001"]

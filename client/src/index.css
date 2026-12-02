@@ -71,6 +71,11 @@ body {
 .bus-icon[data-state="stopped"] {
   --c: #dc2626;
 }
+/* 지하철 열차: 상태(운행·정차) 대신 노선 색 (MapView.jsx가 --line을 넣는다) */
+.bus-icon.train,
+.bus-icon.train[data-state] {
+  --c: var(--line, #475569);
+}
 
 /* 두 겹을 같은 자리에 포갠다. 아래 겹(.bus-arrow)은 돌고, 위 겹(.bus-face)은 돌지 않는다. */
 .bus-arrow,
@@ -355,4 +360,28 @@ body {
 /* 안내 중에 숨기는 버스 (카드의 자세히 보기를 펼치면 다시 보인다) */
 .bus-icon.hidden-bus {
   display: none;
+}
+
+/* 경로 카드의 지하철 구간 이름: 노선 색 띠 (TripCard.jsx의 LegName) */
+.trip-line {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--line, #475569);
+  color: #fff;
+  white-space: nowrap;
+}
+
+/* 마커 안 그림: 버스는 버스, 지하철 열차(.train)는 전동차 (MapView.jsx의 BUS_ICON) */
+.bus-icon .face-train,
+.bus-icon.train .face-bus {
+  display: none;
+}
+.bus-icon.train .face-train {
+  display: inline;
+}
+.train-leg {
+  stroke: var(--c);
+  stroke-width: 1.3;
+  stroke-linecap: round;
+  fill: none;
 }
