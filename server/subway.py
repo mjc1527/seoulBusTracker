@@ -72,6 +72,11 @@ CODE_ETA_SEC = {"0": (0.0, 30.0), "1": (0.0, 0.0), "3": (60.0, 150.0), "4": (90.
 DEPARTED_CODES = ("2",)
 TRUST_CODE_FIRST = ("0", "1")  # 이 안내 코드면 남은 초보다 안내를 믿는다
 
+# 역 안 시간의 범위에서 판정에 쓰는 값. 버스의 신호 대기(WAIT_POLICY "worst")와 달리 가운데를 쓴다.
+# 늦은 끝은 "에스컬레이터에 사람이 꽉 서 있어 걸어 내려가지 못한다"는 가정이라, 거기에 열차의 이른 끝까지 겹치면
+# 숭실대입구(깊이 약 42 m)에서 669 m 떨어져 12분 뒤 열차도 못 탄다고 했다 (2026-12-03 실제 화면)
+ACCESS_POLICY = "middle"
+
 ORDER = ("walk", "run", "sprint")
 ACCESS_MODE = {"walk": "walk", "run": "run", "sprint": "run"}  # 지상 속도 → 역 안에서 쓰는 속도. 역 안에서는 달림이 최대
 
@@ -130,8 +135,9 @@ def platform_times(ground_sec: dict[str, float], access: dict[str, tuple[float, 
 
     ground_sec: 지금 위치 → 출입구, 속도마다 (runornot.times_by_speed와 같은 꼴. 신호 대기까지 들어 있다)
     access:     출입구 → 승강장, {"walk": (빠를 때, 늦을 때), "run": (...)} (station_access)
-    전속력도 역 안에서는 달림으로 셈한다. 범위에서 고르는 방식은 버스와 같다(runornot.pick_time).
+    전속력도 역 안에서는 달림으로 셈한다. 범위에서 고르는 값은 ACCESS_POLICY(가운데)다.
     """
+    policy = ACCESS_POLICY if policy is None else policy
     return {s: ground_sec[s] + runornot.pick_time(access[ACCESS_MODE[s]], policy) for s in ORDER}
 
 
@@ -318,6 +324,11 @@ def build_answer(my_sec: dict[str, float], trains: list[TrainArrival], ground: d
     if answer not in ("walk", "unknown") and _when(next_sec):
         detail.append(f"다음 열차 {_when(next_sec)}")
     spoken = [headline(answer) + "."]
+    # 들어갈 출구 (subway_api.station_walk가 고른 것. ground["exit"] = {"ref": "3", ...} 또는 None)
+    gate = (ground.get("exit") or {}).get("ref")
+    if gate and answer != "unknown":
+        detail.insert(0, f"{gate}번 출구로")
+        spoken.append(f"{gate}번 출구로 들어가세요.")
     if answer in ("walk", "run", "sprint") and _when(this_sec):
         w = _when(this_sec)
         spoken.append(f"{side + ' ' if side else ''}열차가 곧 도착합니다." if w == "곧 도착"

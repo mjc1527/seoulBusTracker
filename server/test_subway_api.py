@@ -66,3 +66,22 @@ def test_same_station_transfer_without_distance_uses_default(monkeypatch):
     asyncio.run(subway_api.transfer_answer(None, _leg(), 0.0, 0.0, [], "7"))
     assert seen["my"]["walk"] == trip.SUBWAY_TRANSFER_SEC
     assert seen["my"]["run"] == trip.SUBWAY_TRANSFER_SEC * 0.6
+
+
+def test_line_segments_draws_each_neighbor_pair_once():
+    # 가-나-다 + 나-라 갈래. 좌표 모르는 라는 빠진다
+    net = SimpleNamespace(adjacent={"7": {"가": {"나"}, "나": {"가", "다", "라"}, "다": {"나"}, "라": {"나"}}})
+    where = {"가": (37.0, 127.0), "나": (37.1, 127.0), "다": (37.2, 127.0)}
+    coords = SimpleNamespace(find=lambda line, name: where.get(name))
+    got = subway_api.line_segments(net, coords, "7")
+    assert sorted(got) == [[[37.0, 127.0], [37.1, 127.0]], [[37.1, 127.0], [37.2, 127.0]]]
+    assert subway_api.line_segments(net, coords, "9") == []
+
+
+def test_approach_points_follow_the_line_in_order(monkeypatch):
+    monkeypatch.setattr(subway_api.subway, "line_path", lambda net, line, a, b: ["가", "나", "다"])
+    where = {"가": (37.0, 127.0), "나": (37.1, 127.0), "다": (37.2, 127.0)}
+    coords = SimpleNamespace(find=lambda line, name: where.get(name))
+    assert subway_api.approach_points(None, coords, "7", "가", "다") == [[37.0, 127.0], [37.1, 127.0], [37.2, 127.0]]
+    monkeypatch.setattr(subway_api.subway, "line_path", lambda net, line, a, b: None)
+    assert subway_api.approach_points(None, coords, "7", "가", "없음") == []

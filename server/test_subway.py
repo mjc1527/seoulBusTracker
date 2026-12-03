@@ -65,6 +65,13 @@ def test_platform_times_uses_run_inside_for_sprint():
     assert got == {"walk": 500.0, "run": 310.0, "sprint": 290.0}
 
 
+def test_platform_times_uses_the_middle_of_station_time_by_default():
+    # 역 안 시간은 가운데로 (늦은 끝은 에스컬레이터가 꽉 찬 때다). 2026-12-03: 12분 뒤 열차를 놓친다고 하던 것
+    access = {"walk": (300.0, 400.0), "run": (150.0, 250.0)}
+    got = subway.platform_times({"walk": 100.0, "run": 60.0, "sprint": 40.0}, access)
+    assert got == {"walk": 450.0, "run": 260.0, "sprint": 240.0}
+
+
 def test_transfer_sec():
     assert subway.transfer_sec(159, "walk") == pytest.approx(132.5)
     assert subway.transfer_sec(159, "sprint") == subway.transfer_sec(159, "run")
@@ -413,3 +420,16 @@ def test_after_a_miss_the_next_train_is_one_i_can_catch():
     a = subway.build_answer(my, trains((60, 90), (200, 230), (800, 830)), {}, {"id": "1", "name": "역"}, {})
     assert a["answer"] == "miss" and a["nextBusVehId"] == "2" and "13분 뒤" in a["message"]
     assert subway.build_answer(my, trains((60, 90), (200, 230)), {}, {"id": "1", "name": "역"}, {})["nextBusVehId"] is None
+
+
+def test_nearest_exit_picks_the_exit_on_my_side_of_the_station():
+    import subway_data as sd
+    # 숭실대입구역 둘레 출구 (OpenStreetMap, 2026-12-03). 정보과학관 쪽(동남)에서 오면 4번
+    exits = [sd.Exit(37.4956527, 126.9539481, "2"), sd.Exit(37.4959585, 126.9541188, "3"),
+             sd.Exit(37.4953038, 126.9546635, "4"), sd.Exit(37.4951391, 126.9544107, "1"),
+             sd.Exit(37.5100, 126.9700, "9")]                                  # 다른 역의 출구
+    station = (37.4963, 126.9536)
+    assert sd.nearest_exit(exits, station, (37.4950, 126.9600)).ref == "4"
+    assert sd.nearest_exit(exits, station, (37.4990, 126.9520)).ref == "3"
+    assert sd.nearest_exit(exits, (37.60, 127.10), (37.4950, 126.9600)) is None   # 둘레에 출구가 없으면 역 가운데로
+    assert sd.nearest_exit(None, station, (37.4950, 126.9600)) is None

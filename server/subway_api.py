@@ -23,6 +23,7 @@
                             subway_stations.csv         T Data 지하철 출입구 정보 (역 좌표 대신책)
                             subway_depth.csv            서울교통공사_역사심도정보
                             subway_transfer.csv         서울교통공사_환승역거리 소요시간 정보
+                            subway_exits.csv            역 출구 좌표·번호 (OpenStreetMap, 없어도 된다 — 걷는 길을 역 가운데로)
     RUN_SUBWAY_DAILY_LIMIT  하루에 부르는 횟수의 자체 상한 (기본 900)
 
 지키는 것: runornot_api와 같다. 내 위치는 계산에만 쓰고 남기지 않는다(그래서 POST다).
@@ -45,6 +46,8 @@ import subway
 import subway_data as sd
 import subway_fake
 from runornot import manhattan_m
+from walkroute import parse_tmap_route
+from walkroute import cut_at_exit, is_detour, side_exit, side_is_better, underground_m, with_underground
 
 log = logging.getLogger("subway")
 router = APIRouter()
@@ -61,6 +64,7 @@ class SubwayData(NamedTuple):
     depths: list
     transfers: list
     stations: dict          # T Data 역 좌표 (역 ID → 좌표). 표준데이터에 없는 역의 대신책
+    exits: list = []        # 역 출구 (subway_data.Exit). subway_exits.csv가 없으면 빈 목록 — 걷는 길을 역 가운데로 받는다
 
 
 _data: SubwayData | None = None
@@ -82,7 +86,8 @@ def data() -> SubwayData | None:
         net = sd.load_network(d / "subway_order.csv", d / "subway_line_info.json", sorted((d / "railway_order").glob("*")))
         stations = sd.load_stations(d / "subway_stations.csv") if (d / "subway_stations.csv").exists() else {}
         _data = SubwayData(net, sd.load_station_coords(d / "stations_standard.csv"), sd.load_depths(d / "subway_depth.csv"),
-                           sd.load_transfers(d / "subway_transfer.csv"), stations)
+                           sd.load_transfers(d / "subway_transfer.csv"), stations,
+                           sd.load_exits(d / "subway_exits.csv") if (d / "subway_exits.csv").exists() else [])
         return _data
     except (OSError, ValueError) as e:
         _data_failed_at = time.monotonic()
@@ -168,7 +173,7 @@ def far_answer(name: str, station_id: str, away_m: float) -> dict:
     return {"mode": "subway", "answer": "far", "headline": subway.headline("far"), "detail": [f"{distance} 떨어져 있어요"],
             "message": f"{subway.headline('far')}. 역이 {distance} 떨어져 있습니다.", "toward": "",
             "busEtaSec": None, "busInLastSection": False, "nextBusSec": None, "busVehId": None, "nextBusVehId": None,
-            "mySec": None, "walkM": round(away_m), "walkSource": "straight", "crosswalks": [], "unknownSignals": None,
+            "mySec": None, "walkM": round(away_m), "walkSource": "straight", "crosswalks": [], "crossings": [], "unknownSignals": None,
             "unknownWaitSec": 0, "stop": {"id": station_id, "seq": None, "name": name}}
 
 
@@ -191,20 +196,58 @@ async def answer_for(client: httpx.AsyncClient, leg, start: tuple[float, float],
     d = data()
     ctx = trip.SubwayCtx(d.net, d.coords, d.depths, d.transfers, {sd.normalize(leg.board_name): trains}) if d else None
     _, _, toward_trains = trip.subway_direction(ctx, leg)
-    walk = await ron.fetch_walk(client, start, (leg.board_lat, leg.board_lng))
-    infos = await asyncio.to_thread(ron.crosswalks_near, f"subway:{sd.normalize(leg.board_name)}", leg.board_lat,
-                                    leg.board_lng)
-    ground_sec, g = ron.ground_times(start, (leg.board_lat, leg.board_lng), walk, infos, ron.signal_intersections(),
-                                     ron.signal_store(), {}, now, exit_sec)
+    walk, gate = await station_walk(client, start, (leg.board_lat, leg.board_lng))
+    target = (gate.lat, gate.lng) if gate else (leg.board_lat, leg.board_lng)
+    infos = await asyncio.to_thread(ron.crosswalks_near, f"subway:{sd.normalize(leg.board_name)}", target[0], target[1])
+    ground_sec, g = ron.ground_times(start, target, walk, infos, ron.signal_intersections(),
+                                     ron.signal_store(), {}, now, exit_sec,
+                                     guess_inside=not (from_line and from_station))   # 내 위치에서 출발할 때만 건물 안을 어림한다
     g.pop("_crosswalks", None)
+    # 들어갈 출구 {"ref": "4", "lat", "lng"} (출구 자료가 없으면 None)
+    g["exit"] = {"ref": gate.ref, "lat": gate.lat, "lng": gate.lng} if gate else None
     access = access_ranges(leg.line, leg.board_name)
     my = subway.platform_times(ground_sec, access)
     return subway.build_answer(my, toward_trains, g, {"id": leg.board_id, "name": leg.board_name}, access)
 
 
+async def station_walk(client: httpx.AsyncClient, place: tuple[float, float], station: tuple[float, float],
+                       at_end: bool = True):
+    """place에서 역으로(at_end) 또는 역에서 place로 걷는 길(TMAP 응답 또는 None)과 들어가는(나오는) 출구(Exit 또는 None).
+
+    1. 역 가운데까지 길을 받고, 그 길이 처음(나올 때는 마지막으로) 닿는 출구에서 끊는다. TMAP 한 번.
+    2. 그래도 역 앞에서 길을 건너고 건너기 전 쪽에 출구가 있으면, 그 출구로 길을 한 번 더 받아 덜 건너면 그것을 쓴다.
+    출구 자료가 없으면 역 가운데까지 받은 길 그대로다.
+    """
+    d = data()
+    exits = sd.exits_near(d.exits if d else None, station)
+    walk = await (ron.fetch_walk(client, place, station) if at_end else ron.fetch_walk(client, station, place))
+    if walk is None or not exits:
+        return walk, None
+    whole = walk
+    walk, gate = cut_at_exit(walk, exits, at_end)
+    if is_detour(whole, station, place):
+        # 3. 역 가운데 기준 길이 크게 돌아가면, 가려는 곳에 가장 가까운 출구로 한 번 더 받는다(TMAP 한 번).
+        #    그 출구까지 역 안에서 걷는 거리(직선)를 더해 견주고, 짧으면 그것을 쓴다 (역 안 길을 붙여서 돌려준다)
+        near = sd.nearest_exit(exits, station, place)
+        if near is not None and near != gate:
+            spot = (near.lat, near.lng)
+            other = await (ron.fetch_walk(client, place, spot) if at_end else ron.fetch_walk(client, spot, place))
+            a, b = parse_tmap_route(other) if other else None, parse_tmap_route(walk)
+            if a is not None and b is not None and (
+                    a.flat_m + underground_m(station, near) < b.flat_m + underground_m(station, gate)):
+                return with_underground(other, station, near, at_end), near
+    side = side_exit(walk, exits, station, at_end)
+    if side is not None and side != gate:
+        spot = (side.lat, side.lng)
+        other = await (ron.fetch_walk(client, place, spot) if at_end else ron.fetch_walk(client, spot, place))
+        if other is not None and side_is_better(other, walk, station):
+            return other, side
+    return walk, gate
+
+
 def trip_access(line: str, name: str) -> float:
-    """역 승강장 ↔ 땅 위, 걸을 때 가장 늦은 초 (trip.access_sec과 같다)."""
-    return access_ranges(line, name)["walk"][1]
+    """역 승강장 ↔ 땅 위, 걸을 때 초 (trip.access_sec과 같다: 범위에서 subway.ACCESS_POLICY로 고른 값)."""
+    return runornot.pick_time(access_ranges(line, name)["walk"], subway.ACCESS_POLICY)
 
 
 async def transfer_answer(client: httpx.AsyncClient, leg, now: float, exit_sec: float, trains: list | None,
@@ -223,7 +266,7 @@ async def transfer_answer(client: httpx.AsyncClient, leg, now: float, exit_sec: 
     walk = subway.transfer_sec(t.distance_m, "walk") if t else trip.SUBWAY_TRANSFER_SEC
     run = subway.transfer_sec(t.distance_m, "run") if t else trip.SUBWAY_TRANSFER_SEC * 0.6
     my = {"walk": exit_sec + walk, "run": exit_sec + run, "sprint": exit_sec + run}   # 역 안이라 전속력은 달림으로
-    ground = {"walkM": round(t.distance_m) if t else None, "walkSource": "transfer", "crosswalks": [],
+    ground = {"walkM": round(t.distance_m) if t else None, "walkSource": "transfer", "crosswalks": [], "crossings": [],
               "unknownSignals": 0, "unknownWaitSec": 0}
     return subway.build_answer(my, toward_trains, ground, {"id": leg.board_id, "name": leg.board_name},
                                {"walk": (walk, walk), "run": (run, run)})
@@ -270,6 +313,46 @@ async def run_or_not_subway(ask: SubwayAsk) -> dict:
                                from_line=ask.fromLine, from_station=ask.fromStation)
     log.info("run-or-not-subway answered answer=%s walk=%s", got["answer"], got.get("walkSource"))   # 위치는 남기지 않는다
     return got
+
+
+def line_segments(net, coords, line: str) -> list[list[list[float]]]:
+    """노선 전체를 지도에 그릴 선: 이웃한 두 역마다 [[위도, 경도], [위도, 경도]] 한 토막.
+    갈래길(1호선·5호선)과 2호선 고리도 이웃 역끼리 이으므로 그대로 그려진다. 좌표를 모르는 역은 건너뛴다.
+    열차를 누르면 그 노선을 점선으로 보여 준다 (버스를 누를 때와 같다, 2026-12-03)."""
+    graph = (net.adjacent.get(line) if net else None) or {}
+    out, seen = [], set()
+    for a in sorted(graph):
+        for b in sorted(graph[a]):
+            key = (a, b) if a < b else (b, a)
+            if key in seen:
+                continue
+            seen.add(key)
+            pa, pb = (coords.find(line, a), coords.find(line, b)) if coords else (None, None)
+            if pa and pb:
+                out.append([[round(pa[0], 6), round(pa[1], 6)], [round(pb[0], 6), round(pb[1], 6)]])
+    return out
+
+
+def approach_points(net, coords, line: str, at: str, to: str) -> list[list[float]]:
+    """열차가 지금 있는 역(at)에서 탈 역(to)까지 지나는 역들의 좌표, 순서대로. 지도에 "열차가 역까지 오는 길"을
+    그린다 (버스의 오는 길과 같다, 2026-12-03). 길을 모르면 빈 목록."""
+    path = subway.line_path(net, line, at, to)
+    pts = [coords.find(line, n) for n in path or []] if coords else []
+    return [[round(p[0], 6), round(p[1], 6)] for p in pts if p]
+
+
+@router.get("/api/subway-line")
+async def subway_line(line: str = Query(min_length=1, max_length=10),
+                      at: str | None = Query(default=None, min_length=1, max_length=40),
+                      to: str | None = Query(default=None, min_length=1, max_length=40)) -> dict:
+    """at·to가 없으면 노선 전체(역 사이 토막들), 있으면 at역 → to역의 길(점들)."""
+    _check_line(line)
+    d = data()
+    if d is None:
+        raise HTTPException(503, "Subway data unavailable")
+    if at and to:
+        return {"path": approach_points(d.net, d.coords, line, at, to)}
+    return {"path": line_segments(d.net, d.coords, line)}
 
 
 @router.get("/api/trains")
