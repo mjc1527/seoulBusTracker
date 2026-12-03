@@ -1,0 +1,10 @@
+# Vercel로 올리지 않는 것. 키 파일과 내 PC의 기록·가상환경은 절대 올리지 않는다.
+.env
+**/.env
+**/.env.*
+.venv
+**/node_modules
+**/__pycache__
+*.db
+results
+client/dist
