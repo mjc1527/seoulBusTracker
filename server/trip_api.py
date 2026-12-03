@@ -52,14 +52,23 @@ import runornot_api as ron
 from runornot import Stop, manhattan_m
 import subway_api
 import subway_data as sd
-from trip import (MAX_CANDIDATES, Candidate, Leg, SubwayCtx, frontier, missed_at, parse_candidates, parse_places,
-                  parse_pois, plan, rank, ride_stops, stop_order, subway_frontier, walk_sec)
+from trip import (JOIN_BOARD_M, best_alight, MAX_CANDIDATES, Candidate, join_bus_subway, join_subway_bus, merge_joined, pick_candidates,
+                  Leg, SubwayCtx, frontier, missed_at, parse_candidates, parse_places,
+                  parse_pois, plan, rank, ride_stops, seg_key, stop_order, subway_frontier, walk_sec,
+                  walk_segments)
 from geometry import distance_m
 
 # 경로 조회 세 가지: 버스만 / 지하철만 / 버스+지하철. 섞은 조회에는 "지하철만" 경로가 빠져 있고(2026-12-02 숭실대입구 → 청담),
 # 버스만 조회에는 지하철이 없다. 셋을 모두 받아 합친다.
 PATH_OPS = ("getPathInfoByBus", "getPathInfoBySubway", "getPathInfoByBusNSub")
 MAX_SUBWAY_STATIONS = 8   # 한 번 물을 때 지하철 도착 정보를 받을 역의 수 상한
+# 갈아타러 걷는 길·마지막에 걷는 길을 걷는 길(TMAP)과 횡단보도·신호로 구하는 것은 순위 위쪽 후보 몇 개만 한다.
+# 나머지는 곧은 거리로 어림한다(trip.walk_sec). 정류소 → 정류소, 정류소 → 목적지 구간은 늘 같으므로 기억해 둔다.
+TOP_WALK_CANDIDATES = 3
+WALK_SEG_TTL_SEC = 6 * 3600   # TMAP 자료는 24시간 넘게 두지 않기로 했다 (README "데이터와 지도 출처")
+SHORT_SEG_M = 10.0            # 이보다 가까우면(같은 자리) TMAP을 부르지 않고 어림한다.
+                              # 처음엔 80 m였는데, 곧은 거리 30 m라도 큰길 건너편이면 횡단보도까지 돌아가 신호를 기다려야 해서
+                              # 줄였다 (2026-12-03 관악우체국 정류소 → 남부순환로 건너편 목적지를 32초로 셈)
 
 log = logging.getLogger("trip")
 router = APIRouter()
@@ -210,6 +219,130 @@ async def _subway_ctx(client: httpx.AsyncClient, cands: list[Candidate], now: fl
     return SubwayCtx(d.net, d.coords, d.depths, d.transfers, dict(zip(names, got)))
 
 
+MAX_JOIN_ROUTES = 12   # 직접 잇기에 쓰는 버스 노선 수 상한 (출발 쪽·도착 쪽 따로). 노선마다 정류소 목록을 하루 한 번 받는다
+STINFO_BASE = os.getenv("BUS_STATION_API_BASE", "http://ws.bus.go.kr/api/rest/stationinfo")
+STINFO_TTL_SEC = 24 * 3600.0   # 근처 정류소·정류소를 지나는 노선은 거의 바뀌지 않는다
+MAX_NEAR_STOPS = 8             # 근처 정류소는 가까운 것부터 이만큼만 노선을 묻는다
+
+
+async def _stinfo(client: httpx.AsyncClient, op: str, params: dict, key: tuple) -> list[dict] | None:
+    """서울시 정류소정보조회 한 번. 받은 것은 STINFO_TTL_SEC 동안 기억한다. 못 받으면 None."""
+    hit = ron._remembered("stinfo", key)
+    if hit is not None:
+        return hit
+    service_key = os.getenv("SEOUL_BUS_KEY")
+    data = await ron._json(client, "stinfo", "GET", f"{STINFO_BASE}/{op}",
+                           params={"serviceKey": service_key, **params, "resultType": "json"}) if service_key else None
+    items = ron._seoul_items(data)
+    if items is not None:
+        ron._remember("stinfo", key, items, STINFO_TTL_SEC)
+    return items
+
+
+async def near_routes(client: httpx.AsyncClient, lat: float, lng: float) -> list[tuple[str, str]]:
+    """(lat, lng) 근처 정류소들을 지나는 버스 노선들 [(노선 ID, 번호), ...]. 가까운 정류소의 노선부터.
+    심야버스(N으로 시작)와 폐지 노선은 뺀다. 자리는 약 100 m 단위로 묶어 기억한다 (위치를 그대로 남기지 않는다)."""
+    stops = await _stinfo(client, "getStationByPos", {"tmX": f"{lng:.6f}", "tmY": f"{lat:.6f}",
+                                                       "radius": str(int(JOIN_BOARD_M))},
+                          ("pos", round(lat, 3), round(lng, 3))) or []
+    stops = sorted((s for s in stops if isinstance(s, dict) and s.get("arsId")),
+                   key=lambda s: float(s.get("dist") or 9999))[:MAX_NEAR_STOPS]
+    got = await asyncio.gather(*(_stinfo(client, "getRouteByStation", {"arsId": str(s["arsId"])},
+                                         ("routes", str(s["arsId"]))) for s in stops))
+    out, seen = [], set()
+    for routes in got:
+        for r in routes or []:
+            rid, name = str(r.get("busRouteId") or ""), str(r.get("busRouteNm") or "")
+            if rid.isdigit() and len(rid) == 9 and rid not in seen and not name.startswith("N") and str(r.get("busRouteType")) != "9":
+                seen.add(rid)
+                out.append((rid, name))
+    return out
+
+
+async def _joined(client: httpx.AsyncClient, parsed: list[Candidate], start: tuple[float, float],
+                  dest: tuple[float, float]) -> list[Candidate]:
+    """서울시가 고르지 않은 갈아탈 역으로 후보를 더 만든다 (trip.join_bus_subway · join_subway_bus).
+    출발 쪽 버스 노선 = 서울시 후보의 첫 버스 노선 + 내 위치 근처 정류소의 노선, 도착 쪽은 마지막 버스 노선 + 목적지 근처.
+    지하철을 쓸 수 없으면 없다. 정류소 목록을 못 받은 노선은 건너뛴다."""
+    if not _subway_ok():
+        return []
+
+    def seoul_routes(pos: int) -> list[tuple[str, str]]:
+        out = []
+        for c in parsed:
+            leg = c.legs[pos]
+            if leg.mode == "bus" and (leg.route_id, leg.route_name) not in out:
+                out.append((leg.route_id, leg.route_name))
+        return out
+
+    near_start, near_dest = await asyncio.gather(near_routes(client, *start), near_routes(client, *dest))
+
+    def merge(a, b):
+        ids = {r for r, _ in a}
+        return (a + [x for x in b if x[0] not in ids])[:MAX_JOIN_ROUTES]
+
+    starts, ends = merge(seoul_routes(0), near_start), merge(seoul_routes(-1), near_dest)
+    want = list(dict.fromkeys(r for r, _ in starts + ends))
+    got = await asyncio.gather(*(ron.fetch_stops(client, r) for r in want))
+    stops = {r: runornot.parse_stops(items) for r, items in zip(want, got) if items}
+    d = subway_api.data()
+    return (join_bus_subway(starts, stops, d.net, d.coords, start, dest, parsed)
+            + join_subway_bus(ends, stops, d.net, d.coords, start, dest, parsed))
+
+
+async def _walk_segment(client: httpx.AsyncClient, seg: tuple, now: float, intersections, store,
+                        ends: tuple[bool, bool] = (False, False)) -> tuple:
+    """구간 하나(정류소 → 정류소, 정류소 → 목적지)를 걷는 길과 횡단보도·신호로. (seg_key, {"sec", "crossings"} 또는 None)
+    받은 것은 WALK_SEG_TTL_SEC 동안 기억한다. 내 위치는 들어 있지 않다(출발 위치 → 첫 정류소는 여기서 다루지 않는다)."""
+    key = seg_key(*seg)
+    hit = ron._remembered("walkseg", key)
+    if hit is not None:
+        return key, hit
+    a, b = (seg[0], seg[1]), (seg[2], seg[3])
+    if distance_m(*seg) < SHORT_SEG_M:
+        return key, None
+    # 끝이 지하철역이면 역 가운데 대신 출구로 걷는다 (ends: (앞 끝이 역인가, 뒤 끝이 역인가)). 두 끝이 다 역이면 역 가운데끼리
+    if ends[1] and not ends[0]:
+        walk_json, gate = await subway_api.station_walk(client, a, b)
+        b = (gate.lat, gate.lng) if gate else b
+    elif ends[0] and not ends[1]:
+        walk_json, gate = await subway_api.station_walk(client, b, a, at_end=False)
+        a = (gate.lat, gate.lng) if gate else a
+    else:
+        walk_json = await ron.fetch_walk(client, a, b)
+    if walk_json is None:
+        return key, None
+    infos = await asyncio.to_thread(ron.crosswalks_near, f"seg:{a[0]:.4f},{a[1]:.4f}", a[0], a[1])
+    my, g = ron.ground_times(a, b, walk_json, infos, intersections, store, {}, now, 0.0)
+    if g["walkSource"] != "tmap":
+        return key, None
+    value = {"sec": my["walk"], "crossings": g["crossings"], "path": g["walkPath"]}
+    ron._remember("walkseg", key, value, WALK_SEG_TTL_SEC)
+    return key, value
+
+
+def _station_ends(cand: Candidate, seg: tuple, dest: tuple[float, float]) -> tuple[bool, bool]:
+    """걷는 구간(walk_segments의 하나)의 두 끝이 지하철역인가. 앞 끝은 내린 구간, 뒤 끝은 탈 구간으로 본다."""
+    for prev, leg in zip(cand.legs, cand.legs[1:]):
+        if (prev.alight_lat, prev.alight_lng, leg.board_lat, leg.board_lng) == seg:
+            return prev.mode == "subway", leg.mode == "subway"
+    last = cand.legs[-1]
+    if (last.alight_lat, last.alight_lng, dest[0], dest[1]) == seg:
+        return last.mode == "subway", False
+    return False, False
+
+
+async def _walks_for(client: httpx.AsyncClient, cands: list[Candidate], dest: tuple[float, float], now: float) -> dict:
+    """후보들의 갈아타러 걷는 길·마지막에 걷는 길을 한꺼번에 구한다. trip.plan의 walks로 넘긴다."""
+    segs: dict[tuple, tuple[bool, bool]] = {}   # 구간 → (앞 끝이 지하철역인가, 뒤 끝이 지하철역인가)
+    for c in cands:
+        for s in walk_segments(c, dest):
+            segs.setdefault(s, _station_ends(c, s, dest))
+    intersections, store = ron.signal_intersections(), ron.signal_store()
+    got = await asyncio.gather(*(_walk_segment(client, s, now, intersections, store, e) for s, e in segs.items()))
+    return {k: v for k, v in got if v is not None}
+
+
 @router.post("/api/trip")
 async def trip(ask: TripAsk) -> dict:
     now = time.time()
@@ -222,10 +355,13 @@ async def trip(ask: TripAsk) -> dict:
         found = await asyncio.gather(*(_seoul(client, "path", op, where) for op in ops))
         if all(f is None for f in found):
             raise HTTPException(503, "Route search unavailable")
-        # 서울시의 소요 시간 순서로 섞어 놓은 뒤 앞에서부터 MAX_CANDIDATES개 (세 조회가 한쪽으로 치우치지 않게)
+        # 서울시의 소요 시간 순서로 섞어 놓은 뒤, 같은 길은 한 자리로 세어 가장 빠른 길 + 10분 안의 길만 (pick_candidates)
         items = sorted((it for f in found if f for it in f), key=lambda it: float(it.get("time") or 9999)
                        if isinstance(it, dict) and str(it.get("time") or "").replace(".", "", 1).isdigit() else 9999)
-        cands = parse_candidates(items)[:MAX_CANDIDATES]
+        parsed = parse_candidates(items)
+        # 서울시가 고르지 않은 갈아탈 역: 근처 버스 노선의 정류소 목록으로 버스 ↔ 지하철을 직접 잇는다.
+        # 서울시 후보의 길이 자리(MAX_PATHS)를 다 채워도 밀려나지 않게, 직접 이은 후보는 따로 JOINED_PATHS개 길을 둔다.
+        cands = merge_joined(pick_candidates(parsed), await _joined(client, parsed, start, dest))
         if not cands:
             return {"candidates": []}
 
@@ -233,6 +369,15 @@ async def trip(ask: TripAsk) -> dict:
         got = await asyncio.gather(*(ron.fetch_arrivals(client, r) for r in routes))
         arrivals = dict(zip(routes, got))
         ctx = await _subway_ctx(client, cands, now)
+        # 마지막 지하철 구간은 서울시가 고른 역 대신 목적지에 가장 빨리 닿는 역에서 내린다 (trip.best_alight).
+        # 그러다 같은 길이 된 후보는 하나만 남긴다
+        seen, picked = set(), []
+        for c in (best_alight(c, ctx, dest) for c in cands):
+            shape = tuple((l.route_id, l.board_id, l.board_name, l.alight_name) for l in c.legs)
+            if shape not in seen:
+                seen.add(shape)
+                picked.append(c)
+        cands = picked
 
         # 첫 구간이 지하철인 후보: 역마다 달릴지 말지 답을 한 번씩 (걷는 길·역 안 시간·열차)
         subway_firsts: dict[str, dict] = {}
@@ -258,11 +403,12 @@ async def trip(ask: TripAsk) -> dict:
             *(ron.fetch_walk(client, start, (s.lat, s.lng)) for s in near.values()))))
 
     intersections, store = ron.signal_intersections(), ron.signal_store()
-    plans = []
+    plans, cand_firsts = [], []
     for c in cands:
         leg = c.legs[0]
         if leg.mode == "subway":
             first = subway_firsts.get(sd.normalize(leg.board_name) + ":" + leg.line)
+            cand_firsts.append(first)
             plans.append(plan(c, first, arrivals, dest, now, subway=ctx))
             continue
         stop = firsts.get((leg.route_id, leg.board_id))
@@ -273,7 +419,22 @@ async def trip(ask: TripAsk) -> dict:
                                      infos, intersections, store, {}, now, ask.exitSec)
         elif stop is not None:
             first = ron.far_answer(stop, manhattan_m(start[0], start[1], stop.lat, stop.lng))
+        cand_firsts.append(first)
         plans.append(plan(c, first, arrivals, dest, now, subway=ctx))
+
+    # 순위 위쪽 후보 몇 개만 갈아타러 걷는 길·마지막에 걷는 길을 걷는 길과 신호로 다시 구해 순위를 다시 매긴다.
+    # 프런티어는 1등 경로의 정류소에서 타는 후보들로 만드니 그 후보들도 넣는다.
+    order = sorted((i for i, p in enumerate(plans) if p["totalSec"] is not None), key=lambda i: plans[i]["totalSec"])
+    top = order[:TOP_WALK_CANDIDATES]
+    if top:
+        board = cands[top[0]].legs[0].board_id
+        top += [i for i in order if cands[i].legs[0].board_id == board and i not in top][:TOP_WALK_CANDIDATES]
+    seg_walks: dict = {}
+    if top:
+        async with httpx.AsyncClient(timeout=ron.TIMEOUT_SEC, follow_redirects=False) as client:
+            seg_walks = await _walks_for(client, [cands[i] for i in top], dest, now)
+        for i in top:
+            plans[i] = plan(cands[i], cand_firsts[i], arrivals, dest, now, subway=ctx, walks=seg_walks)
 
     ranked = rank(plans)
     # 1등 경로의 정류소(역)에서 탈 수 있는 버스(열차)들. 1등이 없으면(모두 계산하지 못했다) 프런티어도 없다.
@@ -282,11 +443,12 @@ async def trip(ask: TripAsk) -> dict:
     if best is not None:
         stop_id = best["legs"][0]["board"]["id"]
         if best["legs"][0]["mode"] == "subway":
-            options, missed = subway_frontier(cands, stop_id, best["first"], ctx, arrivals, dest, now)
+            options, missed = subway_frontier(cands, stop_id, best["first"], ctx, arrivals, dest, now, walks=seg_walks)
             front = {"stop": best["legs"][0]["board"], "mode": "subway", "options": options, "missed": missed}
         else:
             front = {"stop": best["legs"][0]["board"], "mode": "bus",
-                     "options": frontier(cands, stop_id, best["first"], arrivals, dest, now, subway=ctx),
+                     "options": frontier(cands, stop_id, best["first"], arrivals, dest, now, subway=ctx,
+                                         walks=seg_walks),
                      "missed": missed_at(cands, stop_id, best["first"], arrivals, now)}
     log.info("trip answered candidates=%d ranked=%d routes=%d frontier=%s", len(cands),
              sum(p["totalSec"] is not None for p in ranked), len(routes),
@@ -327,6 +489,7 @@ async def frontier_again(ask: FrontierAsk) -> dict:
         if away > runornot.MAX_WALK_M:
             return {"stop": None, "options": []}
         walk = None if away <= NEAR_STOP_M else await ron.fetch_walk(client, start, (stop.lat, stop.lng))
+        seg_walks = await _walks_for(client, cands, dest, now)   # 기억해 둔 것이 있으면 TMAP을 부르지 않는다
     infos = await asyncio.to_thread(ron.crosswalks_near, stop.stop_id, stop.lat, stop.lng)
     first = ron.build_answer(stop, start, arrivals.get(leg.route_id), walk, infos, ron.signal_intersections(),
                              ron.signal_store(), {}, now, ask.exitSec)
@@ -334,7 +497,7 @@ async def frontier_again(ask: FrontierAsk) -> dict:
     if any(l.mode == "subway" for c in cands for l in c.legs):   # 버스에서 내려 지하철로 갈아타는 후보
         async with httpx.AsyncClient(timeout=ron.TIMEOUT_SEC, follow_redirects=False) as client:
             ctx = await _subway_ctx(client, cands, now)
-    options = frontier(cands, ask.stopId, first, arrivals, dest, now, subway=ctx)
+    options = frontier(cands, ask.stopId, first, arrivals, dest, now, subway=ctx, walks=seg_walks)
     log.info("frontier answered options=%d walk=%s", len(options), first["walkSource"])
     return {"stop": {"id": leg.board_id, "name": leg.board_name, "lat": leg.board_lat, "lng": leg.board_lng},
             "mode": "bus", "options": options, "missed": missed_at(cands, ask.stopId, first, arrivals, now)}
@@ -352,7 +515,8 @@ async def _subway_frontier_again(cands: list[Candidate], ask, start, dest, now: 
         ctx = await _subway_ctx(client, cands, now)
         first = await subway_api.answer_for(client, leg, start, now, ask.exitSec,
                                             ctx.trains.get(sd.normalize(leg.board_name), []) if ctx else [])
-    options, missed = subway_frontier(cands, ask.stopId, first, ctx, arrivals, dest, now)
+        seg_walks = await _walks_for(client, cands, dest, now)
+    options, missed = subway_frontier(cands, ask.stopId, first, ctx, arrivals, dest, now, walks=seg_walks)
     log.info("subway frontier answered options=%d", len(options))
     return {"stop": {"id": leg.board_id, "name": leg.board_name, "lat": leg.board_lat, "lng": leg.board_lng},
             "mode": "subway", "options": options, "missed": missed}

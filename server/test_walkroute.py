@@ -339,3 +339,123 @@ def test_parse_never_raises_on_odd_shapes(data):
     # 바깥에서 온 응답이 어떤 모양이어도 오류를 내지 않는다. 읽을 수 있는 만큼만 읽는다.
     route = parse_tmap_route(data)
     assert route is None or route.total_m >= 0
+
+
+def test_crosswalks_with_signals_marks_each_crossing_for_the_map():
+    route = parse_tmap_route(ROUTE)
+    # 재 둔 모양과 실시간 신호가 있으면 신호등 표시(live), 받은 순간의 신호도 함께
+    row = tdata_row(DEPARTED - 4, nt=("stop-And-Remain", 500), st=("stop-And-Remain", 500))
+    marks: list = []
+    crosswalks_with_signals(route, [SIGNAL, NO_SIGNAL], [GATE], measured(), {"2589": (DEPARTED - 1, row)}, DEPARTED,
+                            marks=marks)
+    assert len(marks) == 1
+    m = marks[0]
+    assert (m["kind"], m["source"], m["atM"], m["lengthM"]) == ("signal", "live", 152, 20)
+    assert m["lightAt"] == {"green": False, "remainSec": 50} and m["pattern"] == [[22, 62], [22, 34.5]]
+    assert 37 < m["lat"] < 38 and 126 < m["lng"] < 128
+    # 신호를 알 수 없으면 unknown, 신호등이 없는 횡단보도이면 free
+    marks = []
+    crosswalks_with_signals(route, [], [GATE], {}, {}, DEPARTED, marks=marks)
+    assert [m["kind"] for m in marks] == ["unknown"]
+    marks = []
+    crosswalks_with_signals(route, [NO_SIGNAL], [], {}, {}, DEPARTED, marks=marks)
+    assert [m["kind"] for m in marks] == ["free"]
+    # 자료의 신호 시간만 있으면 data
+    marks = []
+    crosswalks_with_signals(route, [SIGNAL], [], {}, {}, DEPARTED, marks=marks)
+    assert [(m["kind"], m["source"]) for m in marks] == [("signal", "data")]
+
+
+def test_walk_line_joins_the_lines_in_order_without_repeats():
+    from walkroute import walk_line
+    data = {"features": [
+        {"type": "Feature", "geometry": {"type": "LineString", "coordinates": [[126.961, 37.495], [126.962, 37.496]]},
+         "properties": {"index": 3}},
+        {"type": "Feature", "geometry": {"type": "Point", "coordinates": [126.960, 37.494]}, "properties": {"index": 0}},
+        {"type": "Feature", "geometry": {"type": "LineString", "coordinates": [[126.960, 37.494], [126.961, 37.495]]},
+         "properties": {"index": 1}},
+    ]}
+    assert walk_line(data) == [[37.494, 126.96], [37.495, 126.961], [37.496, 126.962]]
+    assert walk_line(None) == [] and walk_line({"features": "x"}) == []
+
+# ---------------------------------------------------------------- 출구에서 끊기
+from subway_data import Exit
+from walkroute import cut_at_exit
+
+
+def _walk3():
+    """동쪽으로 세 선: 0→100 m, 횡단보도 100→130 m, 130→230 m (위도 37.5, 경도 1 m ≈ 0.0000113)."""
+    x = lambda m: 127.0 + m * 0.0000113
+    line = lambda i, a, b, kind=0: {"type": "Feature", "geometry": {"type": "LineString", "coordinates": [[x(a), 37.5], [x((a + b) / 2), 37.5], [x(b), 37.5]]},
+                                    "properties": {"index": i, "distance": b - a, "facilityType": kind}}
+    return {"type": "FeatureCollection", "features": [
+        {"type": "Feature", "geometry": {"type": "Point", "coordinates": [x(0), 37.5]}, "properties": {"index": 0}},
+        line(1, 0, 100), line(2, 100, 130, 15), line(3, 130, 230)]}, x
+
+
+def test_cut_at_exit_stops_before_crossing():
+    data, x = _walk3()
+    gate = Exit(37.5, x(95), "4")
+    cut, hit = cut_at_exit(data, [gate])
+    assert hit == gate
+    route = parse_tmap_route(cut)
+    assert route.crossings == () and 90 < route.total_m < 101
+
+
+def test_cut_at_exit_leaving_keeps_after_last_touch():
+    data, x = _walk3()
+    cut, hit = cut_at_exit(data, [Exit(37.5, x(140), "2")], at_end=False)
+    assert hit.ref == "2"
+    route = parse_tmap_route(cut)
+    assert route.crossings == () and 80 < route.total_m < 101
+
+
+def test_cut_at_exit_no_touch_keeps_route():
+    data, x = _walk3()
+    cut, hit = cut_at_exit(data, [Exit(37.6, x(95), "1")])
+    assert hit is None and cut is data
+
+
+def test_side_exit_picks_exit_before_crossing():
+    from walkroute import side_exit
+    data, x = _walk3()
+    station = (37.5, x(230))
+    near_side = Exit(37.5003, x(90), "3")    # 건너기 전 쪽 (건너는 곳 시작에서 30 m쯤)
+    far_side = Exit(37.5003, x(140), "2")    # 건넌 쪽
+    assert side_exit(data, [near_side, far_side], station) == near_side
+    assert side_exit(data, [far_side], station) is None
+    assert side_exit(data, [far_side], station, at_end=False) == far_side
+    assert side_exit(data, [near_side], (37.6, x(230))) is None   # 역 앞에서 건너지 않는다
+
+
+def test_walk_from_keeps_rest_of_route_from_where_i_am():
+    from walkroute import walk_from
+    data, x = _walk3()
+    rest = parse_tmap_route(walk_from(data, (37.50005, x(50))))   # 첫 선 가운데, 길에서 5 m 옆
+    assert 175 < rest.total_m < 185 and len(rest.crossings) == 1
+    on_cross = parse_tmap_route(walk_from(data, (37.5, x(115))))  # 횡단보도를 건너는 중
+    assert 110 < on_cross.total_m < 120 and on_cross.crossings[0].length_m < 20
+    assert walk_from(data, (37.501, x(50))) is None              # 길에서 110 m 벗어났다
+
+
+def test_is_detour_when_walk_is_much_longer_than_straight():
+    from walkroute import is_detour
+    data, x = _walk3()   # 230 m 길
+    assert not is_detour(data, (37.5, x(0)), (37.5, x(230)))          # 곧게 간다
+    assert not is_detour(data, (37.5, x(0)), (37.5, x(50)))           # 돌아가도 300 m보다 짧다
+    long = {"type": "FeatureCollection", "features": [
+        {"type": "Feature", "geometry": {"type": "LineString", "coordinates": [[x(0), 37.5], [x(600), 37.5]]},
+         "properties": {"index": 1, "distance": 600}}]}
+    assert is_detour(long, (37.5, x(0)), (37.5, x(200)))              # 직선 200 m인데 600 m를 걷는다
+    assert not is_detour(long, (37.5, x(0)), (37.5, x(500)))
+
+
+def test_with_underground_adds_station_to_exit_walk():
+    from walkroute import underground_m, with_underground
+    data, x = _walk3()
+    station, gate = (37.5, x(-100)), Exit(37.5, x(0), "1")   # 역 가운데에서 출구까지 100 m
+    out = parse_tmap_route(with_underground(data, station, gate, at_end=False))
+    assert 325 < out.total_m < 335 and out.crossings[0].at_m > 195    # 역 안 100 m를 앞에 붙였다
+    back = parse_tmap_route(with_underground(data, station, gate, at_end=True))
+    assert 325 < back.total_m < 335 and back.crossings[0].at_m < 105  # 끝에 붙였다
+    assert 99 < underground_m(station, gate) < 101 and underground_m(station, None) == 0

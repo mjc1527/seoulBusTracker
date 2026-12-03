@@ -109,6 +109,23 @@ def test_build_answer_adds_the_time_to_leave_the_building():
     base = build_answer(STOP, START, [stop_row()], ROUTE, [], [], {}, {}, NOW)
     slow = build_answer(STOP, START, [stop_row()], ROUTE, [], [], {}, {}, NOW, exit_sec=45)
     assert slow["mySec"]["walk"] == base["mySec"]["walk"] + 45
+    assert (base["exitSec"], base["insideGuess"]) == (0, False)   # START는 걷는 길의 첫 점: 길 위다
+    assert (slow["exitSec"], slow["insideGuess"]) == (45, False)
+
+
+def test_build_answer_guesses_inside_when_the_walk_starts_far_away():
+    # 위치 오차가 작아도 건물 안일 수 있다(2026-12-03). 걷는 길 첫 점이 내 자리에서 35 m 넘게 떨어져 있으면
+    # 아직 길에 나서지 못한 것으로 보고 120초를 더한다. 잰 시간(exit_sec)이 있으면 그것을 쓴다.
+    base = build_answer(STOP, START, [stop_row()], ROUTE, [], [], {}, {}, NOW)
+    inside = (START[0] + 0.0005, START[1])   # 북쪽으로 약 55 m
+    near = (START[0] + 0.0002, START[1])     # 약 22 m: 길 위로 친다
+    guess = build_answer(STOP, inside, [stop_row()], ROUTE, [], [], {}, {}, NOW)
+    assert (guess["exitSec"], guess["insideGuess"]) == (120, True)
+    assert guess["mySec"]["walk"] == base["mySec"]["walk"] + 120
+    on_road = build_answer(STOP, near, [stop_row()], ROUTE, [], [], {}, {}, NOW)
+    assert (on_road["exitSec"], on_road["insideGuess"]) == (0, False)
+    measured = build_answer(STOP, inside, [stop_row()], ROUTE, [], [], {}, {}, NOW, exit_sec=45)
+    assert (measured["exitSec"], measured["insideGuess"]) == (45, False)
 
 
 # ---------------------------------------------------------------- 주소 (바깥 API는 가짜로 바꿔 끼운다)
@@ -428,3 +445,63 @@ def test_endpoint_says_too_far_without_asking_for_a_route(client):
     # 3 km 안이면 평소처럼 계산한다.
     near = test_client.post("/api/run-or-not", json=dict(body, lat=STOP.lat + 0.02)).json()
     assert near["answer"] != "far"
+
+
+# ---------------------------------------------------------------- 지도에서 누른 횡단보도의 지금 신호
+ENDS = {"aLat": 37.49515, "aLng": 126.95700, "bLat": 37.49535, "bLng": 126.95700}
+
+
+def test_signal_endpoint_tells_the_light_now(client):
+    # 4초 전에 찍힌 "빨강, 50초 남음" → 지금은 빨강 약 46초 남음 (초록까지)
+    r = client.get("/api/signal", params={"itst": "2589", **ENDS})
+    assert r.status_code == 200
+    data = r.json()
+    assert data["live"] is True and data["green"] is False
+    assert data["remainSec"] == pytest.approx(46, abs=1.5)
+    assert data["pattern"] is None                  # 재 둔 모양이 없으면 비어 있다
+    assert ("tdata", "2589") in client.calls
+
+
+def test_signal_endpoint_refuses_unknown_intersections(client):
+    assert client.get("/api/signal", params={"itst": "9999", **ENDS}).status_code == 404
+    assert client.get("/api/signal", params={"itst": "abc", **ENDS}).status_code == 422
+
+
+def test_crossing_marks_carry_the_intersection_for_the_live_light():
+    from walkroute import crosswalks_with_signals, parse_tmap_route
+    marks: list = []
+    crosswalks_with_signals(parse_tmap_route(ROUTE), [SIGNAL], [GATE], {}, {}, 1_795_923_000.0, marks=marks)
+    assert marks[0]["itstId"] == "2589" and len(marks[0]["ends"]) == 2
+
+
+def test_signal_endpoint_says_when_the_intersection_gives_no_countdown(client, monkeypatch):
+    async def blank(_client, itst_id, fresh=False):
+        now = runornot_api.time.time()
+        return now - 1, tdata_row(now - 3, et=("stop-And-Remain", 36001), se=("stop-And-Remain", 36001))
+    monkeypatch.setattr(runornot_api, "fetch_signal", blank)
+    monkeypatch.setattr(runornot_api, "SIGNAL_RETRY_WAIT_SEC", 0)
+    got = client.get("/api/signal", params={"itst": "2589", **ENDS}).json()
+    assert got == {"live": False, "reason": "no-countdown"}
+
+
+def test_fetch_walk_reuses_route_while_i_walk_along_it(monkeypatch):
+    # 안내 중 30초마다 다시 구해도, 받은 길 위에 있으면 TMAP을 다시 부르지 않는다 (하루 1,000번)
+    import asyncio
+    from test_walkroute import _walk3
+    from walkroute import parse_tmap_route
+    data, x = _walk3()
+    calls = []
+
+    async def fake_json(client, kind, method, url, **kw):
+        calls.append(kw["json"]["startX"])
+        return data
+
+    monkeypatch.setenv("TMAP_APP_KEY", "test")
+    monkeypatch.setattr(runornot_api, "_json", fake_json)
+    monkeypatch.setattr(runornot_api, "_walks", {})
+    end = (37.5, x(230))
+    asyncio.run(runornot_api.fetch_walk(None, (37.5, x(0)), end))
+    again = asyncio.run(runornot_api.fetch_walk(None, (37.5, x(60)), end))      # 60 m 걸었다
+    assert len(calls) == 1 and 165 < parse_tmap_route(again).total_m < 175
+    asyncio.run(runornot_api.fetch_walk(None, (37.502, x(60)), end))           # 길에서 벗어났다
+    assert len(calls) == 2
