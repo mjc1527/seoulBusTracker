@@ -50,6 +50,8 @@ export function Facts({ result }) {
   if (!a.mySec) return null;
   // 버스가 오는 시간과 내가 걸리는 시간을 같은 눈금의 막대로 견준다. 막대가 버스 선 안에 들면 탄다.
   // 지금 답에 맞는 걸음(걸으세요 → 걷기, 뛰세요 → 뛰기, 전속력·빠듯 → 전속력)의 막대만 답의 색으로 칠한다.
+  // 건물 나오는 시간: 보낸 값, 또는 서버가 걷는 길로 건물 안을 어림해 더한 값 (insideGuess)
+  const exitSec = a.insideGuess ? a.exitSec : result.exitSec;
   const pace = a.answer === "walk" ? "walk" : a.answer === "run" ? "run" : ["sprint", "tight"].includes(a.answer) ? "sprint" : null;
   const tone = (LOOK[a.answer] ?? LOOK.unknown).tone;
   const bus = a.busEtaSec;
@@ -64,14 +66,16 @@ export function Facts({ result }) {
   return (
     <div className={`ron-facts2 tone-${tone}`}>
       <p className="facts-stop">
-        {a.stop?.name}까지 <b>{a.walkM} m</b>
-        {result.exitSec > 0 && <span className="facts-exit"> · 건물 나오는 시간 {result.exitSec}초 포함</span>}
+        {a.stop?.name}
+        {a.exit?.ref && ` ${a.exit.ref}번 출구`}까지 <b>{a.walkM} m</b>
+        {exitSec > 0 && <span className="facts-exit"> · <b className="facts-exit-key">건물 나오는 시간</b> {exitSec}초 포함</span>}
+        {a.mode === "subway" && <span className="facts-exit"> · 승강장까지 (역 안 시간 포함)</span>}
       </p>
       <div className="facts-bars">
         {bus != null && (
           // 막대 칸은 이름 칸(44px)과 간격(8px) 뒤에서 시작해 시간 칸(62px)과 간격 앞에서 끝난다. 그 안에서 버스 시간의 자리
           <div className="facts-bus" style={{ left: `calc(52px + (100% - 122px) * ${ratio(bus)})` }}>
-            <span>버스 {sec(bus)}</span>
+            <span>{a.mode === "subway" ? "열차" : "버스"} {sec(bus)}</span>
           </div>
         )}
         {paces.map(([key, label]) => (

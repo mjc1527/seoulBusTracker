@@ -5,7 +5,7 @@ import TripCard from "./TripCard.jsx";
 import "./theme.css"; // 겉모습. 다른 CSS 위에 덧씌우므로 맨 나중에 불러온다
 import { fetchBuses, fetchPath, USE_MOCK, REFRESH_MS } from "./api.js";
 import { getPosition, watchPosition } from "./runornot.js";
-import { MULTI_REFRESH_MS, fetchTrains, tripRoutes } from "./trip.js";
+import { MULTI_REFRESH_MS, fetchSubwayLine, fetchTrains, tripRoutes } from "./trip.js";
 
 const NO_BACKUPS = []; // 매번 새 빈 배열을 만들면 지도가 바뀐 줄 알고 다시 그린다
 
@@ -95,10 +95,11 @@ export default function App() {
   // 노선마다 처음 한 번만 서버에서 받고, 그 뒤로는 받아 둔 것을 쓴다(staleTime: Infinity).
   const queryClient = useQueryClient();
   async function loadPath(routeId) {
-    if (String(routeId).startsWith("subway:")) throw new Error("지하철 노선 선은 구간의 path로 그린다");
+    // 지하철("subway:7")은 노선 전체의 역 사이 토막들([[점, 점], ...])이 온다. 지도는 둘 다 같은 점선으로 그린다.
+    const subway = String(routeId).startsWith("subway:");
     const data = await queryClient.fetchQuery({
       queryKey: ["path", routeId],
-      queryFn: () => fetchPath(routeId),
+      queryFn: () => (subway ? fetchSubwayLine(String(routeId).slice("subway:".length)) : fetchPath(routeId)),
       staleTime: Infinity,
     });
     return data.path;
@@ -134,6 +135,10 @@ export default function App() {
           missedVehIds={trip?.missedVehIds ?? NO_BACKUPS}
           showAllBuses={Boolean(trip?.showAll)}
           overlay={trip?.overlay ?? null}
+          crossings={trip?.crossings ?? NO_BACKUPS}
+          walkLines={trip?.walkLines ?? NO_BACKUPS}
+          building={trip?.building ?? null}
+          cardFolded={Boolean(trip?.cardFolded)}
         />
         <TripCard onPosition={setMyPosition} onTripChange={setTrip} />
       </div>

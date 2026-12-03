@@ -1,0 +1,383 @@
+/* 즐겨찾기 카드 (2026-12-03). theme.css와 같은 말씨: 유리판 위의 둥근 판, 굵은 글자, 칸마다 다른 은은한 색 */
+
+.fav {
+  display: grid;
+  gap: 10px;
+}
+
+.fav-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 0 2px;
+}
+
+.fav-title {
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: -0.2px;
+  color: var(--ink-soft, #475569);
+}
+
+.fav-edit {
+  padding: 2px 6px;
+  border: 0;
+  background: none;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--brand, #1d4ed8);
+  cursor: pointer;
+}
+
+.fav-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.fav-card {
+  --tint: #e0e7ff;
+  --deep: #3730a3;
+  position: relative;
+  min-height: 112px;
+  border-radius: 20px;
+}
+
+.fav-card.tone-indigo {
+  --tint: #e0e7ff;
+  --tint-2: #c7d2fe;
+  --deep: #3730a3;
+}
+
+.fav-card.tone-emerald {
+  --tint: #d1fae5;
+  --tint-2: #a7f3d0;
+  --deep: #047857;
+}
+
+.fav-card.tone-amber {
+  --tint: #fef3c7;
+  --tint-2: #fde68a;
+  --deep: #b45309;
+}
+
+.fav-go {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  width: 100%;
+  height: 100%;
+  min-height: 112px;
+  padding: 12px 10px 11px;
+  border: 1px solid rgba(255, 255, 255, 0.8);
+  border-radius: 20px;
+  background: linear-gradient(150deg, var(--tint) 0%, var(--tint-2) 100%);
+  color: var(--deep);
+  text-align: left;
+  cursor: pointer;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.08);
+  transition: transform 0.14s, box-shadow 0.14s;
+}
+
+.fav-go:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.12);
+}
+
+.fav-go:active {
+  transform: scale(0.97);
+}
+
+.fav-go:disabled {
+  cursor: default;
+  opacity: 0.75;
+  transform: none;
+}
+
+.fav-num {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  font-size: 12px;
+  font-weight: 800;
+  opacity: 0.45;
+}
+
+.fav-icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.75);
+  font-size: 18px;
+  line-height: 1;
+}
+
+.fav-name {
+  display: -webkit-box;
+  margin-top: 2px;
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 800;
+  line-height: 1.25;
+  letter-spacing: -0.4px;
+  color: #0f172a;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  word-break: normal; /* 장소 이름은 한 낱말이 길다 ("고속터미널역"). 칸이 좁으면 글자 사이에서 나눈다 */
+  overflow-wrap: anywhere;
+}
+
+.fav-cta {
+  margin-top: auto;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: -0.1px;
+}
+
+.fav-cta::after {
+  content: " →";
+}
+
+.fav-remove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background: #0f172a;
+  color: #fff;
+  font-size: 11px;
+  cursor: pointer;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.25);
+}
+
+.fav-card.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border: 1.5px dashed rgba(100, 116, 139, 0.35);
+  background: rgba(255, 255, 255, 0.5);
+  color: #94a3b8;
+}
+
+.fav-plus {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.fav-hint {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+/* 잠금화면에 띄우기: 작은 스위치 한 줄 */
+.fav-lock {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  justify-self: start;
+  padding: 4px 2px;
+  border: 0;
+  background: none;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink-soft, #475569);
+  cursor: pointer;
+}
+
+.fav-switch {
+  position: relative;
+  width: 34px;
+  height: 20px;
+  border-radius: 999px;
+  background: #cbd5e1;
+  transition: background 0.15s;
+}
+
+.fav-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.3);
+  transition: transform 0.15s;
+}
+
+.fav-lock.on {
+  color: var(--ink, #0f172a);
+}
+
+.fav-lock.on .fav-switch {
+  background: linear-gradient(135deg, var(--brand, #1d4ed8), var(--brand-2, #4f46e5));
+}
+
+.fav-lock.on .fav-switch::after {
+  transform: translateX(14px);
+}
+
+/* 도착 줄의 별: 넣으면 금빛으로 채운다 */
+.fav-star svg {
+  fill: none;
+  stroke: currentColor;
+}
+
+.fav-star.on {
+  background: #fef3c7;
+  color: #d97706;
+}
+
+.fav-star.on svg {
+  fill: #f59e0b;
+  stroke: #d97706;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fav-go,
+  .fav-switch,
+  .fav-switch::after {
+    transition: none;
+  }
+}
+
+/* 2026-12-03 작게: 칸은 아이콘 하나 크기(52px). 빈 칸은 별, 채운 칸은 장소 아이콘만 (TripCard.jsx의 FavoriteCards) */
+.fav {
+  gap: 6px;
+}
+.fav-grid {
+  display: flex;
+  gap: 10px;
+}
+.fav-card,
+.fav-go {
+  width: 52px;
+  height: 52px;
+  min-height: 0;
+  border-radius: 16px;
+}
+.fav-go {
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+.fav-icon {
+  width: auto;
+  height: auto;
+  background: none;
+  font-size: 24px;
+}
+.fav-card.empty {
+  gap: 0;
+}
+.fav-plus {
+  font-size: 22px;
+  font-weight: 400;
+  color: #94a3b8;
+}
+.fav-remove {
+  width: 20px;
+  height: 20px;
+  font-size: 10px;
+}
+
+/* 2026-12-03 배치: 입력창 아래 한 줄 = 즐겨찾기 세 칸 + 오른쪽 끝 작은 도구 아이콘 (FavoriteCards) */
+.fav-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
+}
+.fav-row .fav-card,
+.fav-row .fav-go {
+  width: 46px;
+  height: 46px;
+  border-radius: 14px;
+}
+.fav-row .fav-icon {
+  font-size: 22px;
+}
+.fav-row .fav-plus {
+  font-size: 20px;
+}
+.fav-tools {
+  display: flex;
+  gap: 4px;
+}
+.fav-tool {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+}
+.fav-tool:hover {
+  background: rgba(148, 163, 184, 0.15);
+}
+.fav-tool.on {
+  background: #eef2ff;
+  color: var(--brand, #1d4ed8);
+}
+
+.fav-card.tone-rose {
+  --tint: #ffe4e6;
+  --tint-2: #fecdd3;
+  --deep: #be123c;
+}
+.fav-card.tone-sky {
+  --tint: #e0f2fe;
+  --tint-2: #bae6fd;
+  --deep: #0369a1;
+}
+/* 다섯 칸이 한 줄에 들어가게 칸 사이를 조금 좁힌다 */
+.fav-row .fav-grid {
+  gap: 8px;
+}
+/* 좁은 폰(360px)에서도 다섯 칸 + 도구 두 개가 카드 안에 들어가게: 칸 42px, 도구 32px */
+.fav-row {
+  gap: 8px;
+}
+.fav-row .fav-grid {
+  gap: 6px;
+}
+.fav-row .fav-card,
+.fav-row .fav-go {
+  width: 42px;
+  height: 42px;
+  border-radius: 13px;
+}
+.fav-row .fav-icon {
+  font-size: 20px;
+}
+.fav-row .fav-plus {
+  font-size: 18px;
+}
+.fav-tools {
+  gap: 2px;
+}
+.fav-tool {
+  width: 32px;
+  height: 32px;
+}

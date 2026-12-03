@@ -125,6 +125,17 @@ export async function fetchSubwayRide({ leg, trainNo, sinceBoardSec }) {
   return { alightSeq: stops.length || null, stops, trainAt: data.trainAt };
 }
 
+// 노선 전체의 선 (열차를 누르면 점선으로 그린다). { path: [[[위도, 경도], [위도, 경도]], ...] } — 이웃한 두 역마다 한 토막
+// at·to(역 이름)를 주면 at역 → to역의 길 { path: [[위도, 경도], ...] } (열차가 탈 역까지 오는 길)
+export async function fetchSubwayLine(line, at, to) {
+  const q = new URLSearchParams({ line });
+  if (at && to) {
+    q.set("at", at);
+    q.set("to", to);
+  }
+  return getJson(`/api/subway-line?${q}`);
+}
+
 // 노선의 열차 위치를 지도에 놓을 수 있는 모양(버스와 같은 칸)으로. [{ vehId, lat, lng, bearing, ... }]
 export async function fetchTrains(line) {
   const data = await getJson(`/api/trains?line=${encodeURIComponent(line)}`);
@@ -172,3 +183,16 @@ export function minutes(sec) {
 export function clockAfter(fromMs, sec) {
   return new Date(fromMs + sec * 1000).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit", hour12: false });
 }
+
+// 지도에서 누른 신호등 횡단보도의 지금 신호. { live, green, remainSec, pattern } (live가 false면 못 받았다)
+// mark는 서버가 준 횡단보도 표시다 (itstId, ends). 내 위치는 보내지 않는다.
+export async function fetchSignal(mark) {
+  if (USE_MOCK || !mark.itstId) return { live: false };
+  const [[aLat, aLng], [bLat, bLng]] = mark.ends;
+  const q = new URLSearchParams({ itst: mark.itstId, aLat, aLng, bLat, bLng });
+  return getJson(`/api/signal?${q}`);
+}
+
+// 말로 찾기: 브라우저의 음성 인식(크롬·삼성 인터넷·사파리). 없으면 null
+export const SpeechRecognizer =
+  typeof window !== "undefined" ? window.SpeechRecognition || window.webkitSpeechRecognition || null : null;
