@@ -593,9 +593,10 @@ async def _trip_by_transit(ask: TripAsk, now: float, start: tuple[float, float],
     return {"candidates": ranked, "frontier": usage_log.stamp_front(front)}   # 버스마다 익명 기록용 표
 
 
-# 정류소에서 이만큼 가까우면 걷는 길(TMAP)을 받지 않고 남북 + 동서 거리로 계산한다.
-# 30초마다 다시 묻는데, 정류소 곁에서는 길이 거의 바뀌지 않으므로 TMAP 한도를 아낀다.
-NEAR_STOP_M = 150.0
+# 정류소에서 이만큼 가까우면 걷는 길(TMAP)을 받지 않고 남북 + 동서 거리로 계산한다 (곧 정류소다).
+# 150 m였을 때는 정류소 앞에서 회색 길과 횡단보도가 사라졌다 — 길 건너 정류소면 건너야 할 횡단보도가 바로 거기 있는데
+# (2026-12-04 상도역). 30초마다 다시 물어도 fetch_walk가 받아 둔 길을 지금 위치부터 잘라 쓰므로 TMAP을 거의 다시 부르지 않는다.
+NEAR_STOP_M = 40.0
 
 
 def _candidate(c: CandidateIn) -> Candidate:

@@ -629,13 +629,16 @@ def build_answer(
                              guess_inside=True)
     walk_m, source, crosswalks, unknown, unknown_wait = (g["walkM"], g["walkSource"], g["_crosswalks"],
                                                          g["unknownSignals"], g["unknownWaitSec"])
+    # 이미 정류소에 있으면(runornot.AT_STOP_M 안) 뛸 일이 없다 (decide의 at_stop)
+    at_stop = distance_m(start[0], start[1], stop.lat, stop.lng) <= runornot.AT_STOP_M
     # 버스 시간을 모르면 "다음 버스를 타세요"가 아니라 "모른다"고 답한다.
-    answer = "unknown" if this_bus is None else decide(this_bus, my_sec, in_last_section=last_section)
+    answer = "unknown" if this_bus is None else decide(this_bus, my_sec, in_last_section=last_section, at_stop=at_stop)
     return {
         "answer": answer,                 # walk, run, sprint, tight(빠듯하다), unlikely(타기 어렵다), miss, unknown
-        "headline": headline(answer),                         # 화면에 크게 쓰는 한마디. "뛰세요"
+        "headline": headline(answer, at_stop),                # 화면에 크게 쓰는 한마디. "뛰세요" (정류소에 있으면 "정류장에서 기다리세요")
+        "atStop": at_stop,                # 정류소에 있다. 프런티어의 버스마다 판정도 이것을 따른다 (trip.frontier)
         "detail": detail_parts(answer, next_bus, this_bus),   # 그 아래에 쓰는 말들. ["버스 3분 뒤", "다음 버스 9분 뒤"]
-        "message": message(answer, next_bus, this_bus),       # 소리와 알림으로 알릴 말. 위 둘을 이은 것
+        "message": message(answer, next_bus, this_bus, at_stop),   # 소리와 알림으로 알릴 말. 위 둘을 이은 것
         "busEtaSec": None if this_bus is None else round(this_bus),
         # 이번 버스가 바로 앞 구간에 들어와 있는가. 그때는 여유를 더 두고, miss 대신 tight나 unlikely로 답한다
         "busInLastSection": last_section,

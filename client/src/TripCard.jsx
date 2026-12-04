@@ -4,6 +4,8 @@ import { placeIcon } from "./placeIcon.js";
 import {
   askRunOrNot,
   canLocate,
+  clearGuideNote,
+  distanceM,
   findPlace,
   getPosition,
   loadPlaces,
@@ -21,6 +23,7 @@ import { closeJudge, judgeStats, openJudge, updateJudge } from "./judge.js";
 import { paceMeter } from "./mypace.js";
 import { report } from "./report.js";
 import { crossingWatch } from "./crossingWatch.js";
+import { fetchBuses } from "./api.js";
 import {
   ALIGHT_NOTICE_M,
   BOARDED_M,
@@ -91,6 +94,12 @@ import "./favorites.css";
 //   backupVehIds는 놓치면 탈 버스들의 차량 ID다(덜 눈에 띄게 한다).
 const SWIPE_PX = 50; // 이만큼 넘게 아래(위)로 쓸면 카드를 접는다(편다)
 const FLASH_MS = 5000; // "경로가 바뀌었어요"를 띄워 두는 시간
+const RIDE_CHECK_MS = 5 * 60_000; // 탄 뒤 이만큼 동안 "정말 그 버스를 탔나"를 버스 위치로 확인한다
+const RIDE_CHECK_EVERY_MS = 20_000;
+const RIDE_NEAR_M = 200;          // 탄 버스는 내 위치에서 이만큼 안에 있다 (버스 위치는 20초쯤 늦게 온다)
+const RIDE_GAP_M = 150;           // 다른 후보가 이만큼 더 가까우면 그 버스를 탄 것으로 바꾼다
+const ARRIVED_M = 40;             // 목적지에서 이만큼 안이면 도착이다
+const ARRIVED_STAY_MS = 15_000;   // 탄 채로(아직 안 내렸다고 아는 채로) 닿았으면 이만큼 머물러야 도착 (지나가는 버스에서 끝내지 않게)
 const LOST_AT_STOP_MS = 40_000; // 정류장에서 맨 앞 버스가 목록에서 빠져도 이만큼은 "놓쳤어요"라고 하지 않는다 (30초 확인 두 번째에 판단)
 
 export default function TripCard({ onPosition, onTripChange }) {
@@ -115,6 +124,7 @@ export default function TripCard({ onPosition, onTripChange }) {
   const lastPosRef = useRef(null); // 마지막으로 받은 내 위치
   const nearStopRef = useRef(false); // 첫 정류소에 닿았는가
   const boardedRef = useRef(false); // 첫 정류소에 닿은 뒤 멀어졌는가 (= 버스를 탔다)
+  const boardFrontRef = useRef(null); // 첫 버스를 탈 때의 프런티어 — 탄 버스의 후보들 (아래 "탄 버스 확인")
   const lostAtStopRef = useRef(null); // 정류장에서 맨 앞 버스가 목록에서 빠진 때 { vehId, at } (탔을 수 있어 잠깐 기다린다)
   const arrivedRef = useRef(new Set()); // "곧 와요"를 이미 알린 차 (차마다 한 번)
   const judgeRef = useRef(null); // 첫 차에 대한 판정 (judge.js). 탔거나 놓치면 기록한다
@@ -327,6 +337,25 @@ export default function TripCard({ onPosition, onTripChange }) {
   })();
   const overlayKey = JSON.stringify(overlay);
 
+  // 지금 구간의 걷는 길. 답이 곧은 거리(walkSource "straight": 정류소 곁이거나 걷는 길을 못 받았다)로 오면 길과 횡단보도가
+  // 비어 있다. 그때는 이 구간에서 앞서 받은 걷는 길을 계속 쓴다 — 지나온 부분은 지도가 지운다 (2026-12-04 상도역:
+  // 정류소 앞에서 회색 길과 건널 횡단보도가 사라졌다)
+  const realWalkRef = useRef(null); // { session, legIndex, path, crossings }
+  const walkOf = (a) => {
+    if (!a) return null;
+    if (a.walkSource === "straight" || !((a.walkPath?.length ?? 0) >= 2)) {
+      const k = realWalkRef.current;
+      return k && k.session === sessionRef.current && k.legIndex === ride?.legIndex ? k : null;
+    }
+    if (ride && !ride.done) {
+      realWalkRef.current = { session: sessionRef.current, legIndex: ride.legIndex, path: a.walkPath, crossings: a.crossings ?? [] };
+    }
+    return { path: a.walkPath, crossings: a.crossings ?? [] };
+  };
+  const nowWalk = ride && !ride.done
+    ? (ride.legIndex === 0 ? walkOf(ride.answer) ?? walkOf(guide?.first) : walkOf(ride.answer))
+    : null;
+
   // 가는 길목의 횡단보도 표시 (지도의 아이콘). 지금 걷는 길과 앞으로 걸을 길만:
   //   첫 정류소까지(첫 구간을 타기 전), 갈아타러 걷는 길(지금 구간부터), 마지막 정류소 → 목적지.
   //   첫 길은 달릴지 말지 답(서버 build_answer)의 crossings, 나머지는 경로 계산(trip.plan)이 미리 구해 둔 것이다.
@@ -335,10 +364,10 @@ export default function TripCard({ onPosition, onTripChange }) {
     if (!ride || !guide) return [];
     if (ride.done) return guide.endCrossings ?? []; // 내릴 때가 됐으면 남은 것은 목적지까지 걷는 길이다
     const out = [];
-    if (ride.legIndex === 0) out.push(...(ride.answer?.crossings ?? guide.first?.crossings ?? []));
+    if (ride.legIndex === 0) out.push(...(nowWalk?.crossings ?? []));
     guide.legs.forEach((l, j) => {
       if (j < 1 || j < ride.legIndex) return;
-      out.push(...((j === ride.legIndex ? ride.answer?.crossings : null) ?? l.walkCrossings ?? []));
+      out.push(...((j === ride.legIndex ? nowWalk?.crossings : null) ?? l.walkCrossings ?? []));
     });
     out.push(...(guide.endCrossings ?? []));
     return out;
@@ -353,10 +382,10 @@ export default function TripCard({ onPosition, onTripChange }) {
     // 내릴 때가 됐으면 목적지까지 걷는 길만 남긴다 (2026-12-04 사용자: "곧 내려요"에서 노선 선만 남았다)
     if (ride.done) return (guide.endPath?.length ?? 0) >= 2 ? [guide.endPath] : [];
     const out = [];
-    if (ride.legIndex === 0) out.push(ride.answer?.walkPath ?? guide.first?.walkPath);
+    if (ride.legIndex === 0) out.push(nowWalk?.path);
     guide.legs.forEach((l, j) => {
       if (j < 1 || j < ride.legIndex) return;
-      out.push((j === ride.legIndex ? ride.answer?.walkPath : null) ?? l.walkPath);
+      out.push((j === ride.legIndex ? nowWalk?.path : null) ?? l.walkPath);
     });
     out.push(guide.endPath);
     return out.filter((p) => Array.isArray(p) && p.length >= 2);
@@ -423,11 +452,16 @@ export default function TripCard({ onPosition, onTripChange }) {
   const frontRef = useRef(front);
   frontRef.current = front;
   const active = ride != null && !ride.done;
+  // 내린 뒤 목적지까지 걷는 동안에도 위치를 본다: 도착하면 안내를 끝낸다 (2026-12-04 사용자: 도착했는데 안 끝났다)
+  const tracking = ride != null;
+  const arriveSinceRef = useRef(null);
+  const destRef = useRef(dest); // 위치를 따라가는 효과는 처음 렌더의 값을 쥐고 있어서 목적지는 ref로 읽는다
+  destRef.current = dest;
   // 걸으며 건넌 횡단보도의 출발·건넘 순간을 저절로 잡아 보낸다 (crossingWatch.js, 3단계). 화면에는 아무것도 띄우지 않는다
   const walkMarksRef = useRef([]);
   walkMarksRef.current = walkMarks;
   useEffect(() => {
-    if (!active) return;
+    if (!tracking) return;
     const crossed = crossingWatch(() => walkMarksRef.current, () => rideRef.current?.answer?.ticket ?? null);
     return watchPosition((p) => {
       lastPosRef.current = p;
@@ -436,7 +470,7 @@ export default function TripCard({ onPosition, onTripChange }) {
       crossed(p);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active]);
+  }, [tracking]);
 
   // 걸어서만 가는 동안에도 위치를 따라간다 (2026-12-04): 건넌 횡단보도 기록(표는 서버 _walk_only의 ticket)과 내 걸음 속도.
   // 걸음 속도는 이 폰에만 쌓는다. 서버로 보내는 속도 기록은 버스 답의 표가 있어야 해서 보내지 않는다
@@ -554,6 +588,62 @@ export default function TripCard({ onPosition, onTripChange }) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [riding, onBoard?.vehId, onBoard?.legIndex]);
+
+  // 탄 버스 확인 (2026-12-04 사용자: 752를 탔는데 753 탑승 중으로 안내했다). "탔다"는 정류소에서 멀어진 것으로만 알아서,
+  // 그때 타라고 한 버스를 탄 버스로 정했다. 탄 뒤 RIDE_CHECK_MS 동안 탈 때의 후보 버스들(프런티어의 버스와 놓친 버스)의
+  // 위치를 받아, 나와 함께 가는 버스가 다른 버스면 그 버스로 바꾼다. 정한 버스가 두 번 내 곁에 있으면 그만 본다.
+  const checkingBus = riding && onBoard?.legIndex === 0 && !isSubway(guide?.legs?.[0]);
+  useEffect(() => {
+    if (!checkingBus) return;
+    const f = boardFrontRef.current;
+    const cands = new Map(); // 차량 ID → { routeId, option(안내할 경로) }
+    for (const o of f?.options ?? []) {
+      if (o.vehId && o.legs?.[0]?.routeId && !isSubway(o.legs[0])) cands.set(o.vehId, { routeId: o.legs[0].routeId, option: o });
+    }
+    for (const m of f?.missed ?? []) {
+      // 놓친 버스는 경로가 없다. 같은 노선의 다른 버스 경로를 빌려 차량만 바꾼다 (지나는 정류소 시간은 그 차로 다시 받는다)
+      const same = (f?.options ?? []).find((o) => o.legs?.[0]?.routeId === m.routeId);
+      if (m.vehId && same && !cands.has(m.vehId)) cands.set(m.vehId, { routeId: m.routeId, option: { ...same, vehId: m.vehId } });
+    }
+    if (cands.size < 2) return;
+    let stopped = false;
+    let sure = 0;
+    const started = Date.now();
+    const check = async () => {
+      if (stopped || document.hidden || Date.now() - started > RIDE_CHECK_MS) return;
+      const me = lastPosRef.current;
+      if (!me || !(me.accuracy <= 50)) return;
+      const routes = [...new Set([...cands.values()].map((c) => c.routeId))];
+      const got = await Promise.all(routes.map((r) => fetchBuses(r).catch(() => null)));
+      if (stopped) return;
+      const away = new Map();
+      for (const g of got) for (const b of g?.buses ?? []) if (cands.has(b.vehId)) away.set(b.vehId, distanceM(me, b));
+      const nowId = onBoardRef.current?.vehId;
+      const mine = away.get(nowId) ?? Infinity;
+      if (mine <= RIDE_NEAR_M) {
+        sure += 1;
+        if (sure >= 2) stopped = true;
+        return;
+      }
+      let best = null;
+      for (const [id, d] of away) if (!best || d < best.d) best = { id, d };
+      if (!best || best.id === nowId || best.d > RIDE_NEAR_M || mine <= best.d + RIDE_GAP_M) return;
+      const c = cands.get(best.id);
+      const b = { ...onBoardRef.current, vehId: best.id };
+      onBoardRef.current = b;
+      setOnBoard(b);
+      setGuide(c.option);
+      setFlash({ text: `${c.option.routeName ?? c.option.legs[0].routeName}번에 탄 것으로 바꿨어요.`, at: Date.now() });
+      sure = 0;
+    };
+    check();
+    const timer = setInterval(check, RIDE_CHECK_EVERY_MS);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [checkingBus]);
 
   // 지하철: 땅속에서는 위치가 거의 안 바뀐다. 그래서
   //   탔는지 — 역에 닿았고(SUBWAY_STATION_M 안) 탈 열차가 오기로 한 때에서 SUBWAY_BOARD_AFTER_MS가 지나면 탄 것으로 본다.
@@ -698,11 +788,13 @@ export default function TripCard({ onPosition, onTripChange }) {
 
   function endRide() {
     sessionRef.current += 1;
+    clearGuideNote();
     stopMeasureRef.current();
     noticedRef.current = new Set();
     nearStopRef.current = false;
     boardedRef.current = false;
     lostAtStopRef.current = null;
+    arriveSinceRef.current = null;
     arrivedRef.current = new Set();
     judgeRef.current = null; // 도중에 끝냈으면 탔는지 모른다. 기록하지 않는다
     clearBox();
@@ -1058,7 +1150,9 @@ export default function TripCard({ onPosition, onTripChange }) {
   async function approach(position) {
     const now = rideRef.current;
     const g = guideRef.current;
-    if (!now || now.done || !g) return;
+    if (!now || !g) return;
+    if (arrive(now, position)) return;
+    if (now.done) return;
     // 건물 밖으로 나왔으면(오차가 작아지고 조금 움직였다) 건물 아이콘을 치운다. measureExit과 같은 기준이다.
     const b = buildingRef.current;
     // 걷는 길로 어림한 건물(byRoute)은 오차가 작은 채로 건물 안을 걸을 수 있어서 이 기준을 쓰지 않는다 (위의 효과가 치운다)
@@ -1095,6 +1189,25 @@ export default function TripCard({ onPosition, onTripChange }) {
     noticeAlight(i, away / (isSubway(leg) ? SUBWAY_MPS : BUS_MPS));
   }
 
+  // 목적지에 닿았으면 안내를 끝낸다. 탄 뒤(또는 내릴 때가 된 뒤)에만 본다. 탄 버스를 잘못 알아도(752를 탔는데 753으로 앎)
+  // 내릴 곳 알림은 안 오지만 목적지에는 닿으므로 여기서 끝난다. 끝냈으면 true
+  function arrive(now, position) {
+    const d = destRef.current;
+    if (!d || !(boardedRef.current || now.done) || !((position.accuracy ?? Infinity) <= 50)
+        || distanceTo(position, d) > ARRIVED_M) {
+      arriveSinceRef.current = null;
+      return false;
+    }
+    if (!now.done) {
+      arriveSinceRef.current ??= Date.now();
+      if (Date.now() - arriveSinceRef.current < ARRIVED_STAY_MS) return false;
+    }
+    tell(`${d.name}에 도착했어요.`, BUZZ.notice);
+    endRide();
+    setFlash({ text: "도착했어요. 안내를 끝냈습니다.", at: Date.now() });
+    return true;
+  }
+
   // 판정이 맞았으면 잠깐 알린다 (모으는 재미. 맞은 수는 첫 화면의 🎯에 쌓인다, judge.js)
   function scored(right) {
     if (right) setFlash({ text: "판정이 맞았습니다.", at: Date.now(), score: true });
@@ -1115,6 +1228,7 @@ export default function TripCard({ onPosition, onTripChange }) {
     let vehId = targetRef.current;
     if (i === 0) {
       boardedRef.current = true;
+      boardFrontRef.current = frontRef.current;
       // 완충 박스에 차가 있으면, 지금 막 오는 쪽(박스의 차와 화면 맨 앞 가운데)을 탔다고 본다
       const b = boxRef.current;
       if (b && boxCloser(b)) {
@@ -1131,6 +1245,7 @@ export default function TripCard({ onPosition, onTripChange }) {
     const boarded = { legIndex: i, vehId, at: Date.now() };
     onBoardRef.current = boarded;
     setOnBoard(boarded);
+    clearGuideNote(); // 탔다. 걸음 안내 알림("뛰세요")을 치운다
   }
 
   // "곧 내리세요"와 다음 구간 안내. 구간마다 한 번. leftSec: 내릴 곳까지 남은 초

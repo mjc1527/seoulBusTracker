@@ -1074,6 +1074,7 @@ def frontier(cands: list[Candidate], stop_id: str, first: dict | None,
     my = (first or {}).get("mySec")
     if not my:
         return []
+    at_stop = bool((first or {}).get("atStop"))   # 이미 정류소에 있다 (runornot_api.build_answer)
     out, seen = [], set()
     for cand in cands:
         leg = cand.legs[0]
@@ -1084,13 +1085,13 @@ def frontier(cands: list[Candidate], stop_id: str, first: dict | None,
         if seq is None:
             continue
         for bus in coming_buses(items, stop_id, seq, now):
-            answer = runornot.decide(bus.eta_sec, my, in_last_section=bus.in_last_section)
+            answer = runornot.decide(bus.eta_sec, my, in_last_section=bus.in_last_section, at_stop=at_stop)
             if answer not in CATCHES:
                 continue
             p = plan(cand, first, arrivals_by_route, dest, now, first_bus=bus, subway=subway, walks=walks)
             if p["totalSec"] is None:
                 continue
-            out.append({**p, "answer": answer, "headline": runornot.headline(answer), "busEtaSec": round(bus.eta_sec),
+            out.append({**p, "answer": answer, "headline": runornot.headline(answer, at_stop), "busEtaSec": round(bus.eta_sec),
                         "vehId": bus.veh_id, "routeName": leg.route_name})
     out.sort(key=lambda e: (bool(e.get("unsureLegs")), e["totalSec"]))   # rank와 같이: 실제 오는 차만 타는 경로 먼저
     kept = []
@@ -1164,7 +1165,8 @@ def missed_at(cands: list[Candidate], stop_id: str, first: dict | None,
         for bus in coming_buses(items, stop_id, seq, now):
             if bus.veh_id in seen:
                 continue
-            answer = runornot.decide(bus.eta_sec, my, in_last_section=bus.in_last_section)
+            answer = runornot.decide(bus.eta_sec, my, in_last_section=bus.in_last_section,
+                                     at_stop=bool((first or {}).get("atStop")))
             if answer not in CATCHES:
                 seen.add(bus.veh_id)
                 out.append({"vehId": bus.veh_id, "routeId": leg.route_id, "routeName": leg.route_name,

@@ -861,3 +861,33 @@ def test_trip_still_gives_the_walk_when_route_search_is_down(client, monkeypatch
     monkeypatch.setattr(trip_api, "_seoul", down)
     got = client.post("/api/trip", json={"lat": 37.4960, "lng": 126.9537, "destLat": 37.5059, "destLng": 126.9537})
     assert got.status_code == 200 and got.json()["candidates"] == [] and got.json()["walk"] is not None
+
+
+def test_frontier_asks_the_walk_near_the_stop_too(client, monkeypatch):
+    # 2026-12-04 상도역: 정류소에서 150 m 안이면 걷는 길을 받지 않아(곧은 거리) 길 건너 정류소로 가는 회색 길과 횡단보도가
+    # 사라졌다. 40 m 넘게 떨어져 있으면 다시 구할 때도 걷는 길을 묻는다 (받아 둔 길이 있으면 TMAP을 부르지 않는다)
+    import runornot_api as ron
+    cand = client.post("/api/trip", json={"lat": 37.4960, "lng": 126.9537, "destLat": 37.5553,
+                                          "destLng": 126.9729}).json()["candidates"][0]
+    asked = []
+
+    async def record_walk(c, start, end):
+        if (round(end[0], 4), round(end[1], 4)) == (37.4964, 126.9537):   # 탈 정류소로 가는 길만 센다
+            asked.append(start)
+        return None
+    monkeypatch.setattr(ron, "fetch_walk", record_walk)
+    body = {"destLat": 37.5553, "destLng": 126.9729, "stopId": "119000073", "candidates": [{"legs": cand["legs"]}]}
+    assert client.post("/api/frontier", json={**body, "lat": 37.4973, "lng": 126.9537}).status_code == 200   # 100 m
+    assert len(asked) == 1
+    assert client.post("/api/frontier", json={**body, "lat": 37.49650, "lng": 126.9537}).status_code == 200  # 11 m
+    assert len(asked) == 1
+
+
+def test_frontier_at_the_stop_waits_for_the_bus_coming_soon():
+    # 이미 정류소에 있으면(first["atStop"]) 곧 오는 버스도 "정류장에서 기다리세요" (2026-12-04 상도역)
+    items = [row("119000073", 10, "A", 40, "B", 300), row("101000007", 20, "B", 1300)]
+    here = {**first("walk", walk=20), "atStop": True}
+    got = frontier([ONE], "119000073", here, {"100100081": items}, DEST_AT_ALIGHT, NOW)
+    assert got[0]["vehId"] == "A" and got[0]["answer"] == "walk" and got[0]["headline"] == "정류장에서 기다리세요"
+    away = frontier([ONE], "119000073", first("walk", walk=20), {"100100081": items}, DEST_AT_ALIGHT, NOW)
+    assert away[0]["vehId"] == "A" and away[0]["answer"] != "walk"   # 정류소에 없으면 40초 버스는 뛰어야 한다

@@ -278,3 +278,13 @@ export function vibrate(pattern) {
 
 // 안내 알림의 tag. 서비스 워커(public/sw.js)는 이 알림을 누르면 즐겨찾기를 시작하지 않고 앱만 앞으로 가져온다.
 export const GUIDE_NOTE_TAG = "run-or-not";
+
+// 안내 알림을 치운다. 버스를 탔거나 안내를 끝냈으면 "이제 전속력으로 달리세요"가 알림창에 남아 있으면 안 된다
+// (2026-12-04 사용자: "탔는데 왜 저 알람은 그대로 전속력이야")
+export function clearGuideNote() {
+  if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
+  navigator.serviceWorker.getRegistration()
+    .then((reg) => reg?.getNotifications({ tag: GUIDE_NOTE_TAG }))
+    .then((list) => (list ?? []).forEach((n) => n.close()))
+    .catch(() => {});
+}

@@ -478,9 +478,12 @@ export default function MapView({
   const wantPathRef = useRef(false); // 지금 버스가 골라져 있는가 (팝업이 열려 있는가)
   const targetVehIdRef = useRef(targetVehId);
   targetVehIdRef.current = targetVehId;
+  const missedVehIdsRef = useRef(missedVehIds);
+  missedVehIdsRef.current = missedVehIds;
   const bandLayerRef = useRef(null); // 예측 구간(띠)들을 담는 묶음
   // 예측 구간(띠): 실제 버스가 10번 중 9번 들어오는 노선 위 범위 (server/predict.py BAND_*).
-  // 모든 버스에 그리면 지도가 복잡하니 누른 버스(팝업이 열린 버스)와 탈 버스에만 그린다.
+  // 모든 버스에 그리면 지도가 복잡하니 누른 버스(팝업이 열린 버스)와 탈 버스, 놓친 버스에만 그린다.
+  // 놓친 버스도 그리는 것은 "정말 지나갔나"를 지도에서 보려는 것이다 (2026-12-04 사용자)
   // 서버가 0·10·20·30초 뒤의 띠를 주므로, 받은 뒤 지난 시간에 맞는 것을 고른다(1초마다 다시 그린다).
   const drawBandsRef = useRef(() => {});
   drawBandsRef.current = () => {
@@ -490,7 +493,7 @@ export default function MapView({
     const layer = bandLayerRef.current;
     layer.clearLayers();
     for (const [vehId, marker] of markersRef.current) {
-      if (vehId !== targetVehIdRef.current && !marker.isPopupOpen()) continue;
+      if (vehId !== targetVehIdRef.current && !missedVehIdsRef.current.includes(vehId) && !marker.isPopupOpen()) continue;
       const bus = busesRef.current.get(vehId);
       const passedSec = passedOf(bus);
       const bands = bus?.band ?? [];
