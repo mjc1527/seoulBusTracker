@@ -382,7 +382,7 @@ def test_walking_past_a_side_street_crosswalk_counts_it(tmp_path, monkeypatch):
     assert w.crossings == ()
 
 
-def _building_graph(tmp_path, monkeypatch, doors=(), front=12, others=()):
+def _building_graph(tmp_path, monkeypatch, doors=(), front=12, others=(), islet=False):
     """건물(동서 60 m × 남북 40 m, 남서 모서리 (0, 0)). 뒤(북쪽 5 m)에 길 B1─B2, 앞(남쪽 12 m)에 길 F1─F2,
     두 길은 서쪽 끝(x -100)에서만 이어진다. doors: 입구 (북쪽 m, 동쪽 m)."""
     import build_walk_graph as b
@@ -393,6 +393,11 @@ def _building_graph(tmp_path, monkeypatch, doors=(), front=12, others=()):
     lng = [round(ll(*v)[1] * 1e6) for v in pts.values()]
     ix = names.index
     edges = [(ix("B1"), ix("B2"), 260.0, 11, 0, 0), (ix("F1"), ix("F2"), 260.0, 11, 0, 0), (ix("B1"), ix("F1"), 57.0, 11, 0, 0)]
+    if islet:   # 남쪽 벽 3 m 밖에 끊긴 짧은 선 하나 (본 도로망과 안 이어짐)
+        for y, x in ((-3, -30), (-3, 90)):
+            lat.append(round(ll(y, x)[0] * 1e6))
+            lng.append(round(ll(y, x)[1] * 1e6))
+        edges.append((len(lat) - 2, len(lat) - 1, 120.0, 11, 0, 0))
     house = [ll(0, 0), ll(0, 60), ll(40, 60), ll(40, 0)]
     path = tmp_path / "bld.npz"
     b.save(str(path), lat, lng, edges, {}, "t", False, [],
@@ -426,6 +431,14 @@ def test_inside_a_building_does_not_exit_through_the_next_building(tmp_path, mon
     # 남쪽 벽과 앞 길 사이(남쪽 2~28 m)를 다른 건물이 막으면 남쪽으로는 못 나간다
     ll = _building_graph(tmp_path, monkeypatch, front=30, others=[[(-2, -10), (-2, 70), (-28, 70), (-28, -10)]])
     assert parse_tmap_route(osmwalk.walk(ll(30, 30), ll(-30, 30))).total_m > 200
+
+
+def test_inside_a_building_skips_a_cut_off_piece_beside_the_wall(tmp_path, monkeypatch):
+    # 남쪽 벽 옆 끊긴 조각에 붙으면 길을 못 찾거나 돌아간다: 그 조각을 빼고 앞 길에 붙는다 (2026-12-04 점검 2차 #20)
+    monkeypatch.setattr(osmwalk, "ISLAND_MAX", 3)
+    ll = _building_graph(tmp_path, monkeypatch, islet=True)
+    # 도착은 앞 길 동쪽 150 m (조각에서 멀리): 남쪽으로 나가 앞 길을 따라 ~150 m, 조각에 붙으면 북쪽으로 나가 400 m 넘게 돈다
+    assert parse_tmap_route(osmwalk.walk(ll(30, 30), ll(-12, 150))).total_m < 200
 
 
 def test_a_mapped_entrance_is_the_only_way_out(tmp_path, monkeypatch):

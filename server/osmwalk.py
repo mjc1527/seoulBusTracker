@@ -744,6 +744,16 @@ def _exits(g: Graph, k: int, p) -> list:
     best: dict[tuple, tuple] = {}
     for e in spots:
         sn = g.snap(*e)
+        skip: set = set()
+        for _ in range(SNAP_TRIES):   # 본 도로망과 끊긴 작은 조각에 붙으면 그 조각을 빼고 다시 (_off_islands와 같다)
+            isl = g.island(sn[1]) if sn is not None else None
+            if isl is None:
+                break
+            skip |= isl
+            nxt = g.snap(*e, skip=skip)
+            if nxt is None:   # 둘레에 다른 길이 아예 없으면 그대로 (도로망 전체가 작은 곳)
+                break
+            sn = nxt          # 다른 길이 있으면 그쪽 (reach보다 멀면 아래에서 이 입구를 버린다)
         if sn is None or sn[0] > reach:
             continue
         _, u, v, _, t = sn
