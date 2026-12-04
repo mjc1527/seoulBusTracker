@@ -1,4 +1,4 @@
-// 즐겨찾기 목적지 (최대 3개)와 잠금화면 알림 (2026-12-03)
+// 즐겨찾기 목적지 (최대 MAX_FAVORITES=5개, 알림에는 앞의 3개)와 잠금화면 알림 (2026-12-03)
 //
 // 즐겨찾기는 이 브라우저의 localStorage에만 둔다. 모양: [{ name, lat, lng, addr, kind }, ...] (목적지 검색 결과와 같다)
 // 잠금화면: 웹앱은 잠금화면 위젯을 만들 수 없어서, 안드로이드 크롬의 알림을 쓴다. 서비스 워커(public/sw.js)가
@@ -39,9 +39,10 @@ export function favLabel(f) {
 
 export function loadFavorites() {
   const list = read(KEY, []);
-  return Array.isArray(list)
-    ? list.filter((f) => f && typeof f.name === "string" && Number.isFinite(f.lat) && Number.isFinite(f.lng)).slice(0, MAX_FAVORITES)
-    : [];
+  if (!Array.isArray(list)) return [];
+  const ok = list.filter((f) => f && typeof f.name === "string" && Number.isFinite(f.lat) && Number.isFinite(f.lng));
+  // 같은 자리가 두 번 저장돼 있으면 하나만 (칸 key가 겹치고, 별을 한 번 누르면 둘 다 빠지던 것)
+  return ok.filter((f, i) => ok.findIndex((g) => same(f, g)) === i).slice(0, MAX_FAVORITES);
 }
 
 export function isFavorite(list, place) {

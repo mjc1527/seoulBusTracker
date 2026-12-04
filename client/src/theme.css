@@ -58,16 +58,6 @@ body {
   color: var(--ink-soft);
 }
 
-.legend {
-  gap: 12px;
-}
-
-.legend i {
-  width: 8px;
-  height: 8px;
-  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.9);
-}
-
 .footer {
   position: absolute;
   right: 8px;
@@ -430,11 +420,6 @@ body {
   font-size: 15px;
 }
 
-.trip-other-sep {
-  margin: 0 4px;
-  color: #cbd5e1;
-}
-
 .trip-others .trip-list {
   gap: 4px;
 }
@@ -549,11 +534,6 @@ body {
   font-size: 12px;
 }
 
-.facts-stop .facts-exit-key {
-  color: #ea580c; /* 건물 안에서 더한 시간이라는 것을 눈에 띄게 */
-  font-weight: 700;
-}
-
 .facts-bars {
   position: relative;
   display: grid;
@@ -563,7 +543,7 @@ body {
 
 .facts-row {
   display: grid;
-  grid-template-columns: 44px 1fr 62px;
+  grid-template-columns: 56px 1fr 62px; /* 이름(+속도) · 막대 · 시간. 바꾸면 RunOrNot.jsx의 facts-bus 자리도 */
   align-items: center;
   gap: 8px;
   color: var(--ink-soft);

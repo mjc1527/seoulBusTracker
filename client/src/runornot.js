@@ -3,6 +3,7 @@
 // 화면(RunOrNot.jsx)은 이 함수들을 이어 붙이기만 한다.
 
 import { USE_MOCK } from "./api.js";
+import { speedHeaders } from "./mypace.js";
 
 // ---------------------------------------------------------------- 설정값
 // 모두 임시 값이다. 숭실대 일대에서 시연해 보고 고친다.
@@ -37,7 +38,7 @@ export function askRunOrNot({ routeId, stop, position, exitSec }) {
   if (USE_MOCK) return getJson("/mock-run-or-not.json");
   return getJson("/api/run-or-not", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...speedHeaders() }, // 내 걸음 속도 (mypace.js)
     body: JSON.stringify({
       routeId,
       stopId: stop.id,
@@ -208,8 +209,27 @@ export function prepareToTell() {
   }
 }
 
+// 잠금화면 알림으로 열린 안내: 페이지를 한 번도 누르지 않아 크롬이 소리를 막는다(speechSynthesis "not-allowed").
+// 첫 터치 때 소리를 준비하고 마지막 안내를 다시 읽는다 (2026-12-04 버그 점검). 화면의 글자는 그대로 보인다.
+let lastMessage = null;
+export function speakAgainOnFirstTouch() {
+  const once = () => {
+    window.removeEventListener("pointerdown", once, true);
+    prepareToTell();
+    if (lastMessage && "speechSynthesis" in window) {
+      const speech = new SpeechSynthesisUtterance(lastMessage);
+      speech.lang = "ko-KR";
+      window.speechSynthesis.speak(speech);
+    }
+  };
+  window.addEventListener("pointerdown", once, true);
+}
+
 // 답을 소리로 읽고, 허용돼 있으면 알림도 띄운다.
-export function tell(message) {
+// buzz: 진동 무늬 (voice.js의 BUZZ). 주면 말과 함께 떤다
+export function tell(message, buzz = null) {
+  lastMessage = message;
+  if (buzz) vibrate(buzz);
   try {
     if ("speechSynthesis" in window) {
       const speech = new SpeechSynthesisUtterance(message);
@@ -219,11 +239,33 @@ export function tell(message) {
   } catch {
     // 소리를 못 내도 계속한다.
   }
-  try {
-    if ("Notification" in window && Notification.permission === "granted") {
-      new Notification("달릴지 말지", { body: message, tag: "run-or-not" }); // tag: 앞의 알림을 새것으로 바꾼다
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
+  const options = { body: message, tag: GUIDE_NOTE_TAG }; // tag: 앞의 알림을 새것으로 바꾼다
+  const plain = () => {
+    try {
+      new Notification("달릴지 말지", options);
+    } catch {
+      // 알림을 못 띄워도 소리와 화면으로 알렸다.
     }
+  };
+  // 안드로이드 크롬은 new Notification을 막는다(Illegal constructor) → 서비스 워커로 띄운다 (2026-12-04 버그 점검:
+  // 폰에서 안내 알림이 한 번도 안 떴다). 서비스 워커를 못 쓰는 브라우저만 예전 방식으로.
+  if (!("serviceWorker" in navigator)) return plain();
+  navigator.serviceWorker
+    .register("/sw.js")
+    .then(() => navigator.serviceWorker.ready)
+    .then((reg) => reg.showNotification("달릴지 말지", options))
+    .catch(plain);
+}
+
+// 진동. 안드로이드 크롬은 페이지를 한 번이라도 누른 뒤에만 떤다(누르기 전에는 조용히 무시한다).
+export function vibrate(pattern) {
+  try {
+    if ("vibrate" in navigator) navigator.vibrate(pattern);
   } catch {
-    // 안드로이드 크롬처럼 이 방식의 알림을 막는 브라우저가 있다. 그때는 소리와 화면으로만 알린다.
+    // 못 떨어도 소리와 화면으로 알렸다.
   }
 }
+
+// 안내 알림의 tag. 서비스 워커(public/sw.js)는 이 알림을 누르면 즐겨찾기를 시작하지 않고 앱만 앞으로 가져온다.
+export const GUIDE_NOTE_TAG = "run-or-not";
