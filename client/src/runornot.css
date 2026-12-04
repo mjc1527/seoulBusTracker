@@ -560,3 +560,16 @@
   font-size: 14px;
   color: var(--ron-sub);
 }
+
+/* 내릴 때 (TripCard.jsx의 AlightSoon): 다른 답처럼 색 판. 남색은 "탄 채로 기다리는 중"이라는 뜻 */
+.trip-alight {
+  margin-top: 6px;
+  padding: 16px 18px;
+  border-radius: 20px;
+  background: linear-gradient(135deg, #1e3a8a, #4338ca);
+  color: #fff;
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.15);
+}
+.trip-alight-head { margin: 0; font-size: 28px; font-weight: 800; letter-spacing: -1px; line-height: 1.2; }
+.trip-alight-sub { margin: 6px 0 0; font-size: 16px; font-weight: 600; letter-spacing: 0; opacity: 0.9; }
+.trip-alight-walk { margin: 10px 2px 0; font-size: 15px; font-weight: 600; }

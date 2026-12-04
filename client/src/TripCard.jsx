@@ -222,6 +222,7 @@ export default function TripCard({ onPosition, onTripChange }) {
   // 버스를 탔다: { legIndex, vehId }. 탄 뒤에는 지도에 버스를 띄우지 않고 경유 정류소와 도착 시각을 보여 준다.
   const [onBoard, setOnBoard] = useState(null);
   const [rideStops, setRideStops] = useState(null); // { alightSeq, stops, at } 경유 정류소
+  const lastStopsRef = useRef(null); // 마지막으로 받은 경유 정류소 + 구간. 내릴 때가 되면 rideStops는 비지만, 남은 정거장 수를 세는 데 쓴다
   // 건물 표시: 안내를 처음 시작할 때 내 위치가 건물 안이면 { lat, lng, accuracy, exitSec }. 밖으로 나오면 null
   const [building, setBuilding] = useState(null);
   const buildingRef = useRef(null);
@@ -430,6 +431,23 @@ export default function TripCard({ onPosition, onTripChange }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active]);
 
+  // 걸어서만 가는 동안에도 위치를 따라간다 (2026-12-04): 건넌 횡단보도 기록(표는 서버 _walk_only의 ticket)과 내 걸음 속도.
+  // 걸음 속도는 이 폰에만 쌓는다. 서버로 보내는 속도 기록은 버스 답의 표가 있어야 해서 보내지 않는다
+  const walkingPlan = walking ? plan?.walk ?? null : null;
+  useEffect(() => {
+    if (!walkingPlan) return;
+    const ticket = walkingPlan.ticket ?? null;
+    const crossed = crossingWatch(() => walkMarksRef.current, () => ticket);
+    const meter = paceMeter(distanceTo);
+    return watchPosition((p) => {
+      lastPosRef.current = p;
+      onPosition?.(p);
+      meter(p);
+      crossed(p);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [walkingPlan]);
+
   // 프런티어로 안내하는 동안(첫 버스를 타기 전) 30초마다 다시 구한다. 호출을 아끼려고
   //   탭(휴대폰 화면)이 안 보이면 건너뛰고, 다시 보이면 바로 한 번 구한다. (화면이 꺼지면 어차피 소리도 안 난다)
   //   안내를 시작하고 GUIDE_MAX_MS가 지나면 멈추고 ↻를 누르라고 한다. 켜 두고 잊은 화면이 하루 한도를 쓰지 않게.
@@ -512,7 +530,10 @@ export default function TripCard({ onPosition, onTripChange }) {
         ? fetchSubwayRide({ leg, trainNo: onBoard.vehId, sinceBoardSec: (Date.now() - onBoard.at) / 1000 })
         : fetchRide({ routeId: leg.routeId, vehId: onBoard.vehId, boardSeq: leg.board.seq, alightId: leg.alight.id }))
         .then((data) => {
-          if (!stopped) setRideStops({ ...data, at: Date.now() });
+          if (stopped) return;
+          const got = { ...data, at: Date.now() };
+          setRideStops(got);
+          lastStopsRef.current = { ...got, legIndex: onBoard.legIndex };
         })
         .catch(() => {}); // 못 받으면 지난 값을 그대로 둔다
     };
@@ -690,6 +711,7 @@ export default function TripCard({ onPosition, onTripChange }) {
     onBoardRef.current = null;
     setOnBoard(null);
     setRideStops(null);
+    lastStopsRef.current = null;
     setBuilding(null);
     setMini(false);
   }
@@ -1344,7 +1366,13 @@ export default function TripCard({ onPosition, onTripChange }) {
             ))}
           </ol>
           {ride.done ? (
-            <p className="ron-head">🏁 곧 내려요</p>
+            <AlightSoon
+              leg={guide.legs[ride.legIndex]}
+              stops={lastStopsRef.current?.legIndex === ride.legIndex ? lastStopsRef.current : null}
+              endWalkSec={guide.endWalkSec}
+              endPath={guide.endPath}
+              dest={dest}
+            />
           ) : riding ? (
             <RideStops leg={guide.legs[ride.legIndex]} data={rideStops} />
           ) : (
@@ -1891,6 +1919,44 @@ function LegChain({ legs }) {
       <LegName leg={l} brief />
     </span>
   ));
+}
+
+// 내릴 때가 됐다 (마지막 구간). 다른 안내와 같은 색 판에 "다음에 내려요"·"곧 내려요"와 내릴 곳·남은 정거장 수를,
+// 판 밑에 내려서 목적지까지 걷는 길 한 줄을 둔다 (2026-12-04 사용자: "🏁 곧 내려요"만 크게 있어 어디서 내리는지 몰랐다)
+// 남은 정거장: 마지막으로 받은 경유 정류소에서 아직 닿지 않은 것(내릴 곳 포함). 못 받았으면 내릴 곳 이름만
+function AlightSoon({ leg, stops, endWalkSec, endPath, dest }) {
+  useTick(10_000);
+  const sub = isSubway(leg);
+  let left = null;
+  if (stops?.stops?.length) {
+    const passed = (Date.now() - stops.at) / 1000;
+    left = stops.stops.filter((s) => s.seq <= stops.alightSeq && (s.etaSec == null || s.etaSec - passed > 15)).length;
+    left = Math.max(1, left);
+  }
+  const name = leg.alight.name;
+  let walkM = null;
+  if ((endPath?.length ?? 0) >= 2) {
+    walkM = 0;
+    for (let k = 1; k < endPath.length; k++) {
+      walkM += distanceTo({ lat: endPath[k - 1][0], lng: endPath[k - 1][1] }, { lat: endPath[k][0], lng: endPath[k][1] });
+    }
+  }
+  return (
+    <>
+      <div className="ron-head trip-alight" role="status">
+        <p className="trip-alight-head">
+          <span className="ron-icon">{sub ? "🚪" : "🔔"}</span>
+          {left === 1 ? "다음에 내려요" : "곧 내려요"}
+        </p>
+        <p className="trip-alight-sub">{left != null ? `${name}, ${left}${sub ? "역" : "정거장"} 남았어요` : `${name}에서 내려요`}</p>
+      </div>
+      {(walkM != null || endWalkSec != null) && (
+        <p className="trip-alight-walk">
+          🚶 내려서 {dest?.name ?? "목적지"}까지 {walkM != null ? meters(walkM) : `약 ${Math.max(1, Math.round(endWalkSec / 60))}분`}
+        </p>
+      )}
+    </>
+  );
 }
 
 // 탄 뒤: 내릴 정류소까지 지나는 정류소와 정류소마다 닿기까지 남은 시간 (지도 앱의 "경유 정류소"처럼)
