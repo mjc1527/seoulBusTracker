@@ -20,4 +20,4 @@ typing_extensions==4.16.0
 uvicorn==0.54.0
 numpy>=2.0
 shapely>=2.0
-seoul-signal-clock @ https://github.com/seokhyeon20261691-jpg/seoul-signal-clock/archive/73f65511bd51174a7eab3a44ebd6e02e492b9d8c.zip
+seoul-signal-clock @ https://github.com/seokhyeon20261691-jpg/seoul-signal-clock/archive/590ecd2c45e0a2bdac2d6710e506b4dc26b83ec7.zip

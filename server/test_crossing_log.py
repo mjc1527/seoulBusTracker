@@ -121,17 +121,17 @@ def _neighbor(monkeypatch, cycle=140.0):
     monkeypatch.setattr(build_signal_taps, "neighbor_cycle", lambda *a, **k: cycle)
 
 
-def test_learns_from_four_walks_on_different_days_and_uses_only_its_own_number(monkeypatch):
+def test_learns_from_three_clean_walks_on_the_neighbor_cycle_and_uses_only_its_own_number(monkeypatch):
     now = MIDNIGHT + 3 * DAY + 9 * 3600
     r = _setup(monkeypatch, now)
     _neighbor(monkeypatch)
     key = "06-7@37.5000,127.0000"
-    _put_starts(r, key, 30.0, 140, days=(0, 1, 2))
+    _put_starts(r, key, 30.0, 140, days=(0, 1))
     asyncio.run(cl.refresh(now))
     f = json.loads(r.kv["cwfit"])["byKey"][key]["fits"]["weekday"]["1"]
-    assert not f["usable"]                                   # 3개로는 이웃 주기가 있어도 안 쓴다 (기록 4개)
+    assert not f["usable"]                                   # 2개로는 안 쓴다
     assert signal_taps.lookup(key, 37.5, 127.0) is None
-    _put_starts(r, key, 30.0, 140, days=(3,))
+    _put_starts(r, key, 30.0, 140, days=(2,))                # 곁 주기와 같고 어긋난 것 없는 3개·3일이면 쓴다
     monkeypatch.setattr(cl, "_last_refresh", 0.0)
     assert "cwlearn:lock" not in r.kv                        # 배운 뒤 잠금을 푼다
     asyncio.run(cl.refresh(now + cl.LEARN_EVERY_SEC))

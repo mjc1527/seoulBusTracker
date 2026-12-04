@@ -322,7 +322,10 @@ def fit_rows(rows_by_key: dict[str, list[dict]], now: float | None = None,
              if intersections else None)
         return c if c is not None else bus_cycle(key, at)
     fits = fit_walks(walks, prior=prior, reaction=reaction, sigma=sigma, per_slot=PER_SLOT,
-                     hint=lambda key, at: bus_green_hint(key, at) if prior(key, at) == bus_cycle(key, at) else None)
+                     hint=lambda key, at: bus_green_hint(key, at) if prior(key, at) == bus_cycle(key, at) else None,
+                     # 곁 C-ITS(또는 버스) 주기와 같고 어긋난 기록이 없으면 3개·2일로, 곁 주기와 다르면 쓰지 않는다
+                     # (Fable 흉내: 기록 3개 확신 0% → 17%·틀린 확신 3.9%, 곁 주기와 다른 것은 틀린 확신 약 12%)
+                     min_events_neighbor=3, min_days_neighbor=2, reject_off_prior=True)
     return {k: {"where": where[k], "fits": f, "last": last[k]} for k, f in fits.items()}
 
 
