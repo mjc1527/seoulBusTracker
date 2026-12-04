@@ -80,6 +80,10 @@ def find_stop_item(items: list[dict], stop_id: str, seq: int | None = None) -> d
     return None
 
 
+# 예측 시간이 이만큼 넘게 지났으면 지나간 버스로 보고 뺀다. 그 안이면 정류소에 서 있는 중일 수 있어 0초로 둔다
+PASSED_GRACE_SEC = 15.0
+
+
 def parse_arrivals(item: dict, now: float | None = None, max_age_sec: float | None = None) -> list[Arrival]:
     """내 정류소의 줄에서, 지금 오고 있는 버스의 도착 예측을 가까운 순서로 읽는다. 0대, 1대 또는 2대다.
 
@@ -113,6 +117,10 @@ def parse_arrivals(item: dict, now: float | None = None, max_age_sec: float | No
             continue
         eta = _number(item.get("traTime" + n))
         if eta is None or eta < 0:
+            continue
+        if eta - age < -PASSED_GRACE_SEC:
+            # 예측이 만들어진 뒤 남은 시간보다 오래 지났다 → 이미 지나간 버스. 0초로 남기면 "놓침"이 되고
+            # 걸어서 탈 수 있는 두 번째 버스가 이번 버스로 올라오지 못한다 (2026-12-04 버그 점검)
             continue
         away = _STOPS_AWAY.search(message)
         arrivals.append(Arrival(
