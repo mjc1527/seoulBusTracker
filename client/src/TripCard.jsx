@@ -12,9 +12,14 @@ import {
   OUTSIDE_MOVE_M,
   prepareToTell,
   savePlace,
+  speakAgainOnFirstTouch,
   tell,
   watchPosition,
 } from "./runornot.js";
+import { alightSay, arrivingSay, BUZZ, buzzFor, missedSay, paceSay, startSay } from "./voice.js";
+import { closeJudge, judgeStats, openJudge, updateJudge } from "./judge.js";
+import { paceMeter } from "./mypace.js";
+import { report } from "./report.js";
 import {
   ALIGHT_NOTICE_M,
   BOARDED_M,
@@ -43,7 +48,6 @@ import {
   fetchSubwayRide,
   isSubway,
   lineColor,
-  rideName,
   shortName,
   vehicleWord,
 } from "./trip.js";
@@ -104,6 +108,9 @@ export default function TripCard({ onPosition, onTripChange }) {
   const lastPosRef = useRef(null); // 마지막으로 받은 내 위치
   const nearStopRef = useRef(false); // 첫 정류소에 닿았는가
   const boardedRef = useRef(false); // 첫 정류소에 닿은 뒤 멀어졌는가 (= 버스를 탔다)
+  const arrivedRef = useRef(new Set()); // "곧 와요"를 이미 알린 차 (차마다 한 번)
+  const judgeRef = useRef(null); // 첫 차에 대한 판정 (judge.js). 탔거나 놓치면 기록한다
+  const meterRef = useRef(null); // 첫 정류장까지 걷는 동안 내 속도를 잰다 (mypace.js)
   const onBoardRef = useRef(null); // onBoard와 같다. 위치를 받는 함수가 지금 값을 보도록 ref에도 둔다
   const lastReplanRef = useRef(0); // 마지막으로 저절로 새로 찾은 시각(ms)
   const guideStartRef = useRef(0); // 안내를 시작한(또는 ↻를 누른) 시각(ms). GUIDE_MAX_MS가 지나면 멈춘다
@@ -151,7 +158,7 @@ export default function TripCard({ onPosition, onTripChange }) {
   // 저절로 경로나 탈 버스가 바뀌었을 때 카드 위에 잠깐(FLASH_MS) 띄우는 한 줄. { text, at }
   const [flash, setFlash] = useState(null);
 
-  // 즐겨찾기 목적지 (최대 3개, favorites.js). 첫 화면에 카드로, 도착 줄의 별로 넣고 뺀다. 잠금화면 알림에서 바로 연다.
+  // 즐겨찾기 목적지 (최대 5개, favorites.js의 MAX_FAVORITES). 첫 화면에 카드로, 도착 줄의 별로 넣고 뺀다. 잠금화면 알림에서 바로 연다.
   const [favs, setFavs] = useState(loadFavorites);
   const [editFavs, setEditFavs] = useState(false);
   const [lockOn, setLockOn] = useState(lockScreenOn);
@@ -165,9 +172,16 @@ export default function TripCard({ onPosition, onTripChange }) {
   useEffect(() => {
     showLockScreen(loadFavorites()).catch(() => {}); // 켜 두었으면 앱을 열 때마다 알림을 다시 띄운다
     const n = takeFavParam(); // 잠금화면 알림으로 열렸다: /?fav=N
-    if (n) goFavRef.current(n);
+    if (n) {
+      speakAgainOnFirstTouch(); // 누르지 않고 열려 소리가 막힌다. 첫 터치에 다시 읽는다
+      goFavRef.current(n);
+    }
     if (!("serviceWorker" in navigator)) return;
-    const onMessage = (e) => e.data?.type === "ron-fav" && goFavRef.current(e.data.fav); // 이미 열려 있을 때
+    const onMessage = (e) => {
+      if (e.data?.type !== "ron-fav") return; // 이미 열려 있을 때
+      speakAgainOnFirstTouch();
+      goFavRef.current(e.data.fav);
+    };
     navigator.serviceWorker.addEventListener("message", onMessage);
     return () => navigator.serviceWorker.removeEventListener("message", onMessage);
   }, []);
@@ -209,6 +223,7 @@ export default function TripCard({ onPosition, onTripChange }) {
   // 기다리던 답(경로·프런티어·달릴지 말지)이 늦게 오면, 그사이 번호가 바뀌었으면 버린다. 끝낸 안내가 화면에 다시 살아나지 않게.
   const sessionRef = useRef(0);
   const stale = (s) => s !== sessionRef.current;
+  const frontReqRef = useRef(0); // 프런티어 다시 구하기(updateFront) 요청 번호. 마지막 요청의 답만 쓴다
   function setBusy(value) {
     busyRef.current = value;
     setBusyState(value);
@@ -406,13 +421,15 @@ export default function TripCard({ onPosition, onTripChange }) {
       // 지하철: 역에 닿았고 탈 열차가 올 때가 지났으면 탄 것이다. 다시 구하면 떠난 열차가 빠져 "놓쳤습니다"라고 하게 된다
       if (isSubway(guideRef.current?.legs[0]) && nearStopRef.current && targetEtaRef.current != null
           && Date.now() > targetEtaRef.current) {
-        boardNow(0);
+        boardNow(0, null);
         return;
       }
       if (Date.now() - guideStartRef.current > GUIDE_MAX_MS) {
         setPaused(true);
         return;
       }
+      // ↻ 다시 확인이 도는 중이면 건너뛴다. 둘이 겹치면 같은 안내를 두 번 말한다 (2026-12-04 버그 점검)
+      if (busyRef.current) return;
       updateFront(false).then((lead) => {
         if (lead) replan(dest, lead); // 맨 앞 버스를 놓쳤거나 이 정류소에 탈 버스가 없다
       });
@@ -428,6 +445,26 @@ export default function TripCard({ onPosition, onTripChange }) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [waiting]);
+
+  // 정류장(역)에 닿아 기다리는 중: 탈 차가 곧 오면(ARRIVING_SEC 안) 한 번 알린다. 두리번거리느라 화면을 보기 어렵다 (voice.js)
+  // 프런티어를 받을 때마다 그 차가 올 때에 맞춰 한 번 보고, 정류장에 닿는 순간(approach)에도 본다.
+  function maybeArriving() {
+    const f = frontRef.current;
+    const head = f?.options?.[0];
+    if (!head || boardedRef.current || !nearStopRef.current || rideRef.current?.legIndex !== 0) return;
+    if (head.vehId == null || head.busEtaSec == null || arrivedRef.current.has(head.vehId)) return;
+    const left = head.busEtaSec - (Date.now() - f.at) / 1000;
+    if (left > ARRIVING_SEC || left < -ARRIVING_SEC) return; // 아직 멀다 / 이미 왔다 갔다
+    arrivedRef.current.add(head.vehId);
+    tell(arrivingSay(vehicleWord(head.legs[0])), BUZZ.notice);
+  }
+  useEffect(() => {
+    const head = front?.options?.[0];
+    if (!waiting || head?.busEtaSec == null) return;
+    const timer = setTimeout(maybeArriving, Math.max(0, front.at + (head.busEtaSec - ARRIVING_SEC) * 1000 - Date.now()));
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [waiting, front]);
 
   useEffect(() => {
     if (!riding || !guide || !onBoard.vehId) {
@@ -468,7 +505,7 @@ export default function TripCard({ onPosition, onTripChange }) {
       const i = rideRef.current?.legIndex;
       const at = targetEtaRef.current;
       if (i == null || onBoardRef.current?.legIndex === i) return;
-      if (nearStopRef.current && at != null && Date.now() > at + SUBWAY_BOARD_AFTER_MS) boardNow(i);
+      if (nearStopRef.current && at != null && Date.now() > at + SUBWAY_BOARD_AFTER_MS) boardNow(i, null);
     }, 5000);
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -491,9 +528,12 @@ export default function TripCard({ onPosition, onTripChange }) {
 
   // 말로 찾기: 마이크 단추를 누르면 듣고, 들은 말로 바로 찾는다
   const [listening, setListening] = useState(false);
+  const recognizerRef = useRef(null); // 듣는 중인 인식기. 목적지를 고르거나 화면을 닫으면 멈춘다(늦게 온 결과가 안내를 덮지 않게)
+  useEffect(() => () => recognizerRef.current?.abort(), []);
   function listen() {
     if (!SpeechRecognizer || listening) return;
     const r = new SpeechRecognizer();
+    recognizerRef.current = r;
     r.lang = "ko-KR";
     r.interimResults = false;
     r.maxAlternatives = 1;
@@ -505,7 +545,10 @@ export default function TripCard({ onPosition, onTripChange }) {
       }
     };
     r.onerror = () => setListening(false);
-    r.onend = () => setListening(false);
+    r.onend = () => {
+      setListening(false);
+      if (recognizerRef.current === r) recognizerRef.current = null;
+    };
     setListening(true);
     try {
       r.start();
@@ -531,6 +574,7 @@ export default function TripCard({ onPosition, onTripChange }) {
   // 목적지를 고르면 바로 경로를 찾고 안내한다.
   async function choosePlace(place) {
     prepareToTell(); // 소리는 사용자가 누른 순간에 준비해야 한다. 경로를 찾은 뒤 바로 안내하므로 여기서 한다
+    recognizerRef.current?.abort();
     setDest(place);
     setPlaces(null);
     await replan(place);
@@ -553,10 +597,8 @@ export default function TripCard({ onPosition, onTripChange }) {
       if (stale(s)) return;
       setPlan({ candidates: data.candidates, plannedAt: Date.now() });
       if (data.walkSec != null) {
-        // 목적지가 가깝다. 버스를 찾지 않는다
-        const say = `목적지가 가까워요. 걸어서 약 ${minutes(data.walkSec)} 걸려요.`;
-        setNote(say);
-        tell(say);
+        // 목적지가 가깝다. 버스를 찾지 않는다. 누른 직후라 화면을 보고 있으니 소리로는 말하지 않는다 (voice.js)
+        setNote(`목적지가 가까워요. 걸어서 약 ${minutes(data.walkSec)} 걸려요.`);
         return;
       }
       if (data.candidates.length === 0) {
@@ -597,6 +639,9 @@ export default function TripCard({ onPosition, onTripChange }) {
     noticedRef.current = new Set();
     nearStopRef.current = false;
     boardedRef.current = false;
+    arrivedRef.current = new Set();
+    judgeRef.current = null; // 도중에 끝냈으면 탔는지 모른다. 기록하지 않는다
+    endMeter();
     setRide(null);
     setGuide(null);
     setFront(null);
@@ -638,16 +683,20 @@ export default function TripCard({ onPosition, onTripChange }) {
     const answer = frontAnswer(head, next);
     setGuide(head);
     setRide({ legIndex: 0, answer, position, exitSec, askedAt: Date.now(), done: false });
-    const name = (o) => rideName({ ...o.legs[0], toward: o.toward ?? o.legs[0].toward });
+    const place = voicePlace(head.legs[0]);
+    const prevPace = rideRef.current?.answer?.answer; // 바로 전까지의 걸음 (setRide 전이라 옛 값이다)
     let say;
     if (!before) {
       guideStartRef.current = Date.now();
       setPaused(false);
-      say = `${lead ? lead + " " : ""}${f.stop.name}에서 ${name(head)}를 타세요. ${answer.message}`;
+      say = startSay(answer, place, vehicleWord(head.legs[0]), lead);
+      judgeRef.current = openJudge(answer, head.vehId, head.mode);
+      meterRef.current = paceMeter(distanceTo, answer?.ticket);
       // 건물 나오는 시간은 처음 안내할 때만 잰다.
       stopMeasureRef.current();
       const askedAt = Date.now();
       stopMeasureRef.current = measureExit(position, askedAt, (sec) => {
+        report("exit", { sec, accuracyM: position.accuracy }, answer?.ticket); // 익명, 위치는 보내지 않는다
         savePlace(position, sec);
         setNote(`건물 나오는 시간 ${Math.round(sec)}초를 이 장소에 저장했습니다.`);
         setBuilding(null);
@@ -655,16 +704,22 @@ export default function TripCard({ onPosition, onTripChange }) {
       });
       startBuilding(position);
     } else if (!f.options.some((o) => o.vehId === before.vehId)) {
-      say = `${name(before)}는 놓쳤습니다. ${name(head)}를 타세요. ${answer.message}`;
-    } else if (head.vehId !== before.vehId) {
-      say = `${name(head)}가 더 빨리 갑니다. ${name(head)}를 타세요. ${answer.message}`;
+      say = missedSay(answer, place, vehicleWord(head.legs[0]));
+      judgeRef.current = openJudge(answer, head.vehId, head.mode); // 놓친 기록은 updateFront가 남겼다
+    } else {
+      // 같은 버스든 더 빠른 버스로 바뀌었든, 걸음이 바뀌었을 때만 말한다(걸으세요 → 뛰세요, 뛰세요 → 걸어도 돼요).
+      // 어느 버스인지는 소리로 말하지 않는다. 걷는 중에는 갈 곳과 걸음만 알면 되고, 번호는 정류장에서 화면을 본다 (voice.js)
+      say = paceSay(prevPace, answer, vehicleWord(head.legs[0]));
+      // 더 빠른 차로 바뀌었으면 판정도 그 차로 새로 연다 (앞 차를 놓친 것이 아니다)
+      judgeRef.current = head.vehId === before.vehId ? updateJudge(judgeRef.current, answer) : openJudge(answer, head.vehId, head.mode);
     }
-    if (say) tell(say);
+    if (say) tell(say, buzzFor(answer));
     // 사용자가 누르지 않았는데 바뀌었으면 화면에도 잠깐 알린다.
     // lead가 있으면 저절로 경로를 새로 찾은 것이고(맨 앞 버스를 놓쳤다 등), before가 있으면 같은 정류소에서 탈 버스가 바뀐 것이다.
+    const changed = before != null && head.vehId !== before.vehId;
     if (!before && lead) setFlash({ text: "경로가 바뀌었어요.", at: Date.now() });
-    else if (before && say) setFlash({ text: "탈 버스가 바뀌었어요.", at: Date.now() });
-    return Boolean(say);
+    else if (changed) setFlash({ text: "탈 버스가 바뀌었어요.", at: Date.now() });
+    return Boolean(say) || changed;
   }
 
   // 프런티어를 다시 구한다. fresh가 참이면 지금 위치를 새로 받는다(다시 확인), 아니면 마지막으로 받은 위치를 쓴다.
@@ -673,6 +728,8 @@ export default function TripCard({ onPosition, onTripChange }) {
     const r = rideRef.current;
     if (!f || !r || r.legIndex !== 0 || !dest) return;
     const s = sessionRef.current;
+    // 요청 번호. 같은 안내 안에서 두 번 겹쳐 물었을 때, 늦게 돌아온 옛 답이 새 답을 덮지 않게 마지막 것만 쓴다
+    const req = ++frontReqRef.current;
     try {
       let position = lastPosRef.current;
       if (fresh || !position) {
@@ -691,10 +748,11 @@ export default function TripCard({ onPosition, onTripChange }) {
       }
       const data = await refreshFrontier(position, dest, f.stop.id, sent.slice(0, FRONTIER_ROUTES), r.exitSec ?? 0);
       if (stale(s) || rideRef.current?.legIndex !== 0) return null; // 그사이 끝냈거나 바꿨거나 갈아탔다
+      if (req !== frontReqRef.current) return null; // 더 나중에 보낸 요청이 있다
       if (!data.options?.length) {
         // 이 정류소에서 지금 탈 수 있는 버스가 없다. 다른 정류소까지 넣어 새로 찾는다.
         const subwayStop = isSubway(f.options[0]?.legs?.[0]);
-        const lead = wantReplan(subwayStop ? "이 역에는 탈 열차가 없습니다." : "이 정류소에는 탈 버스가 없습니다.");
+        const lead = wantReplan(subwayStop ? "이 역엔 탈 열차가 없어요." : "이 정류장엔 탈 버스가 없어요.");
         if (lead) return lead;
         setNote(subwayStop ? "지금 이 역에서 탈 수 있는 열차가 없어요. 새로 찾기를 눌러 주세요."
           : "지금 이 정류소에서 탈 수 있는 버스가 없어요. 새로 찾기를 눌러 주세요.");
@@ -706,12 +764,15 @@ export default function TripCard({ onPosition, onTripChange }) {
       // 서울시 경로 조회는 이때(그리고 이 정류소에 탈 버스가 없을 때)만 부른다.
       const head = f.options[0];
       if (!nf.options.some((o) => o.vehId === head.vehId)) {
-        const lead = wantReplan(`${rideName({ ...head.legs[0], toward: head.toward ?? head.legs[0].toward })}는 놓쳤습니다.`);
+        // 정류장에 닿은 뒤 그 버스가 목록에서 빠졌으면 탔을 수도 있다(멀어지기 전). 모르니 기록하지 않는다
+        if (judgeRef.current?.vehId === head.vehId && !nearStopRef.current) scored(closeJudge(judgeRef.current, false));
+        judgeRef.current = null;
+        const lead = wantReplan("놓쳤어요.");
         if (lead) return lead;
       }
       setFront(nf);
-      const said = startFront(nf, position, r.exitSec ?? 0, f.options[0]);
-      if (fresh && !said) tell(frontAnswer(nf.options[0], nf.options[1]).message); // 바뀐 것이 없어도 "다시 확인"이면 읽어 준다
+      // "다시 확인"을 눌렀어도 바뀐 것이 없으면 말하지 않는다. 누른 사람은 화면을 보고 있다 (voice.js)
+      startFront(nf, position, r.exitSec ?? 0, f.options[0]);
     } catch (e) {
       if (fresh && !stale(s)) setError(e.message);
     }
@@ -754,8 +815,12 @@ export default function TripCard({ onPosition, onTripChange }) {
       if (stale(s)) return;
       setGuide(c);
       setRide({ legIndex: 0, answer, position, exitSec, askedAt, done: false });
-      tell(`${c.legs[0].board.name}에서 ${rideName(c.legs[0])}를 타세요. ${answer.message}`);
+      const say = startSay(answer, voicePlace(c.legs[0]), vehicleWord(c.legs[0]));
+      judgeRef.current = openJudge(answer, answer?.busVehId, isSubway(c.legs[0]) ? "subway" : "bus");
+      meterRef.current = paceMeter(distanceTo, answer?.ticket);
+      if (say) tell(say, buzzFor(answer));
       stopMeasureRef.current = measureExit(position, askedAt, (sec) => {
+        report("exit", { sec, accuracyM: position.accuracy }, answer?.ticket); // 익명, 위치는 보내지 않는다
         savePlace(position, sec);
         setNote(`건물 나오는 시간 ${Math.round(sec)}초를 이 장소에 저장했습니다.`);
         setBuilding(null);
@@ -829,8 +894,7 @@ export default function TripCard({ onPosition, onTripChange }) {
       onPosition?.(position);
       const answer = await askLeg(guide, ride.legIndex, position, 0);
       if (stale(s) || rideRef.current?.legIndex !== ride.legIndex) return; // 그사이 끝냈거나 갈아탔다
-      setRide({ ...ride, answer, position, exitSec: 0, askedAt: Date.now() });
-      tell(answer.message);
+      setRide({ ...ride, answer, position, exitSec: 0, askedAt: Date.now() }); // 화면에만. 누른 사람은 화면을 본다
     } catch (e) {
       if (!stale(s)) setError(e.message);
     } finally {
@@ -861,13 +925,18 @@ export default function TripCard({ onPosition, onTripChange }) {
     }
     const i = now.legIndex;
     const leg = g.legs[i];
+    // 내 걸음 속도: 첫 정류장(역)에 닿기 전, 걸어가는 동안만 잰다 (탄 뒤·정류장에서 기다리는 동안은 재지 않는다)
+    if (i === 0 && !boardedRef.current && !nearStopRef.current) meterRef.current?.(position);
     // 탔는지: 탈 정류소에 닿았다가(STOP_REACHED_M 안) 멀어지면(BOARDED_M 밖) 탔다고 본다. 구간마다 따로 본다.
     // 그때 타라고 한 버스를 탄 버스로 기억한다. 경유 정류소의 도착 시각을 그 버스로 구한다.
     if (!(onBoardRef.current && onBoardRef.current.legIndex === i)) {
       const toStop = distanceTo(position, leg.board);
       const sub = isSubway(leg);
-      if (toStop <= (sub ? SUBWAY_STATION_M : STOP_REACHED_M)) nearStopRef.current = true;
-      else if (nearStopRef.current && toStop > (sub ? SUBWAY_BOARDED_M : BOARDED_M)) boardNow(i);
+      if (toStop <= (sub ? SUBWAY_STATION_M : STOP_REACHED_M)) {
+        nearStopRef.current = true;
+        maybeArriving();
+      }
+      else if (nearStopRef.current && toStop > (sub ? SUBWAY_BOARDED_M : BOARDED_M)) boardNow(i, toStop);
     }
     const away = distanceTo(position, leg.alight);
     if (away > ALIGHT_NOTICE_M) return;
@@ -875,9 +944,31 @@ export default function TripCard({ onPosition, onTripChange }) {
     noticeAlight(i, away / (isSubway(leg) ? SUBWAY_MPS : BUS_MPS));
   }
 
+  // 판정이 맞았으면 잠깐 알린다 (모으는 재미. 맞은 수는 첫 화면의 🎯에 쌓인다, judge.js)
+  function scored(right) {
+    if (right) setFlash({ text: "판정이 맞았습니다.", at: Date.now(), score: true });
+  }
+
   // 탔다. 그때 타라고 한 차를 탄 차로 기억한다. at: 탄 시각 (지하철 경유 역 시간을 어림할 때 쓴다)
-  function boardNow(i) {
-    if (i === 0) boardedRef.current = true;
+  // 걸음 재기를 끝낸다. 이번에 잰 속도를 서버로 보낸다 (mypace.js finish)
+  function endMeter() {
+    meterRef.current?.finish?.();
+    meterRef.current = null;
+  }
+
+  // awayM: 탔다고 본 순간 정류장(역)에서 떨어진 거리. 시간으로 본 것(지하철)이면 null
+  function boardNow(i, awayM) {
+    // 익명 기록: "탔다" 판정 거리가 맞는지 보려고 (usage_log.py "board")
+    report("board", { mode: isSubway(guideRef.current?.legs[i]) ? "subway" : "bus", awayM, byTime: awayM == null },
+      rideRef.current?.answer?.ticket);
+    if (i === 0) {
+      boardedRef.current = true;
+      // 판정: 타라고 한 차가 처음 판정한 차와 같으면 탔다. 다른 차(뒤차 등)를 탔으면 그 판정의 차는 놓쳤다
+      const j = judgeRef.current;
+      if (j) scored(closeJudge(j, targetRef.current == null || targetRef.current === j.vehId));
+      judgeRef.current = null;
+      endMeter();
+    }
     const boarded = { legIndex: i, vehId: targetRef.current, at: Date.now() };
     onBoardRef.current = boarded;
     setOnBoard(boarded);
@@ -891,10 +982,15 @@ export default function TripCard({ onPosition, onTripChange }) {
     const leg = g.legs[i];
     noticedRef.current.add(i);
     boardedRef.current = true; // 내릴 곳 가까이 왔으면 탄 것이다
+    if (i === 0 && judgeRef.current) {
+      // 탄 것을 못 알아챘어도 내릴 곳까지 왔으면 탔다. 다른 차를 탔는지는 타라고 한 차로 본다 (boardNow와 같게)
+      scored(closeJudge(judgeRef.current, targetRef.current == null || targetRef.current === judgeRef.current.vehId));
+      judgeRef.current = null;
+      endMeter();
+    }
 
     if (i === g.legs.length - 1) {
-      const walk = g.endWalkSec != null ? ` 목적지까지 걸어서 약 ${minutes(g.endWalkSec)} 걸립니다.` : "";
-      tell(`곧 ${leg.alight.name}에서 내리세요.${walk}`);
+      tell(alightSay(voiceStop(leg, leg.alight.name)), BUZZ.notice); // 목적지까지 걷는 시간은 화면에 있다
       setRide({ ...now, done: true });
       return;
     }
@@ -915,11 +1011,11 @@ export default function TripCard({ onPosition, onTripChange }) {
       const answer = await askLeg(g, i + 1, from, exitSec);
       if (stale(s)) return;
       setRide({ legIndex: i + 1, answer, position: from, exitSec, askedAt: Date.now(), done: false });
-      tell(`곧 ${leg.alight.name}에서 내리세요. ${rideName(next)}로 갈아타세요. ${answer.message}`);
+      tell(alightSay(voiceStop(leg, leg.alight.name), { answer, place: voicePlace(next), word: vehicleWord(next) }), BUZZ.notice);
     } catch (e) {
       if (stale(s)) return;
       setRide({ ...now, legIndex: i + 1, answer: null });
-      tell(`곧 ${leg.alight.name}에서 내리세요. ${rideName(next)}로 갈아타세요.`);
+      tell(alightSay(voiceStop(leg, leg.alight.name), { answer: null, place: voicePlace(next), word: vehicleWord(next) }), BUZZ.notice);
       setError(e.message);
     }
   }
@@ -978,7 +1074,11 @@ export default function TripCard({ onPosition, onTripChange }) {
             placeholder={listening ? "듣고 있어요…" : "목적지"}
             aria-label="목적지 검색"
             value={word}
-            onChange={(e) => setWord(e.target.value)}
+            onChange={(e) => {
+              setWord(e.target.value);
+              // 입력을 다 지우면 찾은 목록을 닫고 즐겨찾기로 돌아간다 (2026-12-04 버그 점검: 한 번 찾으면 못 돌아왔다)
+              if (!e.target.value.trim()) setPlaces(null);
+            }}
             maxLength={40}
           />
           {/* 오른쪽 단추 하나: 글자를 넣으면 찾기(→), 비어 있으면 말로 찾기(🎤). 키보드의 돋보기·Enter로도 찾는다 */}
@@ -1019,7 +1119,7 @@ export default function TripCard({ onPosition, onTripChange }) {
         />
       )}
 
-      {places && (
+      {!dest && places && (
         <ul className="trip-list" aria-label="찾은 장소">
           {places.length === 0 && <li className="ron-note">찾은 장소가 없어요.</li>}
           {places.map((p) => (
@@ -1080,7 +1180,7 @@ export default function TripCard({ onPosition, onTripChange }) {
       {!canLocate() && <p className="ron-warn">이 브라우저는 위치 기능을 쓸 수 없습니다.</p>}
       {error && <p className="ron-warn">{error}</p>}
       {flash && (
-        <p key={flash.at} className="trip-flash" role="status">
+        <p key={flash.at} className={`trip-flash${flash.score ? " score" : ""}`} role="status">
           {flash.text}
         </p>
       )}
@@ -1094,13 +1194,14 @@ export default function TripCard({ onPosition, onTripChange }) {
           <p className="trip-pick">
             <span className="ron-route">추천</span>{" "}
             {guide.totalSec != null
-              ? `${clockAfter(plannedAt, guide.totalSec)} 도착 (${minutes(guide.totalSec)})`
+              ? `${clockAfter(plannedAt, guide.totalSec)} 도착`
               : `서울시 예상 ${guide.apiMinutes}분`}
           </p>
+          <TimeBar c={guide} />
           <ol className="trip-legs">
             {guide.legs.map((leg, i) => (
               <li key={i} className={i === ride.legIndex ? "now" : i < ride.legIndex ? "past" : ""}>
-                <LegName leg={leg} /> {leg.board.name} → {leg.alight.name}
+                <LegName leg={leg} /> {stopLabel(leg, leg.board.name)} → {stopLabel(leg, leg.alight.name)}
               </li>
             ))}
           </ol>
@@ -1125,7 +1226,7 @@ export default function TripCard({ onPosition, onTripChange }) {
                   }
                 }}
               >
-                <Answer result={ride} />
+                <Answer result={ride} goTo={goToLabel(guide.legs[ride.legIndex])} />
               </div>
             )
           )}
@@ -1215,6 +1316,7 @@ const BUILDING_FOLLOW_M = 5; // 건물 안에서 위치가 이만큼 바뀌면 �
 const FAV_TONES = ["indigo", "emerald", "amber", "rose", "sky"];
 
 function FavoriteCards({ favs, editing, busy, lockOn, onGo, onEdit, onRemove, onLock }) {
+  const score = judgeStats().right;
   const slots = Array.from({ length: MAX_FAVORITES }, (_, i) => favs[i] ?? null);
   // 한 줄: 즐겨찾기 아이콘 세 칸, 오른쪽 끝에 편집(연필)과 잠금화면 알림(종) 작은 아이콘. 제목 글자는 두지 않는다 (빈 칸의 ☆가 알려 준다)
   return (
@@ -1253,6 +1355,12 @@ function FavoriteCards({ favs, editing, busy, lockOn, onGo, onEdit, onRemove, on
         )}
       </ul>
       <div className="fav-tools">
+        {/* 맞힌 판정 수. 안내대로 갔는데 맞았으면 +1 (judge.js). 하나도 없으면 두지 않는다 */}
+        {score > 0 && (
+          <span className="judge-score" title={`달릴지 말지 판정이 맞은 횟수 ${score}번`} aria-label={`맞은 판정 ${score}번`}>
+            🎯 {score}
+          </span>
+        )}
         {favs.length > 0 && (
           <button
             type="button"
@@ -1318,6 +1426,7 @@ function frontAnswer(head, next) {
     busVehId: head.vehId,
     nextBusVehId: next ? next.vehId : null,
     busInLastSection: false,
+    ticket: head.ticket ?? null, // 익명 기록용 표 (서버 usage_log.stamp_front)
   };
 }
 
@@ -1353,16 +1462,29 @@ function sameWay(rows) {
     if (!groups.has(k)) groups.set(k, []);
     groups.get(k).push(row);
   }
+  // 서버 trip.rank와 같은 순서: 시간을 구한 것 → 그 가운데 실제 오는 차만 타는 것 → 일찍 닿는 것
   const at = (c) => (c.totalSec == null ? Infinity : c.totalSec);
+  const unsure = (c) => (c.totalSec != null && c.unsureLegs?.length ? 1 : 0);
+  const before = (a, b) => unsure(a) - unsure(b) || at(a) - at(b);
   return [...groups.values()]
     .map((g) => {
-      const best = g.reduce((a, b) => (at(b.c) < at(a.c) ? b : a));
-      // 시간을 구한 경로가 있으면 그 번호들만 잇는다 (정보가 없는 버스를 탈 수 있는 것처럼 보이지 않게)
-      const known = best.c.totalSec == null ? g : g.filter((r) => r.c.totalSec != null);
+      const best = g.reduce((a, b) => (before(b.c, a.c) < 0 ? b : a));
+      // 대표와 같은 정도로 아는 경로의 번호만 잇는다 (정보가 없거나 실제 차가 안 보이는 버스를 탈 수 있는 것처럼 보이지 않게)
+      const known = best.c.totalSec == null ? g : g.filter((r) => r.c.totalSec != null && unsure(r.c) === unsure(best.c));
       const names = best.c.legs.map((_, k) => [...new Set(known.map((r) => r.c.legs[k].routeName))].join("·"));
       return { ...best, names };
     })
-    .sort((a, b) => at(a.c) - at(b.c) || a.i - b.i);
+    .sort((a, b) => before(a.c, b.c) || a.i - b.i);
+}
+
+// 실제로 오고 있는 차가 아닌 버스를 타는 경로 (서버 trip.plan의 unsureLegs). 그 시각에 가도 차가 안 올 수 있다 (2026-12-03)
+// 노선의 도착 예측에는 지금 다니는 차가 모두 나온다. 그러니 그 버스는 아직 차고지에 있고, 시간은 배차 간격으로 친 값이다.
+// 서버가 이런 경로를 실제 차만 타는 경로들 뒤에 둔다.
+function unsureNote(c) {
+  if (c.totalSec == null || !c.unsureLegs?.length) return null;
+  const legs = c.unsureLegs.map((k) => c.legs[k]).filter(Boolean);
+  if (!legs.length) return null;
+  return `탈 ${legs.map((l) => `${l.routeName}번`).join("·")} 버스가 아직 차고지에 있어요. 제시간에 올지 몰라요`;
 }
 
 function OtherRoute({ c, names, at, onPick }) {
@@ -1373,9 +1495,12 @@ function OtherRoute({ c, names, at, onPick }) {
       type="button"
       className={`trip-row trip-other${known ? "" : " unknown"}`}
       onClick={onPick}
-      title={[`${c.legs[0].board.name}에서 탑니다`, c.problem].filter(Boolean).join(" · ")}
+      title={[`${c.legs[0].board.name}에서 탑니다`, c.problem, unsureNote(c)].filter(Boolean).join(" · ")}
     >
-      <span className="oth-time">{known ? clockAfter(at, c.totalSec) : "—"}</span>
+      <span className="oth-time">
+        {known ? clockAfter(at, c.totalSec) : "—"}
+        {known && unsureNote(c) ? " ⚠️" : ""}
+      </span>
       <span className="oth-legs">
         <LegChain legs={names ? c.legs.map((l, k) => ({ ...l, routeName: names[k] })) : c.legs} />
       </span>
@@ -1407,8 +1532,96 @@ function Candidate({ c, at, picked, onPick }) {
         {c.legs.length > 1 ? ` · ${c.legs.length - 1}번 갈아타요` : ""}
       </span>
       {c.problem && <span className="cand-sub cand-problem">{c.problem}</span>}
+      {unsureNote(c) && <span className="cand-sub cand-problem">⚠️ {unsureNote(c)}</span>}
     </button>
   );
+}
+
+// 걸리는 시간이 어떻게 나왔는지: 걷기 · 기다림 · 타고 가기를 순서대로 잇는 막대 (2026-12-03, 네이버 지도 모양)
+// 서버 trip.plan의 시각(지금부터 몇 초 뒤)으로 나눈다. 다 더하면 totalSec과 같다.
+//   첫 구간  걷기 = 정류소(승강장)까지, 기다림 = 버스가 오기까지 남은 것. 뛰어야 하는 답이면 버스가 먼저 와서 기다림이 없다
+//   갈아탈 때 걷기 = 내린 곳 → 다음 정류소(역 안 포함), 기다림 = waitSec
+//   마지막   걷기 = 내린 곳 → 목적지 (endWalkSec)
+function timeParts(c) {
+  if (c?.totalSec == null) return null;
+  const parts = [];
+  const add = (kind, sec, leg) => {
+    if (sec != null && sec >= 30) parts.push({ kind, sec, leg });   // 30초 안 되는 조각은 그리지 않는다
+  };
+  let t = 0; // 지금까지 센 시각
+  for (const leg of c.legs) {
+    if (leg.boardInSec == null || leg.alightInSec == null) return null;
+    const walk = Math.min(leg.walkToSec ?? 0, Math.max(0, leg.boardInSec - t));
+    add("walk", walk);
+    add("wait", leg.boardInSec - t - walk);
+    add("ride", leg.alightInSec - leg.boardInSec, leg);
+    t = leg.alightInSec;
+  }
+  add("walk", c.totalSec - t);
+  return parts;
+}
+
+// 버스 색: 서울 버스 번호로 (간선 3자리 파랑, 광역 9로 시작하는 4자리 빨강, 그 밖 지선·마을 초록)
+function partColor(leg) {
+  if (isSubway(leg)) return lineColor(leg.line);
+  const n = String(leg.routeName ?? "");
+  if (/^\d{3}$/.test(n)) return "#3d5bab";
+  if (/^9\d{3}$/.test(n)) return "#e60012";
+  return "#33a23d";
+}
+
+function TimeBar({ c }) {
+  const parts = timeParts(c);
+  if (!parts?.length) return null;
+  const label = (p) => `${Math.max(1, Math.round(p.sec / 60))}분`;
+  const what = (p) =>
+    p.kind === "walk" ? "걷기" : p.kind === "wait" ? "기다림" : `${isSubway(p.leg) ? p.leg.routeName : `${p.leg.routeName}번`} 타고 가기`;
+  return (
+    <div className="time-bar" role="img" aria-label={parts.map((p) => `${what(p)} ${label(p)}`).join(", ")}>
+      {parts.map((p, k) => {
+        return (
+          <span
+            key={k}
+            className={`tb-part tb-${p.kind}`}
+            style={{ flexGrow: p.sec, "--c": p.leg ? partColor(p.leg) : undefined }}
+            title={`${what(p)} ${label(p)}`}
+          >
+            {p.kind === "ride" && <span className="tb-icon" aria-hidden="true">{isSubway(p.leg) ? "🚇" : "🚌"}</span>}
+            <span className="tb-min">{label(p)}</span>
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+// 구간 목록에 쓰는 짧은 역·정류소 이름. 한 줄에 들어가게 괄호 속 다른 이름을 빼고, 지하철은 끝의 "역"도 뺀다.
+//   "이수(총신대입구)역" → "이수", "숭실대입구역" → "숭실대입구" (지하철). 버스 정류소 이름은 괄호만 뺀다.
+function stopLabel(leg, name) {
+  const plain = String(name ?? "").replace(/\s*\([^)]*\)/g, "").trim();
+  return isSubway(leg) ? plain.replace(/역$/, "") : plain;
+}
+
+// "걸으세요·뛰세요" 옆에 작게: 지금 걸어갈 곳(이번 구간의 타는 역·정류소). "숭실대입구역", "숭실대입구 정류장"
+function goToLabel(leg) {
+  if (!leg?.board?.name) return null;
+  return isSubway(leg) ? `${stopLabel(leg, leg.board.name)}역` : `${stopLabel(leg, leg.board.name)} 정류장`;
+}
+
+// 정류장에서 기다릴 때 탈 차가 이 시간(초) 안에 오면 "N64번 곧 와요"라고 알린다
+const ARRIVING_SEC = 60;
+
+// 소리로 부르는 이름들 (voice.js가 문장을 만든다)
+// 정류소 이름의 "."은 다른 이름을 잇는 것이라("서울역버스환승센터.강우규의거터") 소리로는 앞의 이름만 읽는다
+function voiceStop(leg, name) {
+  const plain = stopLabel(leg, String(name ?? "").split(".")[0]);
+  return isSubway(leg) ? `${plain}역` : plain;
+}
+// 걸어갈 곳: "숭실대중문앞 정류장", "숭실대입구역"
+function voicePlace(leg) {
+  if (!leg?.board?.name) return null;
+  const stop = voiceStop(leg, leg.board.name);
+  return isSubway(leg) ? stop : `${stop} 정류장`;
 }
 
 // 구간 이름: 버스 "753", 지하철은 노선 색 띠 + "7호선" (+ 방면). 후보 줄은 짧게, 안내 중 목록은 방면까지

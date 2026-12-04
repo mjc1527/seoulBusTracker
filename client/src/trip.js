@@ -1,6 +1,7 @@
 // 목적지 경로 — 화면이 쓰는 함수들. 서버에 묻는 것과 거리 계산뿐이다.
 // 계산은 서버(GET /api/places, POST /api/trip)가 한다.
 
+import { speedHeaders } from "./mypace.js";
 import { USE_MOCK } from "./api.js";
 import { distanceM } from "./runornot.js";
 
@@ -8,7 +9,8 @@ import { distanceM } from "./runornot.js";
 export const ALIGHT_NOTICE_M = 300; // 내릴 정류소가 이 거리 안에 들어오면 "곧 내리세요"와 다음 버스 안내를 한다
 export const BUS_MPS = 6; // 버스의 평균 속도(m/s, 약 22 km/h). 내릴 정류소까지 남은 시간을 어림할 때 쓴다
 export const MAX_MAP_ROUTES = 4; // 지도에 버스를 띄우는 노선 수의 상한. 노선마다 서울시 API를 부르므로 한도를 아낀다
-export const MULTI_REFRESH_MS = 30_000; // 노선이 여럿일 때 버스 위치를 다시 받는 간격. 하나일 때(15초)보다 길게 둔다
+export const MULTI_REFRESH_MS = 30_000; // 노선이 여럿일 때 버스 위치를 다시 받는 간격. 하나일 때(20초)보다 길게 둔다
+export const SUBWAY_REFRESH_MS = 30_000; // 지도의 지하철 열차 위치를 다시 받는 간격 (서울시 지하철 실시간 API 하루 1,000번)
 export const FRONTIER_REFRESH_MS = 30_000; // 첫 버스를 타기 전, 프런티어(정류소에서 탈 수 있는 버스들)를 다시 구하는 간격
 export const STOP_REACHED_M = 60; // 첫 정류소에 이만큼 가까워지면 "정류소에 닿았다"
 export const REPLAN_COOLDOWN_MS = 120_000; // 저절로 새로 찾는 것은 이 간격보다 자주 하지 않는다 (서울시 경로 조회 한도)
@@ -41,7 +43,7 @@ export async function planTrip(position, dest, exitSec = 0) {
   if (USE_MOCK) return getJson("/mock-trip.json");
   return getJson("/api/trip", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...speedHeaders() }, // 내 걸음 속도 (mypace.js)
     body: JSON.stringify({ lat: position.lat, lng: position.lng, destLat: dest.lat, destLng: dest.lng, exitSec }),
   });
 }
@@ -52,7 +54,7 @@ export async function refreshFrontier(position, dest, stopId, candidates, exitSe
   if (USE_MOCK) return (await getJson("/mock-trip.json")).frontier;
   return getJson("/api/frontier", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...speedHeaders() }, // 내 걸음 속도 (mypace.js)
     body: JSON.stringify({
       lat: position.lat,
       lng: position.lng,
@@ -107,7 +109,7 @@ export async function askRunOrNotSubway({ leg, position, exitSec, from }) {
   const via = isSubway(from) ? { fromLine: from.line, fromStation: from.alight.name } : {};
   return getJson("/api/run-or-not-subway", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...speedHeaders() }, // 내 걸음 속도 (mypace.js)
     body: JSON.stringify({
       lat: position.lat, lng: position.lng, exitSec: exitSec ?? 0, line: leg.line, board: st(leg.board), alight: st(leg.alight),
       ...via,
@@ -154,6 +156,7 @@ export async function fetchTrains(line) {
     station: t.station,
     express: t.express,
     last: t.last,
+    ahead: t.ahead ?? [], // [[지금부터 초, 위도, 경도], ...] 다음 응답까지 마커가 따라갈 길
   }));
 }
 

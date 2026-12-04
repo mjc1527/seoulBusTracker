@@ -198,9 +198,53 @@ def test_parse_positions_places_trains_by_status():
     here, prev, nxt = STATIONS["1007000738"], STATIONS["1007000739"], STATIONS["1007000737"]
     assert (got["7350"].lat, got["7350"].lng) == here
     assert 170 < got["7350"].bearing < 190  # 남쪽
-    assert got["A"].lat == pytest.approx(prev[0] + (here[0] - prev[0]) * 0.8)
-    assert got["B"].lat == pytest.approx(here[0] + (nxt[0] - here[0]) * 0.15)
+    # 10초 전에 찍힌 값이라 그만큼 앞으로 옮긴다. 역 사이 시간을 모르면 120초, 그중 서 있는 25초를 뺀 95초 동안 달린다
+    run = subway_data.DEFAULT_SEGMENT_SEC - subway.DWELL_SEC
+    assert got["A"].lat == pytest.approx(prev[0] + (here[0] - prev[0]) * (0.8 + 10 / run))
+    assert got["B"].lat == pytest.approx(here[0] + (nxt[0] - here[0]) * (0.15 + 10 / run))
     assert got["7350"].age_sec == pytest.approx(10.0)
+
+
+def test_positions_move_on_with_time_and_stop_at_the_next_station():
+    here, nxt = STATIONS["1007000738"], STATIONS["1007000737"]
+    run = subway_data.DEFAULT_SEGMENT_SEC - subway.DWELL_SEC
+
+    def one(**over):
+        return subway.parse_positions({"realtimePositionList": [position_row(**over)]}, STATIONS, now=NOW)[0]
+
+    # 도착(1): 서 있는 30초(subway_data.DWELL_SEC) 동안은 역에, 그 뒤로는 다음 역 쪽으로
+    stay = one(recptnDt=made(20))
+    assert (stay.lat, stay.lng) == here
+    left = one(recptnDt=made(subway.DWELL_SEC + 19))   # 떠난 지 19초
+    assert left.lat == pytest.approx(here[0] + (nxt[0] - here[0]) * 19 / run)
+    # 출발(2)이 오래 전이면 다음 역을 지나치지 않고 거기서 기다린다
+    old = one(trainSttus="2", recptnDt=made(500))
+    assert (old.lat, old.lng) == pytest.approx(nxt)
+    # 진입(0)이 오래 전이면 이 역에 멈춰 있다
+    entered = one(trainSttus="0", recptnDt=made(300))
+    assert (entered.lat, entered.lng) == pytest.approx(here)
+
+
+def test_positions_give_the_way_ahead():
+    p = subway.parse_positions({"realtimePositionList": [position_row(trainSttus="2", recptnDt=made(0))]},
+                               STATIONS, now=NOW)[0]
+    assert [a[0] for a in p.ahead] == list(subway.AHEAD_SEC)
+    here, nxt = STATIONS["1007000738"], STATIONS["1007000737"]
+    lats = [p.lat] + [a[1] for a in p.ahead]
+    assert all(x > y for x, y in zip(lats, lats[1:]))  # 남쪽(다음 역)으로 점점 간다
+    assert lats[0] < here[0] and lats[-1] > nxt[0]
+
+
+def test_track_uses_the_running_time():
+    a, b, c = (0.0, 0.0), (1.0, 0.0), (2.0, 0.0)
+    run = subway._run_sec(90)            # 역 사이 90초 − 서 있는 30초 = 60초
+    assert run == 60
+    assert subway._run_sec(30) == subway.MIN_RUN_SEC   # 자료가 짧아도 순간이동하지 않는다
+    assert subway._track("2", 0, a, b, c, run, run) == (b, c, pytest.approx(0.15))
+    assert subway._track("2", 60 * 0.5, a, b, c, run, run) == (b, c, pytest.approx(0.65))
+    assert subway._track("1", 10, a, b, c, run, run) == (b, b, 0.0)
+    assert subway._track("1", 30 + 60, a, b, c, run, run) == (b, c, 1.0)
+    assert subway._track("2", 0, a, b, None, run, run) == (b, b, 0.0)   # 다음 역을 모르면 이 역에
 
 
 # ---------------------------------------------------------------- 노선 연결 (갈래길·고리)

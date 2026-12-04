@@ -73,6 +73,8 @@
           }, 600);
         };
         el.addEventListener("click", hide);
+        // 느린 망에서는 load(글꼴·지도 타일)가 늦게 온다. 그래도 3초가 넘게 화면을 덮지 않게 한다 (2026-12-04 버그 점검)
+        setTimeout(hide, 3000);
         window.addEventListener("load", function () {
           setTimeout(hide, 1500);
         });

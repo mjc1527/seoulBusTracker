@@ -189,20 +189,6 @@ body {
   display: none;
 }
 
-/* 상태 줄의 범례: 색 점 + 글자 */
-.legend {
-  display: inline-flex;
-  gap: 10px;
-}
-.legend i {
-  display: inline-block;
-  width: 10px;
-  height: 10px;
-  margin-right: 4px;
-  border-radius: 50%;
-  vertical-align: middle;
-}
-
 /* 휴대폰처럼 좁은 화면: 제목 줄과 상태 줄을 작게 해서 지도가 쓸 자리를 남긴다. */
 @media (max-width: 600px) {
   .header {

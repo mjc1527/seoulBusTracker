@@ -25,8 +25,9 @@ main.py에는 이 파일의 router를 붙이는 줄을 넣었고, 브라우저�
     인증키와 키가 들어간 주소는 로그에 남기지 않는다. 실패하면 오류의 종류만 남긴다.
     바깥 API가 실패하거나 이상한 모양으로 답해도 죽지 않는다.
         걷는 길이 없으면       남북 거리 + 동서 거리로 대신한다. 이때는 횡단보도에서 기다리는 시간이 빠진다
+        실시간 신호를 아끼려고   최근 실시간 응답과 견줘 맞았던 교차로는 부르지 않고 신호 시간표로 계산한다 (signal_clock)
         실시간 신호가 없으면   재 둔 모양이 있으면 그 모양의 "0초 ~ 가장 긴 빨강", 없으면 횡단보도 자료의 빨강 시간으로 계산한다
-        신호를 알 수 없으면    그 횡단보도 한 곳마다 30초(runornot.UNKNOWN_SIGNAL_WAIT_SEC)를 기다린다고 보고 더한다
+        신호를 알 수 없으면    그 횡단보도 한 곳마다 어림한 기다림(signal_wait.guess_wait: 곁 교차로의 주기·초록, 아니면 길이)을 더한다
         버스 시간을 모르면     "다음 버스를 타세요"가 아니라 "버스 정보가 없어요"라고 답한다
         정류소가 너무 멀면     (3 km 넘게. 위치가 틀렸거나 다른 곳에 있을 때) 걷는 길과 신호를 받지 않고 "정류소가 너무 멀어요"라고 답한다
         버스가 바로 앞 구간이면 여유를 더 두고, 못 닿을 것 같아도 단정하지 않는다 (runornot.decide의 tight, unlikely)
@@ -38,7 +39,11 @@ main.py에는 이 파일의 router를 붙이는 줄을 넣었고, 브라우저�
     TDATA_API_KEY        T Data 키. 없으면 실시간 신호 없이 계산한다
     CROSSWALK_CSV        전국횡단보도표준데이터 파일의 경로. 없으면 횡단보도 자료 없이 계산한다
     SIGNAL_INTERSECTIONS_CSV   신호 교차로 목록(itstId, itstNm, lat, lon)의 경로 (fetch_intersections.py가 만든다)
+    SIGNAL_SGG_CSV       신호 교차로 번호 → 구 코드(itstId, sggCd). 있으면 실시간 신호를 구 단위로 한 번에 받는다
+                         (기본 deploy-data/cits_sgg.csv, build_signal_sgg.py가 만든다). 없으면 교차로마다 부른다
     SIGNAL_STORE         재 둔 신호 모양 파일의 경로 (기본 signal_patterns.json, measure_signals.py가 만든다)
+    SIGNAL_CLOCK_PLANS · SIGNAL_CLOCK_PROFILES   실시간 신호를 못 받을 때 쓰는 신호 시간표·맞춰 본 결과 (signal_clock.py,
+                         기본 deploy-data/signal_clock_plans.csv · signal_clock_profiles.json). 없으면 시간표 계산 없이 한다
     ALLOWED_ROUTES       쉼표로 나눈 노선 ID. 적으면 그 노선만 받는다 (main.py와 같은 뜻)
     RUN_ARRIVE_DAILY_LIMIT · RUN_STOPS_DAILY_LIMIT · RUN_TMAP_DAILY_LIMIT · RUN_TDATA_DAILY_LIMIT
                          하루에 부르는 횟수의 자체 상한 (기본 9000 · 9000 · 800 · 800. 서울시는 운영 계정 10,000회, TMAP·T Data는 1,000회)
@@ -51,17 +56,23 @@ import json
 import os
 import re
 import time
+import traceback
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
+import usage_log
+
 from arrivals import coming_buses
 from crosswalks import load_crosswalks
 from geometry import distance_m
 import runornot
 from runornot import decide, detail_parts, find_stop, headline, manhattan_m, message, parse_stops, times_by_speed
+import signal_clock
+from signal_clock import clock_row
 from signals import Intersection, any_dropped, load_intersections, pedestrian_readings, pick_for_crossing
 from signalstore import get_pattern, load_store
 from walkroute import crosswalks_with_signals, intersections_on_route, parse_tmap_route, walk_from, walk_line
@@ -73,14 +84,18 @@ KST = timezone(timedelta(hours=9))
 # ---------------------------------------------------------------- 설정값
 ARRIVE_URL = os.getenv("BUS_ARRIVE_API_BASE", "http://ws.bus.go.kr/api/rest/arrive") + "/getArrInfoByRouteAll"
 STOPS_URL = os.getenv("BUS_PATH_API_BASE", "http://ws.bus.go.kr/api/rest/busRouteInfo") + "/getStaionByRoute"
+ROUTEINFO_URL = os.getenv("BUS_PATH_API_BASE", "http://ws.bus.go.kr/api/rest/busRouteInfo") + "/getRouteInfo"
 TMAP_URL = "https://apis.openapi.sk.com/tmap/routes/pedestrian"
 TDATA_URL = "https://t-data.seoul.go.kr/apig/apiman-gateway/tapi/v2xSignalPhaseTimingFusionCurrentInfo/1.0"
 
 ARRIVE_TTL_SEC = 20.0        # 도착 예측을 기억해 두는 시간. 버스 위치가 약 20초에 한 번 바뀐다
 STOPS_TTL_SEC = 24 * 3600.0  # 정류소 목록은 거의 바뀌지 않는다
+ROUTEINFO_TTL_SEC = 6 * 3600.0  # 노선 정보(첫차·막차 시각). 시각에 날짜가 붙어 오므로 하루 안에 다시 받는다
 SIGNAL_TTL_SEC = 5.0         # 실시간 신호를 기억해 두는 시간
 CROSSWALK_RADIUS_M = 1500.0  # 정류소에서 이 거리 안의 횡단보도 자료만 본다
-MAX_SIGNAL_INTERSECTIONS = 4  # 한 번 물을 때 실시간 신호를 받을 교차로의 수 상한. 교차로마다 많아야 두 번 부른다
+# 한 번 물을 때 실시간 신호를 받을 교차로의 수 상한. 구 단위로 받으면 같은 구의 교차로는 한 번에 오므로 (2026-12-03)
+# 걷는 길(3 km 안)의 교차로를 거의 다 받을 수 있다. 교차로마다 따로 부를 때는 교차로마다 많아야 두 번 부른다
+MAX_SIGNAL_INTERSECTIONS = 12
 SIGNAL_RETRY_WAIT_SEC = 2.5  # 받은 신호를 쓸 수 없을 때, 이만큼 기다렸다가 한 번 더 받는다
 FAILED_TTL_SEC = 5.0         # 받지 못한 것을 기억해 두는 시간. 그동안은 다시 부르지 않는다
 FILE_RETRY_SEC = 60.0        # 파일을 읽지 못했을 때, 이만큼 지난 뒤에 다시 읽어 본다
@@ -93,6 +108,7 @@ TIMEOUT_SEC = 8.0
 DAILY_LIMITS = {
     "arrive": int(os.getenv("RUN_ARRIVE_DAILY_LIMIT", "9000")),   # 서울시 운영 계정 하루 10,000회
     "stops": int(os.getenv("RUN_STOPS_DAILY_LIMIT", "9000")),
+    "routeinfo": int(os.getenv("RUN_ROUTEINFO_DAILY_LIMIT", "2000")),   # 노선 정보 (심야버스 첫차·막차 시각)
     "stinfo": int(os.getenv("RUN_STINFO_DAILY_LIMIT", "9000")),   # 정류소정보조회 (근처 정류소·정류소를 지나는 노선)
     "tmap": int(os.getenv("RUN_TMAP_DAILY_LIMIT", "800")),
     "tdata": int(os.getenv("RUN_TDATA_DAILY_LIMIT", "800")),
@@ -106,6 +122,8 @@ _FAILED = object()                               # "방금 받지 못했다"를 
 _all_crosswalks: list | None = None              # 횡단보도 자료 전체. 한 번만 읽는다
 _crosswalks: dict[str, list] = {}                # 정류소 ID -> 그 둘레의 횡단보도 자료
 _intersections: list[Intersection] | None = None
+_signal_sgg: dict[str, str] | None = None         # 신호 교차로 번호 -> 구 코드
+_sgg_locks: dict[str, asyncio.Lock] = {}          # 같은 구를 동시에 두 번 부르지 않게
 _file_failed_at: dict[str, float] = {}           # 파일의 종류 -> 읽지 못한 시각(monotonic)
 
 
@@ -171,7 +189,13 @@ def _remember(kind: str, key, value, ttl: float) -> None:
 def _seoul_items(data) -> list[dict] | None:
     """서울시 버스 API의 응답에서 항목들을 꺼낸다. 정상(headerCd 0)이 아니면 None."""
     try:
-        if str(data["msgHeader"]["headerCd"]) != "0":
+        header = data["msgHeader"]
+        code = str(header["headerCd"])
+        if code != "0":
+            # 키 만료·한도 초과도 여기로 온다. 조용히 None만 주면 원인을 못 찾는다 (2026-12-04 API 점검)
+            # 4(결과 없음)는 막차 뒤처럼 흔한 답이라 남기지 않는다
+            if code != "4":
+                log.warning("서울시 버스 API headerCd=%s %s", code, header.get("headerMsg"))
             return None
         items = (data.get("msgBody") or {}).get("itemList") or []
     except (KeyError, TypeError, AttributeError):
@@ -192,7 +216,7 @@ async def _seoul_once(client: httpx.AsyncClient, kind: str, url: str, route_id: 
             return None
         if hit is not None:
             return hit
-        key = os.getenv("SEOUL_BUS_KEY")
+        key = urllib.parse.unquote(os.getenv("SEOUL_BUS_KEY") or "")   # 인코딩 키도 받는다 (main.SERVICE_KEY와 같다)
         data = await _json(client, kind, "GET", url,
                            params={"serviceKey": key, "busRouteId": route_id, "resultType": "json"}) if key else None
         items = _seoul_items(data)
@@ -208,6 +232,11 @@ async def fetch_stops(client: httpx.AsyncClient, route_id: str) -> list[dict] | 
     return await _seoul_once(client, "stops", STOPS_URL, route_id, STOPS_TTL_SEC)
 
 
+async def fetch_route_info(client: httpx.AsyncClient, route_id: str) -> list[dict] | None:
+    """노선 정보 (firstBusTm·lastBusTm: 기점의 첫차·막차 시각, "20261204234000"). 6시간 동안 기억한다."""
+    return await _seoul_once(client, "routeinfo", ROUTEINFO_URL, route_id, ROUTEINFO_TTL_SEC)
+
+
 async def fetch_arrivals(client: httpx.AsyncClient, route_id: str) -> list[dict] | None:
     """노선의 모든 정류소의 도착 예측. 20초 동안 기억해서, 여러 사람이 물어도 한 번만 부른다."""
     return await _seoul_once(client, "arrive", ARRIVE_URL, route_id, ARRIVE_TTL_SEC)
@@ -215,16 +244,19 @@ async def fetch_arrivals(client: httpx.AsyncClient, route_id: str) -> list[dict]
 
 WALK_KEEP_SEC = 600.0   # 받은 걷는 길을 다시 쓰는 시간 (안내 중 30초마다 다시 구할 때)
 WALK_KEEP_PER_END = 3   # 도착점마다 기억하는 길의 수
+_tmap_down_until = 0.0   # TMAP이 실패하면 이 시각(monotonic)까지는 부르지 않고 바로 직접 계산한다
 _walks: dict[tuple, list[tuple[float, dict]]] = {}   # 도착점 -> [(기억이 끝나는 시각, 응답), ...] 서버 메모리에만, 로그에 남기지 않는다
 
 
 async def fetch_walk(client: httpx.AsyncClient, start: tuple[float, float], end: tuple[float, float]) -> dict | None:
     """TMAP의 걷는 길. 같은 도착점으로 받은 길을 WALK_KEEP_SEC 동안 서버 메모리에 두고, 지금 위치가 그 길 위
     (walkroute.WALK_REUSE_M 안)면 TMAP을 부르지 않고 그 길을 지금 위치부터 잘라 쓴다 (walkroute.walk_from).
-    걷는 길에는 출발 위치가 들어 있어서 파일·로그에는 남기지 않고, 10분 뒤에 지운다."""
+    걷는 길에는 출발 위치가 들어 있어서 파일·로그에는 남기지 않고, 10분 뒤에 지운다.
+    TMAP이 실패하면 FAILED_TTL_SEC 동안은 TMAP을 건너뛴다 (다른 API들과 같다)."""
+    global _tmap_down_until
     key = os.getenv("TMAP_APP_KEY")
     if not key:
-        return None
+        return await osm_walk(start, end)
     end_key = (round(end[0], 5), round(end[1], 5))
     now = time.monotonic()
     kept = [(until, d) for until, d in _walks.get(end_key, []) if until > now]
@@ -232,12 +264,15 @@ async def fetch_walk(client: httpx.AsyncClient, start: tuple[float, float], end:
         reused = walk_from(d, start)
         if reused is not None:
             return reused
+    if now < _tmap_down_until:
+        return await osm_walk(start, end)
     body = {"startX": start[1], "startY": start[0], "endX": end[1], "endY": end[0], "startName": "start",
             "endName": "end", "reqCoordType": "WGS84GEO", "resCoordType": "WGS84GEO", "searchOption": "0"}
     data = await _json(client, "tmap", "POST", TMAP_URL, params={"version": "1"},
                        headers={"appKey": key, "Accept": "application/json"}, json=body)
-    if not isinstance(data, dict):
-        return None
+    if not isinstance(data, dict) or not data.get("features"):
+        _tmap_down_until = now + FAILED_TTL_SEC
+        return await osm_walk(start, end)   # 하루 한도·실패: TMAP 없이 직접 계산한다
     if len(_walks) > 300:   # 너무 커지지 않게, 기억이 끝난 도착점을 치운다
         for k in [k for k, v in _walks.items() if all(until <= now for until, _ in v)]:
             del _walks[k]
@@ -245,13 +280,158 @@ async def fetch_walk(client: httpx.AsyncClient, start: tuple[float, float], end:
     return data
 
 
+def _osm_wait(crossing_wait, intersections):
+    """osmwalk 길 고르기의 기다림: 신호 시계로 계산하고, 못 하면 곁 신호 교차로의 어림(signal_wait.guess_wait —
+    답의 시간에 더하는 것과 같은 값)을 쓴다. 곁에 신호 교차로가 없으면 None (osmwalk가 표시마다의 어림을 쓴다)."""
+    import signal_wait
+    from signals import nearest_intersection
+    clock = crossing_wait(intersections)
+
+    def wait(lat, lng, path, at):
+        w = clock(lat, lng, path, at)
+        if w is not None:
+            return w
+        item = nearest_intersection(lat, lng, intersections, 40.0)
+        if item is None:
+            return None
+        length = sum(distance_m(a[0], a[1], b[0], b[1]) for a, b in zip(path, path[1:])) if path else 0.0
+        return signal_wait.guess_wait(item.itst_id, length, at)
+
+    return wait
+
+
+async def osm_walk(start: tuple[float, float], end: tuple[float, float]) -> dict | None:
+    """TMAP을 쓸 수 없을 때(키 없음·하루 한도·실패) OpenStreetMap 도로망으로 직접 계산한 걷는 길 (osmwalk.py).
+    답은 TMAP과 같은 모양이다. 횡단보도마다 닿는 시각의 신호를 신호 시계로 물어 길을 고른다 (signal_clock.crossing_wait).
+    numpy나 도로망 파일(WALK_GRAPH, 기본 deploy-data/walk_graph.npz)이 없으면 None."""
+    try:
+        import osmwalk
+        from signal_clock import crossing_wait
+    except ImportError:
+        return None
+    mid_lat, mid_lng = (start[0] + end[0]) / 2, (start[1] + end[1]) / 2
+    infos = crosswalks_near(f"osm:{mid_lat:.3f},{mid_lng:.3f}", mid_lat, mid_lng)
+    wait = _osm_wait(crossing_wait, signal_intersections())
+    try:
+        return await asyncio.to_thread(osmwalk.walk, start, end, time.time(), wait, infos)
+    except Exception as e:   # 직접 계산이 잘못돼도 답은 낸다 (걷는 길 없이)
+        # 메시지에는 좌표가 들어갈 수 있어 남기지 않고, 고칠 곳을 찾게 터진 자리(파일:줄)만 남긴다
+        tb = traceback.extract_tb(e.__traceback__)
+        where = f"{os.path.basename(tb[-1].filename)}:{tb[-1].lineno}" if tb else "?"
+        log.warning("osm walk failed error=%s at=%s", type(e).__name__, where)
+        return None
+
+
+# ---------------------------------------------------------------- 초록불을 타는 길 (2026-12-04)
+# TMAP은 신호 대기를 넣지 않고 길을 고른다. 도로망(osmwalk)은 횡단보도마다 닿는 시각의 신호를 신호 시계로 물어 고를 수 있다.
+# 두 길로 각각 답을 내 보고, 도로망 길이 더 편한 걸음(뛰세요 → 걸으세요)이거나 같은 걸음에서 GREEN_GAIN_SEC 넘게 빠르면 그 길로 안내한다.
+# 도로망 길이 TMAP 길보다 GREEN_MIN_LENGTH 배보다 짧으면 쓰지 않는다 — 신호 덕이 아니라 도로망이 틀렸을 수 있다(없는 지름길 등).
+GREEN_GAIN_SEC = 20.0
+GREEN_MIN_LENGTH = 0.9
+_ANSWER_RANK = {"walk": 0, "run": 1, "sprint": 2, "tight": 3, "unlikely": 4, "miss": 5}
+_PACE_OF = {"walk": "walk", "run": "run", "sprint": "sprint", "tight": "sprint", "unlikely": "sprint", "miss": "sprint"}
+
+
+def is_osm(walk_json) -> bool:
+    return isinstance(walk_json, dict) and (walk_json.get("properties") or {}).get("source") == "osm"
+
+
+def greener(base: dict, alt: dict | None) -> bool:
+    """신호를 넣어 고른 길의 답(alt)이 TMAP 길의 답(base)보다 나은가."""
+    if not alt:
+        return False
+    a, b = alt.get("answer"), base.get("answer")
+    if a not in _ANSWER_RANK or b not in _ANSWER_RANK:
+        return False
+    if (alt.get("walkM") or 0) < (base.get("walkM") or 0) * GREEN_MIN_LENGTH:
+        return False
+    if _ANSWER_RANK[a] != _ANSWER_RANK[b]:
+        return _ANSWER_RANK[a] < _ANSWER_RANK[b]
+    p = _PACE_OF[a]
+    ms_a, ms_b = (alt.get("mySec") or {}).get(p), (base.get("mySec") or {}).get(p)
+    return ms_a is not None and ms_b is not None and ms_a + GREEN_GAIN_SEC <= ms_b
+
+
+async def green_walk(start: tuple[float, float], end: tuple[float, float], walk_json) -> dict | None:
+    """TMAP 길(walk_json) 말고, 신호를 넣어 고른 도로망 길. 이미 도로망 길이거나 TMAP 길이 없으면 None."""
+    if not walk_json or is_osm(walk_json):
+        return None
+    return await osm_walk(start, end)
+
+
+def pick_green(base: dict, alt: dict | None) -> dict:
+    """둘 중 나은 답. 도로망 길을 골랐으면 greenRoute를 단다 (화면이 "초록불 길"로 알린다)."""
+    if greener(base, alt):
+        log.info("green route chosen tmap=%s green=%s", base.get("answer"), alt.get("answer"))
+        return {**alt, "greenRoute": True}
+    return base
+
+
+def _rows_of(data) -> list:
+    return data if isinstance(data, list) else next((v for v in data.values() if isinstance(v, list)), [])         if isinstance(data, dict) else []
+
+
+def signal_sgg() -> dict[str, str]:
+    """신호 교차로 번호 → 구 코드. 한 번만 읽는다. 파일이 없으면 빈 사전 (교차로마다 부른다)."""
+    global _signal_sgg
+    if _signal_sgg is None:
+        path = os.getenv("SIGNAL_SGG_CSV") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                                           "deploy-data", "cits_sgg.csv")
+        if not _may_read("sgg"):
+            return {}
+        try:
+            with open(path, encoding="utf-8-sig", newline="") as f:
+                _signal_sgg = {r["itstId"].strip(): r["sggCd"].strip() for r in csv.DictReader(f) if r.get("sggCd")}
+        except (OSError, KeyError, csv.Error) as e:
+            log.info("signal district list unavailable error=%s", type(e).__name__)
+            _file_failed_at["sgg"] = time.monotonic()
+            return {}
+    return _signal_sgg
+
+
+async def fetch_signal_district(client: httpx.AsyncClient, sgg: str, fresh: bool = False) -> bool:
+    """구 하나의 모든 신호 교차로를 한 번에 받아 교차로마다 기억한다 (2026-12-03, sggCd).
+    호출 한 번으로 그 구의 교차로 수십~수백 곳이 온다. 받았으면 True. 같은 구를 동시에 부르면 앞의 것을 기다려 같이 쓴다."""
+    lock = _sgg_locks.setdefault(sgg, asyncio.Lock())
+    async with lock:
+        if not fresh and _remembered("tdata-sgg", sgg) is not None:
+            return True
+        if _remembered("tdata-sgg-failed", sgg) is not None:
+            return False   # 방금 실패했다. 교차로마다 또 부르지 않는다
+        key = os.getenv("TDATA_API_KEY")
+        if not key:
+            return False
+        got = time.time()
+        data = await _json(client, "tdata", "GET", TDATA_URL,
+                           params={"apikey": key, "sggCd": sgg, "type": "json", "pageNo": 1, "numOfRows": 1000})
+        rows = [r for r in _rows_of(data) if isinstance(r, dict) and r.get("itstId") is not None]
+        if not rows:
+            if data is not None:
+                log.warning("signal district response had no rows sgg=%s", sgg)
+            _remember("tdata-sgg-failed", sgg, True, FAILED_TTL_SEC)
+            return False
+        names = _itst_names()
+        for row in rows:
+            _remember("tdata", str(row["itstId"]), (got, row), SIGNAL_TTL_SEC)
+            signal_clock.learn(str(row["itstId"]), row, names.get(str(row["itstId"])))   # 호출 없이 시간표 확인
+        _remember("tdata-sgg", sgg, got, SIGNAL_TTL_SEC)
+        log.info("signal district sgg=%s intersections=%d", sgg, len(rows))
+        return True
+
+
 async def fetch_signal(client: httpx.AsyncClient, itst_id: str, fresh: bool = False) -> tuple[float, dict] | None:
-    """신호 교차로의 실시간 신호 한 번. (받은 시각, 응답의 한 줄). 5초 동안 기억한다. fresh를 켜면 기억한 것을 쓰지 않는다."""
+    """신호 교차로의 실시간 신호 한 번. (받은 시각, 응답의 한 줄). 5초 동안 기억한다. fresh를 켜면 기억한 것을 쓰지 않는다.
+    구 코드를 알면 그 구 전체를 한 번에 받는다 (fetch_signal_district). 모르면 그 교차로만 부른다."""
     hit = None if fresh else _remembered("tdata", itst_id)
     if hit is not None:
         return hit
+    sgg = signal_sgg().get(itst_id)
+    if sgg is not None:
+        if await fetch_signal_district(client, sgg, fresh):
+            return _remembered("tdata", itst_id)   # 그 구 응답에 이 교차로가 없으면 None
+        return None
     key = os.getenv("TDATA_API_KEY")
-    if not key:
+    if not key or _remembered("tdata-failed", itst_id) is not None:
         return None
     got = time.time()
     data = await _json(client, "tdata", "GET", TDATA_URL,
@@ -261,9 +441,16 @@ async def fetch_signal(client: httpx.AsyncClient, itst_id: str, fresh: bool = Fa
     if not rows or not isinstance(rows[0], dict):
         if data is not None:  # 응답은 왔는데 줄이 없다. (실패했을 때는 _json이 이미 로그를 남겼다)
             log.warning("signal response had no rows itst=%s", itst_id)
+        _remember("tdata-failed", itst_id, True, FAILED_TTL_SEC)
         return None
     _remember("tdata", itst_id, (got, rows[0]), SIGNAL_TTL_SEC)
+    signal_clock.learn(itst_id, rows[0], _itst_names().get(itst_id))
     return got, rows[0]
+
+
+def _itst_names() -> dict[str, str]:
+    """교차로 번호 → 이름 (경찰청 시간표는 이름으로 찾는다)."""
+    return {i.itst_id: i.name for i in signal_intersections()}
 
 
 async def usable_signal(client: httpx.AsyncClient, itst_id: str) -> tuple[float, dict] | None:
@@ -273,11 +460,14 @@ async def usable_signal(client: httpx.AsyncClient, itst_id: str) -> tuple[float,
     스무 번에 한 번쯤(4.9%)이 그런 값이었다. 2.5초 뒤에는 색이 바뀐 뒤의 값이 오므로 한 번 더 받는다.
 
     방향이 여러 개인 교차로에서는 한 방향의 값만 버려질 수 있다. 그것이 내가 건널 방향일 수 있으므로,
-    하나라도 버려졌으면 다시 받는다. 받지 못했을 때도 한 번 더 해 본다.
+    하나라도 버려졌으면 다시 받는다. 받지 못했으면(실패·한도) 다시 부르지 않는다 — T Data가 멈췄을 때 교차로마다
+    두 번씩, 2.5초씩 기다리며 하루 상한을 태웠다 (2026-12-04 API 점검: 질문 하나에 최대 24번).
     다시 받은 것도 쓸 수 없으면 그대로 돌려준다. 그 횡단보도는 실시간 신호 없이 계산된다.
     """
     got_row = await fetch_signal(client, itst_id)
-    if got_row is not None and pedestrian_readings(got_row[1], got_row[0]) and not any_dropped(got_row[1], got_row[0]):
+    if got_row is None:
+        return None
+    if pedestrian_readings(got_row[1], got_row[0]) and not any_dropped(got_row[1], got_row[0]):
         return got_row
     log.info("signal unusable, retrying itst=%s got=%s", itst_id, got_row is not None)
     await asyncio.sleep(SIGNAL_RETRY_WAIT_SEC)
@@ -366,12 +556,14 @@ def ground_times(start: tuple[float, float], target: tuple[float, float], walk_j
     route = parse_tmap_route(walk_json) if walk_json else None
     marks: list = []
     if route is not None:
-        crosswalks, unknown = crosswalks_with_signals(route, infos, intersections, store, received, now, marks=marks)
+        guesses: list = []
+        crosswalks, unknown = crosswalks_with_signals(route, infos, intersections, store, received, now, marks=marks,
+                                                      guesses=guesses)
         walk_m, flat_m, source = route.total_m, route.flat_m, "tmap"
     else:
         # 걷는 길을 못 받았다. 남북 거리 + 동서 거리로 대신한다. 어느 횡단보도를 건너는지 알 수 없어서
         # 횡단보도에서 기다리는 시간이 빠진다. 답이 실제보다 빠르게 나올 수 있다.
-        crosswalks, unknown = [], None
+        crosswalks, unknown, guesses = [], None, []
         walk_m = flat_m = manhattan_m(start[0], start[1], target[0], target[1])
         source = "straight"
 
@@ -381,8 +573,8 @@ def ground_times(start: tuple[float, float], target: tuple[float, float], walk_j
     if inside_guess:
         exit_sec = INSIDE_GUESS_SEC
     my_sec = times_by_speed(flat_m, exit_sec, crosswalks)
-    # 신호를 알 수 없는 횡단보도는 위 계산에 없다. 한 곳마다 정해 둔 시간을 기다린다고 보고 더한다.
-    unknown_wait = (unknown or 0) * runornot.UNKNOWN_SIGNAL_WAIT_SEC
+    # 신호를 알 수 없는 횡단보도는 위 계산에 없다. 한 곳마다 어림한 기다림(signal_wait.guess_wait)을 더한다.
+    unknown_wait = sum(guesses)
     my_sec = {name: sec + unknown_wait for name, sec in my_sec.items()}
     return my_sec, {
         "walkM": round(walk_m), "walkSource": source,
@@ -447,7 +639,7 @@ def build_answer(
         "walkPath": g["walkPath"],        # 정류소까지 걷는 길 [[위도, 경도], ...] (지도의 회색 선)
         "exitSec": g["exitSec"],          # 계산에 넣은 건물 나오는 시간(초)
         "insideGuess": g["insideGuess"],  # 걷는 길이 내 자리에서 멀리 시작해 건물 안으로 어림했다 (exitSec = INSIDE_GUESS_SEC)
-        # 신호를 알 수 없는 횡단보도의 수. 한 곳마다 UNKNOWN_SIGNAL_WAIT_SEC을 더해 mySec에 이미 넣었다.
+        # 신호를 알 수 없는 횡단보도의 수. 한 곳마다 어림한 기다림(signal_wait)을 더해 mySec에 이미 넣었다.
         # 걷는 길을 못 받았으면 None이다. 그때는 횡단보도가 몇 곳인지도 몰라서 더한 것이 없고, 답이 실제보다 빠르게 나올 수 있다.
         "unknownSignals": unknown,
         "unknownWaitSec": round(unknown_wait),
@@ -499,6 +691,33 @@ async def stops_of_route(route_id: str) -> dict:
                        "direction": s.direction} for s in parse_stops(items)]}
 
 
+async def _gather_signals(client: httpx.AsyncClient, asked: list, received: dict, now: float) -> None:
+    """교차로마다 지금 신호를 received에 넣는다.
+    최근 실시간 응답과 견줘 시간표 계산이 맞았던 교차로는 부르지 않고 시간표로 (signal_clock.need_live, 2026-12-04).
+    그 밖에는 실시간을 부르고, 못 받았거나 쓸 수 없으면 신호 시간표로 계산한 값. 그것도 없으면 받은 그대로."""
+    for item in asked:
+        checked = _checked_clock(item, now)
+        if checked is not None:
+            received[item.itst_id] = (now, checked)
+            continue
+        got_row = await usable_signal(client, item.itst_id)
+        if got_row is not None and pedestrian_readings(got_row[1], got_row[0]):
+            received[item.itst_id] = got_row
+            continue
+        clock = clock_row(item.name, now, item.itst_id)
+        if clock is not None:
+            received[item.itst_id] = (now, clock)
+        elif got_row is not None:
+            received[item.itst_id] = got_row
+
+
+def _checked_clock(item, now: float) -> dict | None:
+    """실시간을 부르지 않아도 되는 교차로면 확인된 시간표로 계산한 줄. 5초 안에 받아 둔 실시간이 있으면 그것을 쓰게 None."""
+    if _remembered("tdata", item.itst_id) is not None or signal_clock.need_live(item.name, item.itst_id, now):
+        return None
+    return clock_row(item.name, now, item.itst_id, checked_only=True)
+
+
 @router.post("/api/run-or-not")
 async def run_or_not(ask: Ask) -> dict:
     _check_route(ask.routeId)
@@ -527,21 +746,28 @@ async def run_or_not(ask: Ask) -> dict:
         received: dict[str, tuple[float, dict]] = {}
         route = parse_tmap_route(walk_json) if walk_json else None
         asked = intersections_on_route(route, intersections)[:MAX_SIGNAL_INTERSECTIONS] if route is not None else []
-        if asked:
-            for item in asked:
-                got_row = await usable_signal(client, item.itst_id)
-                if got_row is not None:
-                    received[item.itst_id] = got_row
+        await _gather_signals(client, asked, received, now)
 
-    infos = await asyncio.to_thread(crosswalks_near, stop.stop_id, stop.lat, stop.lng)  # 처음에는 큰 파일을 읽는다
-    answer = build_answer(stop, start, arrival_items, walk_json, infos, intersections, signal_store(), received,
-                          now, ask.exitSec)
+        infos = await asyncio.to_thread(crosswalks_near, stop.stop_id, stop.lat, stop.lng)  # 처음에는 큰 파일을 읽는다
+        store = signal_store()
+        answer = build_answer(stop, start, arrival_items, walk_json, infos, intersections, store, received,
+                              now, ask.exitSec)
+        # 초록불을 타는 길: 이미 "걸으세요"면 찾지 않는다. 신호를 넣어 고른 도로망 길과 그 길의 교차로 신호를 받아 견준다
+        alt_json = await green_walk(start, (stop.lat, stop.lng), walk_json) if answer["answer"] != "walk" else None
+        alt_route = parse_tmap_route(alt_json) if alt_json else None
+        if alt_route is not None:
+            more = [i for i in intersections_on_route(alt_route, intersections)[:MAX_SIGNAL_INTERSECTIONS]
+                    if i.itst_id not in received]
+            await _gather_signals(client, more, received, now)
+            asked = asked + more
+            answer = pick_green(answer, build_answer(stop, start, arrival_items, alt_json, infos, intersections, store,
+                                                     received, now, ask.exitSec))
     # 무엇으로 계산했는지를 남긴다. 위치와 정류소는 남기지 않는다.
     usable = sum(1 for got, row in received.values() if pedestrian_readings(row, got))
     log.info("answered answer=%s last_section=%s walk=%s crosswalks=%s unknown=%s signals_asked=%d signals_got=%d signals_usable=%d",
              answer["answer"], answer["busInLastSection"], answer["walkSource"], [c["signal"] for c in answer["crosswalks"]],
              answer["unknownSignals"], len(asked), len(received), usable)
-    return answer
+    return usage_log.stamp(answer)   # 익명 기록용 표 (usage_log.py)
 
 
 # ---------------------------------------------------------------- 지도에서 누른 횡단보도의 지금 신호
@@ -574,14 +800,26 @@ async def signal_now(itst: str = Query(pattern=r"^[0-9]{1,10}$"),
     item = next((i for i in signal_intersections() if i.itst_id == itst), None)
     if item is None:
         raise HTTPException(404, "Unknown intersection")
+    now = time.time()
+    ends = ((aLat, aLng), (bLat, bLng))
+    checked = _checked_clock(item, now)
+    if checked is not None:   # 최근 확인에서 맞은 교차로: 부르지 않는다
+        light = light_now(checked, now, (item.lat, item.lng), ends, now)
+        if light is not None:
+            return {"live": True, "green": light["green"], "remainSec": light["remainSec"], "pattern": None,
+                    "source": "clock"}
     async with httpx.AsyncClient(timeout=TIMEOUT_SEC, follow_redirects=False) as client:
         got_row = await usable_signal(client, itst)
-    if got_row is None:
-        return {"live": False, "reason": "fetch"}
     now = time.time()
-    light = light_now(got_row[1], got_row[0], (item.lat, item.lng), ((aLat, aLng), (bLat, bLng)), now)
+    light = None if got_row is None else light_now(got_row[1], got_row[0], (item.lat, item.lng), ends, now)
     if light is None:
-        return {"live": False, "reason": "no-countdown"}
+        # 실시간 값이 없거나 이 횡단보도의 값을 고를 수 없으면 신호 시간표로 계산한다 (signal_clock)
+        clock = clock_row(item.name, now, item.itst_id)
+        light = None if clock is None else light_now(clock, now, (item.lat, item.lng), ends, now)
+        if light is None:
+            return {"live": False, "reason": "fetch" if got_row is None else "no-countdown"}
+        return {"live": True, "green": light["green"], "remainSec": light["remainSec"], "pattern": None,
+                "source": "clock"}
     pattern = get_pattern(signal_store(), itst, light["code"], now)
     return {"live": True, "green": light["green"], "remainSec": light["remainSec"],
-            "pattern": [[g, r] for g, r in pattern] if pattern else None}
+            "pattern": [[g, r] for g, r in pattern] if pattern else None, "source": "live"}

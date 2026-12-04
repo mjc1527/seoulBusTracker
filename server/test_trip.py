@@ -94,6 +94,24 @@ def test_reach_sec_extends_from_the_last_stop_where_the_bus_is_listed():
     assert reach_sec(etas, None, 20, 10, 300, 100) == (300 + 10 * 100, True)  # 버스를 모른다: 탈 곳에서 늘림
 
 
+def test_stop_pace_uses_each_stretchs_own_time():
+    # A: 10→11은 60초, B: 11→14를 600초(구간마다 200초, 막히는 곳). 노선 가운데 값 하나로는 이 차이를 못 본다
+    etas = {"A": [(10, 100), (11, 160)], "B": [(11, 50), (14, 650)]}
+    pace = trip.stop_pace(etas)
+    assert pace.seg == {10: 60, 11: 200, 12: 200, 13: 200}
+    assert pace.travel(10, 14) == 60 + 3 * 200
+    assert pace.travel(14, 16) == 2 * pace.rate                     # 자료 없는 구간은 가운데 값
+    assert trip.stop_pace(etas, skip="B").seg == {10: 60}            # 그 차 자신의 값은 빼고 잴 수 있다
+
+
+def test_buses_behind_extends_with_the_stretch_times():
+    etas = {"A": [(10, 100), (11, 160)], "B": [(11, 50), (14, 650)], "C": [(9, 40)]}
+    got = trip.buses_behind(etas, 14, trip.stop_pace(etas), {"B"})
+    # C는 9번에 40초. 9→10은 자료가 없어 가운데 값, 10→11은 60초, 11→14는 200초씩
+    assert [a.veh_id for a in got] == ["A", "C"]
+    assert got[1].eta_sec == 40 + trip.stop_pace(etas).rate + 60 + 600
+
+
 def arr(veh, eta):
     return Arrival(veh, eta, None, "", False)
 
@@ -158,6 +176,26 @@ def test_plan_with_a_transfer_waits_for_the_next_routes_bus():
     # 같은 정류소에서 갈아탄다(걷기 0초). 1,300 + 여유 30초 뒤에 오는 첫 버스는 Y(1,500초).
     assert b["walkToSec"] == 0 and b["boardInSec"] == 1500 and b["waitSec"] == 200
     assert b["alightInSec"] == 1900 and not b["estimated"]
+    assert (a["busSource"], b["busSource"], p["unsureLegs"]) == ("live", "live", [])
+
+
+def test_plan_marks_a_transfer_bus_that_is_not_a_real_vehicle():
+    # 갈아탈 정류소에 두 대(X 1,000초·Y 1,200초)뿐인데 1,300초에 내린다. 앞 정류소에 보이는 차도 없다.
+    # 다음 버스는 배차 간격(200초)으로 1,400초라고 칠 수밖에 없다 → 실제 차가 아니라고 표시한다 (2026-12-03 "가서 버스가 안 오면?")
+    two = parse_candidates([{"time": "54", "distance": "1", "pathList": [
+        leg(), leg(route="100100057", name="360", fid="101000007", tid="T2")]}])[0]
+    second_items = [row("101000007", 5, "X", 1000, "Y", 1200), row("T2", 9, "Y", 1600)]
+    p = plan(two, first("walk"), {"100100081": ROUTE_ITEMS, "100100057": second_items}, DEST_AT_ALIGHT, NOW)
+    b = p["legs"][1]
+    assert b["boardInSec"] == 1400 and b["busSource"] == "headway" and b["estimated"]
+    assert p["unsureLegs"] == [1]
+
+
+def test_rank_puts_routes_on_real_buses_before_any_route_on_a_guessed_bus():
+    def p(total, name, unsure=()):
+        return {"totalSec": total, "apiMinutes": 30, "legs": [{"routeName": name}], "unsureLegs": list(unsure)}
+    got = rank([p(1000, "guess", [0]), p(3000, "real slow"), p(1200, "real"), p(None, "unknown")])
+    assert [x["legs"][0]["routeName"] for x in got] == ["real", "real slow", "guess", "unknown"]
 
 
 def test_rank_puts_unknown_last_and_keeps_one_per_route_numbers():
@@ -196,7 +234,12 @@ def client(monkeypatch):
         return None   # TMAP 장소 검색은 부르지 않는다 (.env에 키가 있어도). 쓰는 테스트에서 따로 바꿔 끼운다
 
     monkeypatch.setattr(trip_api, "_seoul", fake_seoul)
+    async def no_stinfo(client, op, params, key):
+        return None   # 근처 정류소·노선(정류소정보조회)도 부르지 않는다. 안 막으면 테스트가 서울시 서버를 실제로 불러
+                      # 한 번에 1~2초, 느릴 땐 몇 분씩 걸렸다 (2026-12-04)
+
     monkeypatch.setattr(trip_api, "_tmap_places", no_tmap)
+    monkeypatch.setattr(trip_api, "_stinfo", no_stinfo)
     monkeypatch.setattr(ron, "fetch_arrivals", fake_arrivals)
     monkeypatch.setattr(ron, "fetch_walk", fake_walk)
     # 가짜 도착 예측은 NOW(12-02 14:00)에 만든 것이다. 서버의 "지금"도 NOW로 고정해야 날짜·시각과 상관없이 같은 답이 나온다
@@ -597,6 +640,7 @@ def test_plan_first_leg_estimates_a_waiting_village_bus():
     p = plan(cand, first, {"119900012": items}, (37.48, 126.97), _NOW)
     assert p["totalSec"] is not None and p["estimated"]
     assert p["legs"][0]["boardInSec"] == round(2 * 90 + 21 * 30)
+    assert p["legs"][0]["busSource"] == "waiting" and p["unsureLegs"] == [0]
 
 
 # ---------------------------------------------------------------- 직접 잇기: 버스 → 역 → 지하철 (2026-12-03)

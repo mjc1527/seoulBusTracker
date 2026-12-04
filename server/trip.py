@@ -26,6 +26,8 @@ from typing import NamedTuple
 import runornot
 from arrivals import Arrival, Waiting, coming_buses, off_hours, parse_arrivals, waiting_estimate
 from geometry import distance_m
+import subway
+from subway_data import LINE_NAMES, find_depth, find_transfer, line_key_of, line_of, normalize
 
 # ---------------------------------------------------------------- 설정값 (모두 시연해 보고 고친다)
 WALK_DETOUR = 1.3             # 곧은 거리 → 걷는 거리. 길이 꺾이고 돌아가는 만큼 (LLM이 정한 임시 값)
@@ -153,7 +155,6 @@ def parse_pois(data) -> list[Place]:
 
 def subway_line_key(route_name: str) -> str | None:
     """경로 조회의 지하철 노선 이름 → 노선 열쇠. "7호선" → "7", "수인분당선" → "수인분당", "공항철도" → "공항철도"."""
-    from subway_data import line_key_of
 
     return line_key_of(route_name)
 
@@ -272,8 +273,6 @@ class _Subway:
     """직접 잇기에서 쓰는 지하철 쪽: 역 ID, 두 역 사이 길과 시간 (한 번 구한 것은 기억)."""
 
     def __init__(self, net):
-        import subway
-        from subway_data import line_of
 
         self.net, self._subway, self.paths = net, subway, {}
         self.ids: dict[tuple[str, str], str] = {}   # (노선 열쇠, 역 이름) → 역 ID (숫자. 화면이 되돌려 보낼 때 검사를 지난다)
@@ -416,8 +415,116 @@ def merge_joined(seoul_picked: list[Candidate], joined: list[Candidate], slack_m
     return sorted(list(seoul_picked) + extra, key=lambda c: c.api_min if c.api_min > 0 else 9999)
 
 
+# ---------------------------------------------------------------- 심야버스 (2026-12-04)
+# 서울시 경로 조회는 시간을 보지 않고 낮 버스로만 길을 준다. 새벽 1시에 숭실대 → 서울역을 물어도 N버스는 하나도 없었다.
+# 그래서 N버스는 직접 잇는다: 내 위치 근처 N버스로 한 번에 가거나, 목적지 근처 N버스로 한 번 갈아탄다.
+# 노선마다 첫차·막차 시각(노선정보 getRouteInfo)으로 지금 다니는 노선만 쓴다. 시각은 기점에서 떠나는 시각이라,
+# 막차가 떠난 뒤에도 그 차가 노선을 다 도는 동안은 다닌다고 본다(NIGHT_TAIL_MIN). 실제로 탈 차가 있는지는 실시간 도착이 정한다.
+NIGHT_TAIL_MIN = 150         # 막차가 기점을 떠난 뒤 이만큼(분)까지 다닌다고 본다. N64(왕복 70 km)가 03:15 막차 → 약 05:45
+NIGHT_TRANSFER_M = 300.0     # N버스끼리 갈아탈 때 걸어갈 수 있는 정류소 사이 거리(곧은 거리)
+NIGHT_BUS_WAIT_SEC = 900.0   # 그 정류소에 오는 N버스가 도착 예측에 하나도 없을 때만 쓰는 기다림. N버스는 배차가 20~40분이다
+NIGHT_PREFIXES = ("N", "심야")   # 이 이름으로 시작하면 심야버스로 본다 (N64, 심야A21)
+
+
+def is_night_route(name: str) -> bool:
+    return str(name or "").startswith(NIGHT_PREFIXES)
+
+
+def _hhmm(tm) -> int | None:
+    """서울시 시각 글자("20261204234000") → 하루 안의 분(23*60+40). 시각이 없거나 이상하면 None."""
+    s = str(tm or "").strip()
+    if len(s) < 12 or not s[:12].isdigit():
+        return None
+    h, m = int(s[8:10]), int(s[10:12])
+    return h * 60 + m if h < 24 and m < 60 else None
+
+
+def night_running(first_tm, last_tm, now_min: int, tail_min: float = NIGHT_TAIL_MIN) -> bool:
+    """첫차가 떠난 뒤부터 막차 + tail_min까지인가. 자정을 넘는 시간(23:40 ~ 03:15)도 다룬다. 시각을 모르면 False."""
+    first, last = _hhmm(first_tm), _hhmm(last_tm)
+    if first is None or last is None:
+        return False
+    end = last + tail_min
+    while end < first:
+        end += 1440
+    return any(first <= t <= end for t in (now_min, now_min + 1440))
+
+
+def night_catch(arrivals_by_route: dict[str, list[dict] | None], now: float):
+    """join_night의 catch: (노선 ID, 정류소, ready_sec) → 그 정류소에 ready_sec 뒤 서 있으면 탈 버스가 오기까지 남은 초.
+    실시간 도착으로 고른다(catch_after — 두 대를 다 놓치면 둘 사이 간격으로 다음 차를 늘려 잡는다).
+    그 정류소에 오는 차가 예측에 하나도 없으면 NIGHT_BUS_WAIT_SEC를 기다린다고 본다 (2026-12-04 "왜 어림해?" → 실시간으로)."""
+    def catch(route_id: str, stop, ready_sec: float) -> float:
+        items = arrivals_by_route.get(route_id)
+        coming = coming_buses(items, stop.stop_id, stop.seq, now) if items else []
+        if not coming:
+            return ready_sec + NIGHT_BUS_WAIT_SEC
+        return catch_after(coming, ready_sec)[0]
+    return catch
+
+
+def _night_wait(route_id: str, stop, ready_sec: float) -> float:
+    return ready_sec + NIGHT_BUS_WAIT_SEC
+
+
+def join_night(starts: list[tuple[str, str]], ends: list[tuple[str, str]], stops_by_route: dict[str, list],
+               start: tuple[float, float], dest: tuple[float, float], rate_sec: float = DEFAULT_SEC_PER_STOP,
+               max_joined: int = MAX_JOINED, catch=_night_wait) -> list[Candidate]:
+    """심야버스로 "한 번에" 또는 "한 번 갈아타서" 가는 후보. starts는 내 위치 근처, ends는 목적지 근처의 지금 다니는 N버스.
+    타고 내리는 정류소는 내 위치·목적지에서 JOIN_BOARD_M 안. 갈아타는 곳은 두 정류소가 NIGHT_TRANSFER_M 안.
+    탈 버스가 오는 시각은 catch(노선 ID, 정류소, 그 정류소에 서 있는 초)로 구한다 — 처음 탈 때와 갈아탈 때 모두.
+    trip_api는 실시간 도착으로 만든 night_catch를 넘긴다. 타고 가는 시간은 정류소 수 × rate_sec로 어림한다.
+    노선마다(갈아타면 노선 둘마다) 목적지에 가장 빨리 닿는 것을 그 시간 순서로 max_joined개까지."""
+    best: dict = {}
+
+    def bus_leg(route_id, route_name, a, b) -> Leg:
+        return Leg(route_id, route_name, a.stop_id, a.name, a.lat, a.lng, b.stop_id, b.name, b.lat, b.lng)
+
+    # 도착 쪽 노선마다: 정류소 j에서 타면 목적지까지 가장 빨리 닿는 내릴 곳과 그 시간 (뒤에서부터 가장 작은 값)
+    tails: dict[str, list] = {}
+    for route_id, _ in ends:
+        stops = stops_by_route.get(route_id) or []
+        out, low = [None] * len(stops), None
+        for k in range(len(stops) - 1, -1, -1):
+            if low is not None:
+                out[k] = (low[0] - stops[k].seq * rate_sec, low[1])
+            s = stops[k]
+            if distance_m(s.lat, s.lng, dest[0], dest[1]) <= JOIN_BOARD_M:
+                cost = s.seq * rate_sec + walk_sec(s.lat, s.lng, dest[0], dest[1])
+                if low is None or cost < low[0]:
+                    low = (cost, k)
+        tails[route_id] = out
+
+    for route_id, route_name in starts:
+        stops = stops_by_route.get(route_id) or []
+        # 정류소마다 내 위치에서 그 정류소까지 버스로 가는 가장 빠른 시간과 탄 정류소
+        reach: dict[int, tuple[float, int]] = {}
+        for i in _near(stops, start, set()):
+            board_at = catch(route_id, stops[i], walk_sec(start[0], start[1], stops[i].lat, stops[i].lng))
+            for k in range(i + 1, len(stops)):
+                t = board_at + (stops[k].seq - stops[i].seq) * rate_sec
+                if k not in reach or t < reach[k][0]:
+                    reach[k] = (t, i)
+        for k, (t, i) in reach.items():
+            s = stops[k]
+            if distance_m(s.lat, s.lng, dest[0], dest[1]) <= JOIN_BOARD_M:
+                _keep(best, (route_id,), t + walk_sec(s.lat, s.lng, dest[0], dest[1]),
+                      (bus_leg(route_id, route_name, stops[i], s),))
+            for route2, name2 in ends:
+                if route2 == route_id:
+                    continue
+                stops2 = stops_by_route.get(route2) or []
+                for j, u in enumerate(stops2):
+                    tail = tails[route2][j]
+                    if tail is None or distance_m(s.lat, s.lng, u.lat, u.lng) > NIGHT_TRANSFER_M:
+                        continue
+                    est = catch(route2, u, t + walk_sec(s.lat, s.lng, u.lat, u.lng)) + tail[0]
+                    _keep(best, (route_id, route2), est,
+                          (bus_leg(route_id, route_name, stops[i], s), bus_leg(route2, name2, u, stops2[tail[1]])))
+    return [c for _, c in sorted(best.values(), key=lambda e: e[0])][:max_joined]
+
+
 def sd_norm(name: str) -> str:
-    from subway_data import normalize
 
     return normalize(name)
 
@@ -464,11 +571,47 @@ def sec_per_stop(etas: dict[str, list[tuple[int, float]]]) -> float:
     return median(rates) if rates else DEFAULT_SEC_PER_STOP
 
 
+class StopPace(NamedTuple):
+    """정류소 구간마다 지금 걸리는 시간. seg[k] = k번 → k+1번 정류소(초). 자료가 없는 구간은 rate(노선 전체의 가운데 값)."""
+    rate: float
+    seg: dict[int, float]
+
+    def travel(self, from_seq: int, to_seq: int) -> float:
+        return sum(self.seg.get(k, self.rate) for k in range(from_seq, to_seq))
+
+
+def stop_pace(etas: dict[str, list[tuple[int, float]]], skip: str | None = None) -> StopPace:
+    """구간마다 지금 걸리는 시간을 그 구간을 지나는 차들의 도착 예측으로 구한다 (2026-12-03).
+
+    정류소마다 다음 두 대의 도착 예측이 나오므로, 같은 차가 31번에 180초·32번에 270초로 나오면 31→32는 지금 90초다.
+    한 차가 31번 다음에 34번에 나오면(사이 정류소에서는 셋째 이후라 안 나옴) 그 차이를 세 구간에 고르게 나눈다.
+    구간마다 여러 차의 값이 있으면 가운데 값. skip은 계산에서 뺄 차량 (정확도를 잴 때 그 차 자신의 값을 쓰지 않게).
+    """
+    per: dict[int, list[float]] = {}
+    for veh, pts in etas.items():
+        if veh == skip:
+            continue
+        for (s1, e1), (s2, e2) in zip(pts, pts[1:]):
+            if s2 > s1 and e2 >= e1:
+                for k in range(s1, s2):
+                    per.setdefault(k, []).append((e2 - e1) / (s2 - s1))
+    rates = [v for vs in per.values() for v in vs]
+    rate = median(rates) if rates else DEFAULT_SEC_PER_STOP
+    return StopPace(rate, {k: median(vs) for k, vs in per.items()})
+
+
+def _travel(rate: "float | StopPace", from_seq: int, to_seq: int) -> float:
+    """from_seq번에서 to_seq번 정류소까지 가는 시간. rate가 숫자면 정류소 수 × rate (예전 방식)."""
+    if isinstance(rate, StopPace):
+        return rate.travel(from_seq, to_seq)
+    return max(0, to_seq - from_seq) * rate
+
+
 def reach_sec(etas: dict, veh_id: str | None, seq: int, known_seq: int, known_sec: float, rate: float) -> tuple[float, bool]:
     """버스가 seq번 정류소에 닿기까지 남은 초와, 늘려 잡은 값인지.
 
     도착 예측에 그 버스가 seq번 정류소로 나와 있으면 그 값이다. 없으면 그 버스가 나온 가장 뒤 정류소(seq보다 앞)에서,
-    없으면 탈 정류소(known_seq, known_sec)에서 정류소 수 × rate로 늘려 잡는다.
+    없으면 탈 정류소(known_seq, known_sec)에서 늘려 잡는다. rate가 StopPace면 구간마다 지금 걸리는 시간을, 숫자면 정류소 수 × rate.
     """
     base_seq, base_sec = known_seq, known_sec
     for s, e in etas.get(veh_id, []) if veh_id else []:
@@ -476,7 +619,7 @@ def reach_sec(etas: dict, veh_id: str | None, seq: int, known_seq: int, known_se
             return e, False
         if base_seq < s < seq:
             base_seq, base_sec = s, e
-    return base_sec + max(0, seq - base_seq) * rate, True
+    return base_sec + _travel(rate, base_seq, seq), True
 
 
 def buses_behind(etas: dict[str, list[tuple[int, float]]], board_seq: int, rate: float,
@@ -484,7 +627,7 @@ def buses_behind(etas: dict[str, list[tuple[int, float]]], board_seq: int, rate:
     """내 정류소의 도착 예측(두 대)에는 아직 안 나온 셋째·넷째 … 버스들. 가까운 순서.
 
     정류소마다 다음 두 대가 나오므로, 내 정류소보다 앞 정류소들의 예측에는 그 뒤에 오는 버스들이 들어 있다.
-    그 버스가 나온 가장 뒤(내 정류소에 가장 가까운) 정류소에서 남은 정류소 수 × rate로 내 정류소까지 이어 잡는다.
+    그 버스가 나온 가장 뒤(내 정류소에 가장 가까운) 정류소에서 내 정류소까지 이어 잡는다 (rate: StopPace면 구간마다, 숫자면 정류소 수 ×).
     내 정류소나 그 뒤에 나온 버스(이미 두 대 안에 있거나 지나간 버스)는 뺀다.
     """
     out = []
@@ -494,7 +637,7 @@ def buses_behind(etas: dict[str, list[tuple[int, float]]], board_seq: int, rate:
         before = [(s, e) for s, e in pts if s < board_seq]
         if before:
             s, e = max(before)
-            out.append(Arrival(veh, e + (board_seq - s) * rate, None, "", False))
+            out.append(Arrival(veh, e + _travel(rate, s, board_seq), None, "", False))
     return sorted(out, key=lambda a: a.eta_sec)
 
 
@@ -532,7 +675,7 @@ def catch_waiting(wait: Waiting, ready_sec: float) -> float:
 
 def walk_sec(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     """걸어서 걸리는 시간(초). 곧은 거리 × WALK_DETOUR를 걷기 속도로 나눈다."""
-    return distance_m(lat1, lng1, lat2, lng2) * WALK_DETOUR / runornot.SPEEDS_MPS["walk"]
+    return distance_m(lat1, lng1, lat2, lng2) * WALK_DETOUR / runornot.speed("walk")
 
 
 # ---------------------------------------------------------------- 갈아타러 걷는 길·마지막에 걷는 길
@@ -593,12 +736,9 @@ class Catch(NamedTuple):
 def access_sec(ctx: SubwayCtx | None, line: str, name: str, mode: str = "walk") -> float:
     """역 출입구 ↔ 승강장 초. 범위에서 subway.ACCESS_POLICY(가운데)로 고른다 — 달릴지 말지 판정(subway.platform_times)과 같은 값.
     2026-12-03까지는 가장 늦은 끝을 탈 역·내릴 역에서 두 번 더해 지하철 경로가 버스 경로보다 늘 불리했다. 깊이를 모르면 가운데 깊이로."""
-    import subway
-    from subway_data import find_depth
 
     d = find_depth(ctx.depths, line, name) if ctx else None
     depth, floors = (d.depth_m, subway.floors_of(d.floors)) if d else (DEFAULT_DEPTH_M, None)
-    import runornot
     return runornot.pick_time(subway.station_access(depth, mode, line, name, floors), subway.ACCESS_POLICY)
 
 
@@ -614,8 +754,6 @@ def best_alight(cand: Candidate, ctx: SubwayCtx | None, dest: tuple[float, float
         열차 타는 시간(ride_sec) + 역 안 시간(access_sec) + 역 → 목적지 걷는 시간(곧은 거리로 어림, walk_sec)
     을 견줘 가장 작은 역을 고른다. 바깥을 부르지 않는다 — 고른 역의 걷는 길(TMAP)은 trip_api가 순위 위쪽 후보에만 받는다.
     노선 연결을 모르거나 더 나은 역이 없으면 그대로 돌려준다."""
-    import subway
-    from subway_data import line_of
 
     last = cand.legs[-1] if cand.legs else None
     if last is None or last.mode != "subway" or ctx is None or not ctx.net:
@@ -652,8 +790,6 @@ def best_alight(cand: Candidate, ctx: SubwayCtx | None, dest: tuple[float, float
 
 def subway_direction(ctx: SubwayCtx | None, leg: Leg) -> tuple[list[str] | None, str | None, list]:
     """이 구간의 (지나는 역들, 다음 역 이름, 그 방향으로 오는 열차들). 열차는 가장 먼저 오는 순서."""
-    import subway
-    from subway_data import LINE_NAMES, normalize
 
     path = subway.line_path(ctx.net, leg.line, leg.board_name, leg.alight_name) if ctx else None
     nxt = path[1] if path and len(path) > 1 else None
@@ -663,6 +799,9 @@ def subway_direction(ctx: SubwayCtx | None, leg: Leg) -> tuple[list[str] | None,
         for t in ctx.trains.get(normalize(leg.board_name), []):
             side = normalize(t.toward.replace(" 방면", "")) if t.toward else ""
             if (sub_id is None or t.subway_id == sub_id) and side and (side == nxt or nxt.startswith(side) or side.startswith(nxt)):
+                # 방면이 같아도 종착역이 내릴 역 앞이거나 다른 갈래면 뺀다 (천호 → 둔촌동에 하남검단산행)
+                if subway.passes_station(ctx.net, leg.line, leg.board_name, leg.alight_name, t.dest) is False:
+                    continue
                 trains.append(t)
     return path, nxt, sorted(trains, key=lambda t: (t.eta_lo, t.eta_hi))
 
@@ -670,7 +809,6 @@ def subway_direction(ctx: SubwayCtx | None, leg: Leg) -> tuple[list[str] | None,
 def catch_train(trains: list, ready_sec: float) -> tuple[float, str | None, bool]:
     """ready_sec 뒤에 승강장에 서 있을 때 탈 수 있는 첫 열차: (오기까지, 열차 번호, 어림했는지).
     열차가 일찍 와서 문을 닫기 전(가장 이른 도착 + 문 열린 시간 − 여유)에 닿아야 탄다. 둘 다 놓치면 배차 간격으로 늘려 잡는다."""
-    import subway
 
     for tr in trains:
         if tr.leaves_by() - subway.SUBWAY_MARGIN_SEC >= ready_sec:
@@ -687,8 +825,6 @@ def catch_train(trains: list, ready_sec: float) -> tuple[float, str | None, bool
 
 def subway_transfer_sec(ctx: SubwayCtx | None, prev: Leg, leg: Leg) -> float:
     """지하철에서 내려 다음 지하철 승강장까지. 같은 역이면 환승거리 자료로, 다른 역이면 나가서 걷고 다시 내려간다."""
-    import subway
-    from subway_data import find_transfer, normalize
 
     if normalize(prev.alight_name) == normalize(leg.board_name):
         t = find_transfer(ctx.transfers, prev.line, prev.alight_name, leg.line) if ctx else None
@@ -737,6 +873,7 @@ def plan(cand: Candidate, first: dict | None, arrivals_by_route: dict[str, list[
                "alight": {"id": leg.alight_id, "name": leg.alight_name, "lat": leg.alight_lat, "lng": leg.alight_lng,
                           "seq": alight_seq},
                "boardInSec": None, "alightInSec": None, "walkToSec": None, "waitSec": None, "estimated": False,
+               "busSource": None,       # 탈 버스가 어디서 나왔나: live·behind(실제 차량) / headway·waiting(실제 차가 아님)
                "walkCrossings": None,   # 갈아타러 걷는 길의 횡단보도 표시 (미리 구했을 때만)
                "walkPath": None}        # 갈아타러 걷는 길의 선 (미리 구했을 때만)
         legs_out.append(out)
@@ -746,7 +883,9 @@ def plan(cand: Candidate, first: dict | None, arrivals_by_route: dict[str, list[
         coming = coming_buses(items, leg.board_id, board_seq, now)
         etas = vehicle_etas(items, now)
         # 내 정류소의 두 대를 놓칠 때 탈 셋째 이후 버스 (앞 정류소들의 예측에서)
-        behind = buses_behind(etas, board_seq, sec_per_stop(etas), {a.veh_id for a in coming})
+        # 구간마다 지금 걸리는 시간 (노선 전체 가운데 값 하나보다 정확하다: 2026-12-03 13개 노선 188건, 오차 가운데 188초 → 42초)
+        pace = stop_pace(etas)
+        behind = buses_behind(etas, board_seq, pace, {a.veh_id for a in coming})
         # 오고 있는 버스가 없을 때: 안내가 "출발대기"면 배차 간격으로 어림한다 (마을버스). 아니면 None
         wait = None if coming else waiting_estimate(items, leg.board_id, board_seq, now, sec_per_stop(etas),
                                                     DEFAULT_HEADWAY_SEC)
@@ -762,10 +901,12 @@ def plan(cand: Candidate, first: dict | None, arrivals_by_route: dict[str, list[
                 if wait is None or first_bus is not None:
                     return _result(cand, first, legs_out, None, True)
                 board_at, veh, guess = catch_waiting(wait, walk_to), None, True
+                out["busSource"] = "waiting"
+            elif first_bus is not None:
+                # frontier가 버스마다 계산할 때. first의 답은 다른 노선(cands[0]) 것일 수 있어 "unknown"이어도 이 버스로 센다
+                board_at, veh, guess = first_bus.eta_sec, first_bus.veh_id, False
             elif first.get("answer") == "unknown":
                 return _result(cand, first, legs_out, None, True)
-            elif first_bus is not None:
-                board_at, veh, guess = first_bus.eta_sec, first_bus.veh_id, False
             elif first["answer"] in CATCHES:
                 board_at, veh, guess = coming[0].eta_sec, coming[0].veh_id, False
             else:
@@ -788,10 +929,14 @@ def plan(cand: Candidate, first: dict | None, arrivals_by_route: dict[str, list[
                 board_at, veh, guess = catch_after(coming, t + walk_to, behind)
             else:
                 board_at, veh, guess = catch_waiting(wait, t + walk_to), None, True
+                out["busSource"] = "waiting"
             out["walkToSec"] = round(walk_to)
             out["waitSec"] = round(max(0.0, board_at - (t + walk_to)))
 
-        alight_at, guess2 = reach_sec(etas, veh, alight_seq, board_seq, board_at, sec_per_stop(etas))
+        if out["busSource"] is None:
+            # live: 내 정류소 도착 예측의 차, behind: 앞 정류소에 보이는 실제 차(시간은 이어 잡음), headway: 보이는 차가 없어 배차 간격으로 친 차
+            out["busSource"] = "headway" if veh is None else ("behind" if guess else "live")
+        alight_at, guess2 = reach_sec(etas, veh, alight_seq, board_seq, board_at, pace)
         out["boardInSec"], out["alightInSec"] = round(board_at), round(alight_at)
         out["estimated"] = guess or guess2
         estimated = estimated or out["estimated"]
@@ -808,7 +953,6 @@ def plan(cand: Candidate, first: dict | None, arrivals_by_route: dict[str, list[
 def _plan_subway_leg(cand: Candidate, i: int, leg: Leg, first: dict | None, first_bus, t: float | None,
                      ctx: SubwayCtx | None, walks: dict | None = None) -> tuple[dict, float | None, bool, str | None]:
     """지하철 구간 하나: (화면에 줄 구간, 내린 시각 또는 None, 어림했는지, 못 한 까닭)."""
-    import subway
 
     path, nxt, trains = subway_direction(ctx, leg)
     toward = f"{nxt} 방면" if nxt else ""
@@ -852,9 +996,27 @@ def _plan_subway_leg(cand: Candidate, i: int, leg: Leg, first: dict | None, firs
     return out, alight_at, guess or guess2, None
 
 
+def _static_leg(leg: Leg) -> dict:
+    """시간을 계산하지 못한 구간: 노선·탈 곳·내릴 곳만 (계산한 구간과 같은 모양, 시간은 모두 None)."""
+    out = {"mode": leg.mode, "routeId": leg.route_id, "routeName": leg.route_name,
+           "board": {"id": leg.board_id, "name": leg.board_name, "lat": leg.board_lat, "lng": leg.board_lng, "seq": None},
+           "alight": {"id": leg.alight_id, "name": leg.alight_name, "lat": leg.alight_lat, "lng": leg.alight_lng, "seq": None},
+           "boardInSec": None, "alightInSec": None, "walkToSec": None, "waitSec": None, "estimated": True,
+           "walkCrossings": None, "walkPath": None}
+    if leg.mode == "subway":
+        out.update(line=leg.line, toward="", stations=[], path=_path_points(None, leg.line, None, leg), hops=leg.hops,
+                   trainNo=None, exitSec=None)
+    else:
+        out["busSource"] = None
+    return out
+
+
 def _result(cand: Candidate, first: dict | None, legs: list, total: float | None, estimated: bool,
             end_walk: float | None = None, problem: str | None = None, end_crossings: list | None = None,
             end_path: list | None = None, off_hours: bool = False) -> dict:
+    # 중간에 계산을 멈춘 후보도 뒤 구간을 다 보여 준다. 안 그러면 "742 → 360"이 "742"만으로 보이고(갈아타기 없음),
+    # 그 후보로 안내하면 갈아탈 곳에서 끝나며, rank가 742 직행과 하나로 합친다 (2026-12-04 버그 점검)
+    legs = list(legs) + [_static_leg(l) for l in cand.legs[len(legs):]]
     return {
         "problem": problem,            # 계산하지 못한 까닭 (화면에 그대로 쓴다). 없으면 None
         "offHours": off_hours,         # 탈 버스가 지금 운행 시간이 아니다 (도착 안내가 "운행종료"). rank가 뺀다
@@ -867,17 +1029,22 @@ def _result(cand: Candidate, first: dict | None, legs: list, total: float | None
         "endPath": end_path,            # 마지막에 걷는 길의 선 (미리 구했을 때만)  # 마지막에 걷는 길의 횡단보도 표시 (미리 구했을 때만)
         "first": first,                # 첫 버스에 대한 달릴지 말지 답 (headline, detail, ...)
         "legs": legs,
+        # 실제 차가 아닌 버스(배차 간격·출발대기)를 타는 구간 번호들. 그 시각에 차가 안 올 수 있다 → rank가 미루고 화면이 알린다
+        "unsureLegs": [k for k, leg in enumerate(legs) if leg.get("busSource") in ("headway", "waiting")],
     }
 
 
 def rank(plans: list[dict]) -> list[dict]:
     """도착이 빠른 순서로. 계산하지 못한 후보는 뒤에, 서울시의 소요 시간 순서로 둔다.
+    실제 차가 아닌 버스를 타는 후보(unsureLegs)는 실제 차만 타는 후보들 뒤에 둔다 (2026-12-03 "실제로 버스가 와야 의미가 있다").
+    노선의 도착 예측에는 지금 다니는 차가 모두 나온다(위치 자료와 대 봄). 그래서 보이는 차로 못 타면 그 버스는 아직 차고지에 있고,
+    언제 나올지 아는 자료가 없다. 몇 분을 더해 견주지 않는다.
 
     타는 노선 번호가 같은 후보(내리는 정류소만 다르거나, 같은 번호의 다른 노선 ID)는 가장 빠른 하나만 남긴다.
     화면에서 똑같아 보이기 때문이다.
     """
-    ordered = sorted(plans, key=lambda p: (p["totalSec"] is None, p["totalSec"] if p["totalSec"] is not None
-                                           else p["apiMinutes"] * 60))
+    ordered = sorted(plans, key=lambda p: (p["totalSec"] is None, bool(p.get("unsureLegs")),
+                                           p["totalSec"] if p["totalSec"] is not None else p["apiMinutes"] * 60))
     # 지금 운행하지 않는 버스를 타는 경로는 뺀다. 다 그렇다면 왜 없는지 보이게 남긴다
     running = [p for p in ordered if not p.get("offHours")]
     ordered = running or ordered
@@ -925,7 +1092,7 @@ def frontier(cands: list[Candidate], stop_id: str, first: dict | None,
                 continue
             out.append({**p, "answer": answer, "headline": runornot.headline(answer), "busEtaSec": round(bus.eta_sec),
                         "vehId": bus.veh_id, "routeName": leg.route_name})
-    out.sort(key=lambda e: e["totalSec"])
+    out.sort(key=lambda e: (bool(e.get("unsureLegs")), e["totalSec"]))   # rank와 같이: 실제 오는 차만 타는 경로 먼저
     kept = []
     for e in out:
         if e["vehId"] not in seen:
@@ -942,7 +1109,6 @@ def subway_frontier(cands: list[Candidate], stop_id: str, first: dict | None, ct
     그 역에서 타는 후보마다, 그 방향으로 오는 열차 한 대 한 대를 "목적지에 닿는 시각"으로 줄 세운다.
     지금 가도 못 타는 열차(전속력으로도 문이 닫힌다)는 놓친 열차로 따로 돌려준다.
     """
-    import subway
 
     my = (first or {}).get("mySec")
     if not my or ctx is None:
@@ -968,7 +1134,7 @@ def subway_frontier(cands: list[Candidate], stop_id: str, first: dict | None, ct
             out.append({**p, "answer": answer, "headline": subway.headline(answer),
                         "busEtaSec": round((tr.eta_lo + tr.eta_hi) / 2), "vehId": tr.train_no,
                         "routeName": leg.route_name, "mode": "subway", "toward": tr.toward})
-    out.sort(key=lambda e: e["totalSec"])
+    out.sort(key=lambda e: (bool(e.get("unsureLegs")), e["totalSec"]))   # rank와 같이: 실제 오는 차만 타는 경로 먼저
     kept, seen_train = [], set()
     for e in out:
         if e["vehId"] not in seen_train:
@@ -1012,7 +1178,7 @@ def ride_stops(items: list[dict], veh_id: str, board_seq: int, alight_id: str, n
 
     도착 예측에는 정류소마다 다음 두 대만 나온다. 내가 탄 버스는 앞의 정류소들에서는 나와 있고,
     앞서가는 버스 두 대를 넘어선 정류소부터는 안 나온다. 그 뒤는 그 버스가 나온 가장 먼 정류소에서
-    "정류소 하나 지나는 시간"(sec_per_stop)으로 늘려 잡고 estimated를 켠다.
+    지금 구간마다 걸리는 시간(stop_pace, 모르는 구간은 정류소 수 × sec_per_stop)으로 늘려 잡고 estimated를 켠다.
     버스가 이미 지난 정류소는 뺀다(그 버스가 나온 가장 가까운 정류소보다 앞인 것).
     그 버스가 어디에도 안 나오면(자료가 끊겼다) 시간 없이 정류소만 돌려준다.
 
@@ -1028,7 +1194,7 @@ def ride_stops(items: list[dict], veh_id: str, board_seq: int, alight_id: str, n
             rows[int(seq)] = it
     etas = vehicle_etas(items, now)
     mine = etas.get(str(veh_id), [])
-    rate = sec_per_stop(etas)
+    pace = stop_pace(etas)
     first_seen = mine[0][0] if mine else None
     stops = []
     for seq in sorted(rows):
@@ -1043,7 +1209,7 @@ def ride_stops(items: list[dict], veh_id: str, board_seq: int, alight_id: str, n
             else:
                 before = [(s, e) for s, e in mine if s < seq]
                 base_seq, base_sec = before[-1] if before else mine[0]
-                eta, guess = base_sec + max(0, seq - base_seq) * rate, True
+                eta, guess = base_sec + _travel(pace, base_seq, seq), True
         stops.append({"seq": seq, "id": str(it.get("stId") or ""), "name": str(it.get("stNm") or ""),
                       "etaSec": None if eta is None else round(eta), "estimated": guess})
     return {"alightSeq": alight_seq, "stops": stops}

@@ -1,0 +1,709 @@
+"""OpenStreetMap 보행 도로망으로 걷는 길을 직접 계산한다. TMAP을 부르지 않는다.
+
+답은 TMAP 보행자 경로 안내와 같은 모양(GeoJSON: 선마다 index·distance·facilityType)이라,
+걷는 길을 읽는 코드(walkroute.parse_tmap_route·walk_line·cut_at_exit·walk_from)를 그대로 쓴다.
+
+도로망: build_walk_graph.py가 만든 walk_graph.npz (환경 변수 WALK_GRAPH, 없으면 deploy-data/walk_graph.npz).
+
+길 고르기 (A*): 선마다 "평지로 친 거리" = 길이 ÷ 종류의 비율(walkroute.SLOW_FACTOR: 육교·지하보도·계단은 느리다)에
+    횡단보도를 건널 때 기다리는 어림을 더한 값이 가장 작은 길. TMAP은 신호 대기를 길 고르기에 넣지 않는다.
+
+양쪽 보도 도로망(build_walk_graph.add_sides, sided)이면 큰길은 양쪽 보도 두 선이고 건너는 선(15)이 교차로·횡단보도에만 있다.
+그래서 큰길 비용(ROAD_COST)과 건넘 추측(_infer_crossings)을 쓰지 않고, 상·하행 사이 가운데로 이어진 건넘만 하나로 묶는다
+(_join_crossings). 예전 도로망(가운데 선만)도 그대로 읽는다.
+"""
+from __future__ import annotations
+
+import heapq
+import logging
+import math
+import os
+import time
+
+import numpy as np
+
+from walkroute import FACILITY_CROSSWALK, SLOW_FACTOR
+
+log = logging.getLogger(__name__)
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_GRAPH = os.path.join(ROOT, "deploy-data", "walk_graph.npz")
+CELL_DEG = 0.002            # 가까운 점 찾기용 칸 (약 200 m)
+SNAP_MAX_M = 150.0          # 출발·도착에서 이보다 먼 길에는 붙이지 않는다
+# 본 도로망과 끊긴 조각(섬)의 크기 상한. 서울 도로망에 섬 965개·점 1.4만 개, 무작위 자리의 약 1.3%가 섬에 붙어
+# 길을 못 찾았다 (2026-12-04 버그 점검: 숭실대 앞 200 m). 이보다 작은 조각에 붙으면 다음으로 가까운 선에 다시 붙인다
+ISLAND_MAX = 500
+CAND_SLACK_M = 15.0         # 가장 가까운 선보다 이만큼 더 먼 선까지 출발·도착 후보로
+CAND_MAX = 6                # 출발·도착 후보 수 상한
+SNAP_TRIES = 3
+SEARCH_FACTOR = 2.0         # 곧은 거리의 이 배수 + 500 m보다 먼 곳은 찾지 않는다
+CROSS_WAIT_M = {1: 15.0, 3: 52.0}   # 신호등 52 m = 43.7초×1.2: 서울 보행 신호 4,178개(T Data 12-01·02 평일 7~22시)의
+#   주기·초록으로 아무 때나 닿을 때의 평균 기다림 빨강²/(2·주기) (가운데 45초). 예전 30 m(25초)는 짐작이었다
+# 차도 가운데 선을 걸을 때의 비용 배수 (길의 급 0 보행로, 1 골목, 2 3차로급, 3 2차로급, 4 큰길).
+# OSM의 큰길은 가운데 선 하나라, 그 선을 따라 걸으면 "건넌다" 없이 반대편으로 넘어간다 (2026-12-03 숭실대입구 → 정문:
+# 상도로 가운데 선을 걸어 횡단보도 0개). 서울은 보도·횡단보도가 따로 그려진 곳이 많아 큰길 선을 비싸게 하면 그쪽을 쓴다.
+ROAD_COST = (1.0, 1.0, 1.0, 2.0, 3.0)
+# 차도의 보도 표시(build_walk_graph._side)마다 곱하는 비용. 0 모름, 1 보도 있음, 2 보도가 따로 그려짐, 3 보도 없음, 4 진입로.
+# 보도 있음(sidewalk=both 등)이면 그 큰길을 따라 걷는 게 맞으니 ROAD_COST를 빼고(1), 보도가 따로 그려졌으면 그 보도를 쓰게 2배,
+# 진입로·주차장 통로는 Valhalla의 driveway_factor(기본 5)처럼 피하게 했더니 2.5배에서도 시장·단지 안 통로를 두고 크게 돌아서
+# (2026-12-04 평가 #12 가락시장: OSRM 959 m, 우리 1,799 m) 살짝만(1.2배) 피한다.
+SIDE_COST = (1.0, 1.0, 2.0, 1.5, 1.2)
+# 횡단보도를 건널 때 길 고르기에 더하는 어림(평지 m): 1 표시만, 3 신호등
+
+_g = None
+_failed_at: float | None = None
+
+
+class Graph:
+    def __init__(self, z):
+        self.lat = z["lat"].astype(np.float64) / 1e6
+        self.lng = z["lng"].astype(np.float64) / 1e6
+        self.indptr = z["indptr"]
+        self.nbr = z["nbr"]
+        self.length = z["length"]
+        self.kind = z["kind"]
+        self.road = z["road"]
+        self.flag = z["node_flag"]
+        self.side = z["side"] if "side" in z.files else np.zeros(len(self.nbr), dtype=np.uint8)
+        # 양쪽 보도를 만든 도로망(build_walk_graph.add_sides): 큰길을 따라 걷는 건 보도라 큰길 비용을 빼고, 건넘은 선(15)으로 이미 있다
+        self.sided = bool("sided" in z.files and int(z["sided"][0]))
+        self.built = [str(x) for x in z["built"]]
+        slow = np.ones(256, dtype=np.float32)
+        for k, f in SLOW_FACTOR.items():
+            slow[int(k)] = f
+        road_cost = np.ones(256, dtype=np.float32)
+        road_cost[: len(ROAD_COST)] = ROAD_COST
+        self.flat = (self.length / slow[self.kind]).astype(np.float32)           # 평지로 친 거리 (시간 계산용)
+        side_cost = np.ones(256, dtype=np.float32)
+        side_cost[: len(SIDE_COST)] = SIDE_COST
+        road_f = 1.0 if self.sided else np.where(self.side == 1, 1.0, road_cost[self.road])
+        self.cost = (self.flat * road_f * side_cost[self.side]).astype(np.float32)   # 길 고르기용
+        # 칸마다 점 번호 (선이 이어진 점만)
+        has = np.diff(self.indptr) > 0
+        cells = (np.floor(self.lat / CELL_DEG).astype(np.int64) << 32) + np.floor(self.lng / CELL_DEG).astype(np.int64)
+        cells = np.where(has, cells, -1)
+        order = np.argsort(cells, kind="stable")
+        keys, starts = np.unique(cells[order], return_index=True)
+        ends = np.append(starts[1:], len(order))
+        self.cells = {int(k): order[s:e] for k, s, e in zip(keys, starts, ends) if k != -1}
+        self.m_lat = 111_320.0
+        self.m_lng = 111_320.0 * math.cos(math.radians(37.55))
+
+    def near(self, lat: float, lng: float) -> tuple[int, float] | None:
+        """가장 가까운 점과 거리(m)."""
+        cy, cx = math.floor(lat / CELL_DEG), math.floor(lng / CELL_DEG)
+        cand = [self.cells.get((y << 32) + x) for y in (cy - 1, cy, cy + 1) for x in (cx - 1, cx, cx + 1)]
+        cand = [c for c in cand if c is not None]
+        if not cand:
+            return None
+        idx = np.concatenate(cand)
+        d = np.hypot((self.lat[idx] - lat) * self.m_lat, (self.lng[idx] - lng) * self.m_lng)
+        k = int(np.argmin(d))
+        return int(idx[k]), float(d[k])
+
+    def snap(self, lat: float, lng: float, skip: set | None = None):
+        """가장 가까운 선 위의 자리: (거리 m, 점 u, 점 v, 선 번호 j(u→v), u에서 잰 비율 t). 없으면 None.
+        OSRM·Valhalla처럼 점이 아니라 선에 붙인다 (가까운 점이 멀어도 선은 가까울 수 있다).
+        skip: 붙이지 않을 점들 (본 도로망과 끊긴 작은 조각, _island)."""
+        cy, cx = math.floor(lat / CELL_DEG), math.floor(lng / CELL_DEG)
+        cand = [self.cells.get((y << 32) + x) for y in (cy - 1, cy, cy + 1) for x in (cx - 1, cx, cx + 1)]
+        cand = [c for c in cand if c is not None]
+        if not cand:
+            return None
+        us = np.concatenate(cand)
+        counts = self.indptr[us + 1] - self.indptr[us]
+        js = np.concatenate([np.arange(self.indptr[u], self.indptr[u + 1]) for u in us])
+        if len(js) == 0:
+            return None
+        u_of = np.repeat(us, counts)
+        keep = (self.kind[js] != 15) & (self.kind[js] != 16)   # 횡단보도·찻길 위에는 붙이지 않는다 (길 가운데서 출발하지 않게)
+        js, u_of = js[keep], u_of[keep]
+        if len(js) == 0:
+            return None
+        v_of = self.nbr[js]
+        ax, ay = self.lng[u_of] * self.m_lng, self.lat[u_of] * self.m_lat
+        bx, by = self.lng[v_of] * self.m_lng, self.lat[v_of] * self.m_lat
+        px, py = lng * self.m_lng, lat * self.m_lat
+        dx, dy = bx - ax, by - ay
+        seg2 = dx * dx + dy * dy
+        t = np.where(seg2 > 0, ((px - ax) * dx + (py - ay) * dy) / np.where(seg2 > 0, seg2, 1), 0.0).clip(0, 1)
+        d = np.hypot(ax + dx * t - px, ay + dy * t - py)
+        if skip:
+            out = np.fromiter(skip, dtype=u_of.dtype)
+            d = np.where(np.isin(u_of, out) | np.isin(v_of, out), np.inf, d)
+            if not np.isfinite(d).any():
+                return None
+        k = int(np.argmin(d))
+        return float(d[k]), int(u_of[k]), int(v_of[k]), int(js[k]), float(t[k])
+
+    def snap_many(self, lat: float, lng: float, within: float, most: int) -> list:
+        """within m 안의 선 위 자리들, 가까운 것부터 (선마다 하나, 양방향은 하나로). 모양은 snap과 같다."""
+        cy, cx = math.floor(lat / CELL_DEG), math.floor(lng / CELL_DEG)
+        cand = [self.cells.get((y << 32) + x) for y in (cy - 1, cy, cy + 1) for x in (cx - 1, cx, cx + 1)]
+        cand = [c for c in cand if c is not None]
+        if not cand:
+            return []
+        us = np.concatenate(cand)
+        counts = self.indptr[us + 1] - self.indptr[us]
+        js = np.concatenate([np.arange(self.indptr[u], self.indptr[u + 1]) for u in us])
+        if len(js) == 0:
+            return []
+        u_of = np.repeat(us, counts)
+        keep = (self.kind[js] != 15) & (self.kind[js] != 16)
+        js, u_of = js[keep], u_of[keep]
+        v_of = self.nbr[js]
+        ax, ay = self.lng[u_of] * self.m_lng, self.lat[u_of] * self.m_lat
+        bx, by = self.lng[v_of] * self.m_lng, self.lat[v_of] * self.m_lat
+        px, py = lng * self.m_lng, lat * self.m_lat
+        dx, dy = bx - ax, by - ay
+        seg2 = dx * dx + dy * dy
+        t = np.where(seg2 > 0, ((px - ax) * dx + (py - ay) * dy) / np.where(seg2 > 0, seg2, 1), 0.0).clip(0, 1)
+        d = np.hypot(ax + dx * t - px, ay + dy * t - py)
+        out, seen = [], set()
+        for k in np.argsort(d):
+            if d[k] > within or len(out) >= most:
+                break
+            key = (min(u_of[k], v_of[k]), max(u_of[k], v_of[k]))
+            if key not in seen:
+                seen.add(key)
+                out.append((float(d[k]), int(u_of[k]), int(v_of[k]), int(js[k]), float(t[k])))
+        return out
+
+    def island(self, u: int, cap: int = None) -> set | None:
+        """u가 든 조각의 점들. 점이 cap개를 넘으면(본 도로망) None. 선은 양쪽으로 다 있다(build_walk_graph)."""
+        cap = ISLAND_MAX if cap is None else cap
+        seen, stack = {u}, [u]
+        while stack:
+            x = stack.pop()
+            for j in range(int(self.indptr[x]), int(self.indptr[x + 1])):
+                y = int(self.nbr[j])
+                if y not in seen:
+                    seen.add(y)
+                    if len(seen) > cap:
+                        return None
+                    stack.append(y)
+        return seen
+
+    def straight(self, a: int, b: int) -> float:
+        return math.hypot((self.lat[a] - self.lat[b]) * self.m_lat, (self.lng[a] - self.lng[b]) * self.m_lng)
+
+
+def graph() -> Graph | None:
+    global _g, _failed_at
+    if _g is not None:
+        return _g
+    if _failed_at is not None and time.monotonic() - _failed_at < 300:
+        return None
+    path = os.getenv("WALK_GRAPH") or DEFAULT_GRAPH
+    try:
+        t0 = time.time()
+        with np.load(path) as z:
+            _g = Graph(z)
+        log.info("walk graph loaded nodes=%d sec=%.1f", len(_g.lat), time.time() - t0)
+    except (OSError, ValueError, KeyError) as e:
+        log.warning("walk graph unavailable error=%s", type(e).__name__)
+        _failed_at = time.monotonic()
+        return None
+    return _g
+
+
+WALK_MPS = 1.2              # 닿는 시각을 셀 때의 걷는 속도 (runornot.SPEEDS_MPS["walk"]와 같다)
+CROSS_WIDTH_M = {2: 12.0, 3: 18.0, 4: 25.0}   # 횡단보도 자료가 없을 때 길의 급마다 건너는 거리 어림
+PLAIN_CROSS = "16"          # 표시 없이 좁은 길을 건너는 선 (build_walk_graph.PLAIN_CROSS)
+MEDIAN_M = 20.0             # 횡단보도 사이를 이만큼 안에서 이어 건너면 한 번 건넌 것 (상·하행 사이 가운데, 회전 차로)
+SIDE_MIN_M = 3.0            # 큰길 가운데 선에서 이보다 떨어져야 어느 쪽인지 정한다
+MATCH_M = 40.0              # 끼워 넣을 실제 횡단보도는 큰길 구간에서 이 거리 안
+OVERSHOOT_MAX_M = 80.0      # 구간 끝을 지나 이보다 더 가야 하는 횡단보도는 쓰지 않는다
+
+
+def _route(g: Graph, s, t, depart: float | None = None, wait=None, limit: float | None = None):
+    """A*로 출발 → 도착의 (점 번호들, 비용). 못 찾으면 None.
+
+    s·t는 점 번호 하나이거나, 선에 붙인 자리처럼 여러 점에서 시작·끝날 때 [(점, 비용, 초), ...].
+    wait(lat, lng, path, at)가 있으면 횡단보도(종류 15) 선을 at(에포크 초)에 건너기 시작할 때 기다리는 초를 묻는다
+    (신호 시계). None이면 모르는 것이라 CROSS_WAIT_M 어림을 쓴다. 닿는 시각은 depart + 평지 거리 ÷ WALK_MPS + 기다림.
+    """
+    sources = [(s, 0.0, 0.0)] if isinstance(s, (int, np.integer)) else s
+    targets = {t: (0.0, 0.0)} if isinstance(t, (int, np.integer)) else {n: (c, sec) for n, c, sec in t}
+    lat, lng, mlat, mlng = g.lat, g.lng, g.m_lat, g.m_lng
+    tn = next(iter(targets))
+    tpts = [(float(lat[n]), float(lng[n])) for n in targets]   # 어림(h)은 가장 가까운 도착 끝점까지 (여럿이어도 넘치지 않게)
+    if limit is None:
+        limit = g.straight(sources[0][0], tn) * SEARCH_FACTOR + 500.0
+    indptr, nbr, cost, flat, kind, flag = g.indptr, g.nbr, g.cost, g.flat, g.kind, g.flag
+    END = -1
+    best: dict[int, float] = {}
+    prev: dict[int, int] = {}
+    inkind: dict[int, int] = {}   # 점에 들어온 선의 종류: 횡단보도가 여러 선으로 이어져도 기다림은 처음 한 번만
+    since: dict[int, float] = {}  # 마지막 횡단보도에서 걸은 거리: 상·하행 사이 가운데(MEDIAN_M 안)를 지나 또 건너면 같은 건넘
+    heap = []
+    for n, c0, s0 in sources:
+        if c0 < best.get(n, math.inf):
+            best[n] = c0
+            heapq.heappush(heap, (c0, c0, s0, n))
+    done = set()
+    while heap:
+        _, gc, sec, u = heapq.heappop(heap)
+        if u == END:
+            out = [prev[END]]
+            while out[-1] in prev:
+                out.append(prev[out[-1]])
+            return out[::-1], gc
+        if u in done:
+            continue
+        done.add(u)
+        if u in targets:   # 도착 선의 끝점: 선 위 자리까지 남은 만큼 더해 "도착"으로
+            c = gc + targets[u][0]
+            if c < best.get(END, math.inf):
+                best[END] = c
+                prev[END] = u
+                heapq.heappush(heap, (c, c, sec + targets[u][1], END))
+        for j in range(indptr[u], indptr[u + 1]):
+            v = int(nbr[j])
+            if v in done:
+                continue
+            c = gc + float(cost[j])
+            sv = sec + float(flat[j]) / WALK_MPS
+            first_zebra = kind[j] == 15 and inkind.get(u) != 15 and since.get(u, math.inf) > MEDIAN_M
+            if first_zebra or (kind[j] != 15 and flag[v] and not g.sided):
+                w = None
+                if wait is not None and depart is not None and first_zebra:
+                    path = ((float(lat[u]), float(lng[u])), (float(lat[v]), float(lng[v])))
+                    w = wait((path[0][0] + path[1][0]) / 2, (path[0][1] + path[1][1]) / 2, path, depart + sec)
+                if w is None:
+                    mark = int(flag[v]) | (1 if kind[j] == 15 else 0)
+                    if first_zebra and g.sided and g.road[j] >= 3:
+                        mark |= 2   # 만든 건너는 선: 2차로급 이상 큰길은 신호등이 있다고 본다
+                    extra = CROSS_WAIT_M.get(mark, 0.0)
+                    c += extra
+                    sv += extra / WALK_MPS
+                else:
+                    c += w * WALK_MPS
+                    sv += w
+            if c < best.get(v, math.inf):
+                h = min(math.hypot((lat[v] - a) * mlat, (lng[v] - b) * mlng) for a, b in tpts)
+                if c + h > limit * 1.5:
+                    continue
+                best[v] = c
+                prev[v] = u
+                inkind[v] = int(kind[j])
+                since[v] = 0.0 if kind[j] == 15 else since.get(u, math.inf) + float(g.length[j])
+                heapq.heappush(heap, (c + h, c, sv, v))
+    return None
+
+
+def _edge(g: Graph, u: int, v: int) -> int:
+    lo, hi = g.indptr[u], g.indptr[u + 1]
+    js = [j for j in range(lo, hi) if g.nbr[j] == v]
+    return min(js, key=lambda j: g.cost[j])
+
+
+# ---------------------------------------------------------------- 큰길을 건넌 곳 찾기
+class _Step:
+    __slots__ = ("p", "q", "kind", "m", "road")
+
+    def __init__(self, p, q, kind, m, road):
+        self.p, self.q, self.kind, self.m, self.road = p, q, kind, m, road
+
+
+def _xy(g: Graph, p) -> tuple[float, float]:
+    return p[0] * g.m_lng, p[1] * g.m_lat      # p = [경도, 위도] → 평면 m
+
+
+def _ll(g: Graph, x: float, y: float) -> list[float]:
+    return [round(x / g.m_lng, 7), round(y / g.m_lat, 7)]
+
+
+def _project(pts, x):
+    """평면 점들(선) 위에서 x에 가장 가까운 자리: (거리, 선 번호, 비율 t(끝 선분은 0~1 밖도), 선의 시작부터 잰 길이)."""
+    best = None
+    along = 0.0
+    last = len(pts) - 2
+    for k in range(last + 1):
+        (ax, ay), (bx, by) = pts[k], pts[k + 1]
+        dx, dy = bx - ax, by - ay
+        seg = math.hypot(dx, dy)
+        if seg == 0:
+            continue
+        t = ((x[0] - ax) * dx + (x[1] - ay) * dy) / seg ** 2
+        tc = min(1.0, max(0.0, t))
+        if k == 0 and t < 0:
+            tc = t
+        if k == last and t > 1:
+            tc = t
+        px, py = ax + dx * tc, ay + dy * tc
+        d = math.hypot(x[0] - px, x[1] - py)
+        if best is None or d < best[0]:
+            best = (d, k, tc, along + seg * tc)
+        along += seg
+    return best, along
+
+
+def _side(pts, x) -> int:
+    """큰길 선(pts)의 어느 쪽인가: 1 / -1, 선에 너무 가까우면 0."""
+    (d, k, _, _), _ = _project(pts, x)
+    (ax, ay), (bx, by) = pts[k], pts[k + 1]
+    cross = (bx - ax) * (x[1] - ay) - (by - ay) * (x[0] - ax)
+    if d < SIDE_MIN_M:
+        return 0
+    return 1 if cross > 0 else -1
+
+
+class _Spot:
+    """끼워 넣을 수 있는 횡단보도 자리. OSM 횡단보도 점이거나 횡단보도 자료 한 줄."""
+    __slots__ = ("lat", "lng", "length_m")
+
+    def __init__(self, lat, lng, length_m=0.0):
+        self.lat, self.lng, self.length_m = lat, lng, length_m
+
+
+def _crossing_spots(g: Graph, pts, infos) -> list:
+    """큰길 구간(pts, 평면 m) 둘레의 횡단보도 자리: OSM 횡단보도 점(highway=crossing) + 횡단보도 자료.
+    서울 횡단보도 자료는 1,057곳뿐이라(2026-12-03) OSM 점(약 2만 7천)을 같이 쓴다. 길이는 15 m 안의 자료 값."""
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    pad = MATCH_M + OVERSHOOT_MAX_M
+    lo_lat, hi_lat = (min(ys) - pad) / g.m_lat, (max(ys) + pad) / g.m_lat
+    lo_lng, hi_lng = (min(xs) - pad) / g.m_lng, (max(xs) + pad) / g.m_lng
+    infos = [c for c in (infos or ()) if lo_lat <= c.lat <= hi_lat and lo_lng <= c.lng <= hi_lng]
+    out = list(infos)
+    for cy in range(math.floor(lo_lat / CELL_DEG), math.floor(hi_lat / CELL_DEG) + 1):
+        for cx in range(math.floor(lo_lng / CELL_DEG), math.floor(hi_lng / CELL_DEG) + 1):
+            idx = g.cells.get((cy << 32) + cx)
+            if idx is None:
+                continue
+            for i in idx[(g.flag[idx] & 1) == 1]:
+                la, ln = float(g.lat[i]), float(g.lng[i])
+                if lo_lat <= la <= hi_lat and lo_lng <= ln <= hi_lng:
+                    near = [c.length_m for c in infos
+                            if math.hypot((c.lat - la) * g.m_lat, (c.lng - ln) * g.m_lng) <= 15 and c.length_m > 0]
+                    out.append(_Spot(la, ln, near[0] if near else 0.0))
+    return out
+
+
+TURN_DEG = 50.0      # 큰길 구간 안에서 이보다 꺾이면 다른 길(갈래)로 본다
+PARALLEL_DEG = 25.0  # 두 갈래가 이보다 덜 어긋나고
+PAIR_M = 45.0        # 이보다 가까우면 한 길이다 (상·하행이 따로 그려진 큰길, 또는 끊겼다 이어진 같은 길)
+GAP_M = 30.0         # 큰길 구간 사이에 낀 이보다 짧은 보행로·횡단보도는 한 구간으로 잇는다
+
+
+def _major(st) -> bool:
+    return st.road >= 2 and st.kind == "11"
+
+
+def _heading(a, b) -> float:
+    return math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
+
+
+def _angle(h1: float, h2: float) -> float:
+    """두 방향의 차이 (0~180도)."""
+    return abs((h1 - h2 + 180.0) % 360.0 - 180.0)
+
+
+def _roads(g: Graph, run: list) -> list:
+    """큰길 구간을 길마다 묶는다. 한 길 = [(갈래의 점들, 걸음 번호들, 방향 부호), ...].
+    갈래는 곧게 이어지는 큰길 선이고, 나란하고 가까운 갈래(상·하행 두 선)는 한 길로 묶되 거꾸로 가는 갈래는 방향 부호 -1."""
+    branches: list[list] = []   # [점들, 걸음 번호들, 방향(도)]
+    last = None
+    for idx, st in enumerate(run):
+        if not _major(st):
+            last = None
+            continue
+        p, q = _xy(g, st.p), _xy(g, st.q)
+        h = _heading(p, q) if st.m >= 2 else None
+        cur = branches[-1] if last == idx - 1 and branches else None
+        if cur is not None and (h is None or cur[2] is None or _angle(h, cur[2]) <= TURN_DEG):
+            cur[0].append(q)
+            cur[1].append(idx)
+            if cur[2] is None:
+                cur[2] = h
+        else:
+            branches.append([[p, q], [idx], h])
+        last = idx
+    roads: list[tuple[list, float | None]] = []   # (갈래들, 첫 갈래의 방향)
+    for pts, idxs, h in branches:
+        mid = pts[len(pts) // 2]
+        home = None
+        for road, h0 in roads:
+            if h is None or h0 is None or min(_angle(h, h0), 180 - _angle(h, h0)) > PARALLEL_DEG:
+                continue
+            if min(_project(b[0], mid)[0][0] for b in road) <= PAIR_M:
+                home = (road, h0)
+                break
+        if home is None:
+            roads.append(([(pts, idxs, 1)], h))
+        else:
+            home[0].append((pts, idxs, 1 if _angle(h, home[1]) <= 90 else -1))
+    return [road for road, _ in roads]
+
+
+def _road_side(road, x) -> int:
+    """길(갈래들)의 어느 쪽인가: 가장 가까운 갈래로 재고 그 갈래의 방향 부호를 곱한다. 너무 가까우면 0."""
+    best = min(road, key=lambda b: _project(b[0], x)[0][0])
+    return _side(best[0], x) * best[2]
+
+
+def _crosses_road(g: Graph, road, st) -> bool:
+    """횡단보도 걸음(st)이 이 길을 건너는가: 길과 거의 수직이고(45도 넘게 어긋나고) 길에서 MATCH_M 안."""
+    p, q = _xy(g, st.p), _xy(g, st.q)
+    if math.hypot(q[0] - p[0], q[1] - p[1]) < 1:
+        return False
+    mid = ((p[0] + q[0]) / 2, (p[1] + q[1]) / 2)
+    pts, _, _ = min(road, key=lambda b: _project(b[0], mid)[0][0])
+    (d, k, _, _), _ = _project(pts, mid)
+    if d > MATCH_M:
+        return False
+    a = _angle(_heading(p, q), _heading(pts[k], pts[k + 1]))
+    return 45.0 < a < 135.0
+
+
+def _infer_crossings(g: Graph, steps: list, infos) -> list:
+    """큰길(3차로급 이상) 가운데 선으로 걸은 구간에서, 들어온 쪽과 나간 쪽이 다른 길마다 그 길을 건넌 것이다.
+    가장 가까운 실제 횡단보도(infos: crosswalks.CrosswalkInfo + OSM 횡단보도 점)에서 건너는 횡단보도 선(15)을 끼워 넣는다.
+    횡단보도가 구간 밖이면 거기까지 갔다 오는 거리를 더한다. 구간 40 m 안에 횡단보도가 없으면 그 길의 끝에서 건넌다.
+
+    상·하행이 따로 그려진 큰길(두 선)은 한 길로 묶어서 본다. 한 선을 따라가다 가운데를 넘어 다른 선으로 거꾸로 가도,
+    들어온 쪽과 나간 쪽을 같은 방향 기준으로 잰다. 건너는 거리에는 두 선 사이 거리를 더한다.
+    구간에 꺾인 큰길(교차로에서 다른 큰길로 돈 것)이 있으면 길마다 따로 본다.
+    이미 그 길을 건너는 횡단보도(종류 15)를 지났으면 끼워 넣지 않는다."""
+    out, i, n = [], 0, len(steps)
+    while i < n:
+        if not _major(steps[i]) or i == 0 or i == n - 1:
+            out.append(steps[i])
+            i += 1
+            continue
+        a = b = i
+        j = i + 1
+        while j < n - 1:
+            if _major(steps[j]):
+                b = j
+                j += 1
+                continue
+            k, gap = j, 0.0
+            while k < n - 1 and not _major(steps[k]) and gap + steps[k].m <= GAP_M:
+                gap += steps[k].m
+                k += 1
+            if k > j and k < n - 1 and _major(steps[k]):
+                j = k
+                continue
+            break
+        i = b + 1
+        out.extend(_cross_run(g, steps[a - 1], steps[a:b + 1], steps[b + 1], infos))
+    return out
+
+
+def _cross_run(g: Graph, before, run: list, after, infos) -> list:
+    entry, exit_ = _xy(g, before.p), _xy(g, after.q)
+    zebras = [st for st in [before, *run, after] if st.kind == FACILITY_CROSSWALK]
+    plan: dict[int, list] = {}   # 걸음 번호 -> [(비율, 갔다 오는 거리, 건너는 거리, 가운데, 두 끝), ...]
+    for road in _roads(g, run):
+        sp, sq = _road_side(road, entry), _road_side(road, exit_)
+        if sp == 0 or sq == 0 or sp == sq or any(_crosses_road(g, road, z) for z in zebras):
+            continue
+        level = max(run[x].road for _, idxs, _ in road for x in idxs)
+        every = [p for pts, _, _ in road for p in pts]
+        pick = None
+        for info in _crossing_spots(g, every, infos):
+            x = (info.lng * g.m_lng, info.lat * g.m_lat)
+            for pts, idxs, sign in road:
+                (d, k, t, s_along), total = _project(pts, x)
+                over = max(0.0, -s_along, s_along - total)
+                if d <= MATCH_M and over <= OVERSHOOT_MAX_M and (pick is None or (over, d) < pick[0]):
+                    pick = ((over, d), pts, idxs, sign, k, min(1.0, max(0.0, t)), info)
+        if pick is None:
+            pts, idxs, sign = road[-1]
+            over, k, t, info = 0.0, len(idxs) - 1, 1.0, None
+        else:
+            (over, _), pts, idxs, sign, k, t, info = pick
+        (ax, ay), (bx, by) = pts[k], pts[k + 1]
+        cx, cy = ax + (bx - ax) * t, ay + (by - ay) * t
+        apart = 0.0
+        if info is None or info.length_m <= 0:
+            others = [b for b in road if b[0] is not pts]
+            apart = min((_project(b[0], (cx, cy))[0][0] for b in others), default=0.0)
+            apart = apart if apart <= PAIR_M else 0.0
+        width = info.length_m if info is not None and info.length_m > 0 else CROSS_WIDTH_M.get(level, 15.0) + apart
+        seg = math.hypot(bx - ax, by - ay) or 1.0
+        nx, ny = -(by - ay) / seg, (bx - ax) / seg        # 이 갈래의 왼쪽(side 1) 방향
+        s = sp * sign                                     # 들어온 쪽을 이 갈래 기준으로
+        ends = [_ll(g, cx + nx * s * width / 2, cy + ny * s * width / 2),
+                _ll(g, cx - nx * s * width / 2, cy - ny * s * width / 2)]
+        plan.setdefault(idxs[k], []).append((t, over, width, _ll(g, cx, cy), ends))
+    out = []
+    for idx, part in enumerate(run):
+        if idx not in plan:
+            out.append(part)
+            continue
+        cur, prev_t = part.p, 0.0
+        for t, over, width, c, ends in sorted(plan[idx], key=lambda e: e[0]):
+            out.append(_Step(cur, c, part.kind, part.m * (t - prev_t) + 2 * over, part.road))   # 밖이면 갔다 오는 거리
+            out.append(_Step(ends[0], ends[1], FACILITY_CROSSWALK, width, 0))
+            cur, prev_t = c, t
+        out.append(_Step(cur, part.q, part.kind, part.m * (1 - prev_t), part.road))
+    return out
+
+
+def _join_crossings(steps: list) -> list:
+    """횡단보도 선 사이가 MEDIAN_M 안의 보도뿐이면 (상·하행 사이 가운데·회전 차로 섬) 한 횡단보도로 묶는다.
+    길이는 건너는 선과 그 사이를 모두 더한 것이다. TMAP처럼 큰 교차로를 건너는 긴 횡단보도 하나가 된다.
+    사이의 보도도 종류만 횡단보도로 바꿔 두면 답을 만들 때 이어진 같은 종류끼리 한 선으로 합쳐진다 (모양은 그대로)."""
+    out: list = []
+    i, n = 0, len(steps)
+    while i < n:
+        st = steps[i]
+        if st.kind != FACILITY_CROSSWALK:
+            out.append(st)
+            i += 1
+            continue
+        group, j = [st], i + 1
+        while j < n:
+            k, gap = j, 0.0
+            while k < n and steps[k].kind != FACILITY_CROSSWALK and gap + steps[k].m <= MEDIAN_M:
+                gap += steps[k].m
+                k += 1
+            if k < n and steps[k].kind == FACILITY_CROSSWALK:
+                group.extend(steps[j:k + 1])
+                j = k + 1
+            else:
+                break
+        for x in group:   # 사이의 보도도 횡단보도로 쳐서 모양은 그대로 두고 한 선으로 이어지게 한다
+            out.append(_Step(x.p, x.q, FACILITY_CROSSWALK, x.m, 0))
+        i = j
+    return out
+
+
+def _off_islands(g: Graph, start, end, a, b):
+    """출발·도착 자리 a·b가 끊긴 작은 조각에 붙었으면 그 조각을 빼고 다시 붙인다. 둘이 같은 조각이면 그대로(그 안에서 간다)."""
+    def resnap(p, sn):
+        skip: set = set()
+        for _ in range(SNAP_TRIES):
+            isl = g.island(sn[1])
+            if isl is None:
+                return sn
+            skip |= isl
+            nxt = g.snap(*p, skip=skip)
+            if nxt is None:
+                return sn
+            sn = nxt
+        return sn
+
+    isl_a = g.island(a[1])
+    if isl_a is not None and b[1] in isl_a:
+        return a, b
+    return (resnap(start, a) if isl_a is not None else a), resnap(end, b)
+
+
+def walk(start: tuple[float, float], end: tuple[float, float], depart: float | None = None, wait=None,
+         crosswalks=None) -> dict | None:
+    """start → end의 걷는 길을 TMAP 응답 모양으로. 도로망이 없거나 길을 못 찾으면 None.
+
+    depart·wait: 출발 시각(에포크 초)과 횡단보도 기다림을 묻는 함수 (_route). 주면 신호에 따라 길을 고른다.
+    crosswalks: 둘레의 횡단보도 자료 (crosswalks.CrosswalkInfo 목록). 큰길을 건넌 곳에 실제 횡단보도를 끼워 넣는다.
+    """
+    g = graph()
+    if g is None:
+        return None
+    a, b = g.snap(*start), g.snap(*end)
+    if a is not None and b is not None:
+        a, b = _off_islands(g, start, end, a, b)
+    if a is None or b is None or a[0] > SNAP_MAX_M or b[0] > SNAP_MAX_M:
+        return None
+    pt = lambda i: [round(float(g.lng[i]), 7), round(float(g.lat[i]), 7)]  # noqa: E731
+
+    def on_edge(sn):   # 선 위의 자리 [경도, 위도]
+        _, u, v, _, t = sn
+        return [round(float(g.lng[u] + (g.lng[v] - g.lng[u]) * t), 7),
+                round(float(g.lat[u] + (g.lat[v] - g.lat[u]) * t), 7)]
+
+    def piece(p, q, j, frac):   # 선 j의 일부(frac)
+        return _Step(p, q, str(int(g.kind[j])), float(g.length[j]) * frac, int(g.road[j]))
+
+    # 출발·도착 후보: 가장 가까운 선(a·b)과 거의 같은 거리(+CAND_SLACK_M)의 다른 선들 (Valhalla처럼 여러 자리에서 시작·끝).
+    # 길 한가운데(횡단보도 가운데 같은 곳)에서는 가장 가까운 선 하나가 먼 쪽 보도일 수 있다 (2026-12-04 평가 #1: 240 m 돌아감)
+    def cands(p, sn):
+        out = [sn]
+        for c in g.snap_many(*p, sn[0] + CAND_SLACK_M, CAND_MAX):
+            if {c[1], c[2]} != {sn[1], sn[2]}:
+                out.append(c)
+        return out
+
+    ca, cb = cands(start, a), cands(end, b)
+
+    def ends(cs):
+        """후보들의 끝점마다 (비용, 초, 후보, 그 점이 u인가) 가장 싼 것."""
+        best: dict[int, tuple] = {}
+        for c in cs:
+            d, u, v, j, t = c
+            for n, frac, at_u in ((u, t, True), (v, 1 - t, False)):
+                cost = d + float(g.cost[j]) * frac
+                if n not in best or cost < best[n][0]:
+                    best[n] = (cost, (d + float(g.flat[j]) * frac) / WALK_MPS, c, at_u)
+        return best
+
+    src, dst = ends(ca), ends(cb)
+    direct = None   # 같은 선 위의 출발·도착: 그 선을 따라 곧장
+    for c1 in ca:
+        for c2 in cb:
+            if {c1[1], c1[2]} == {c2[1], c2[2]}:
+                t2 = c2[4] if c2[1] == c1[1] else 1 - c2[4]
+                cost = c1[0] + c2[0] + float(g.cost[c1[3]]) * abs(t2 - c1[4])
+                if direct is None or cost < direct[0]:
+                    direct = (cost, c1, c2, t2)
+    limit = math.hypot((start[0] - end[0]) * g.m_lat, (start[1] - end[1]) * g.m_lng) * SEARCH_FACTOR + 500.0
+    found = _route(g, [(n, c, sec) for n, (c, sec, _, _) in src.items()],
+                   [(n, c, sec) for n, (c, sec, _, _) in dst.items()], depart, wait, limit)
+    steps = []
+    if direct is not None and (found is None or found[1] >= direct[0]):
+        _, c1, c2, t2 = direct
+        a, b = c1, c2
+        pa, pb = on_edge(a), on_edge(b)
+        if a[0] > 1:   # 내 위치에서 길까지 곧게
+            steps.append(_Step([start[1], start[0]], pa, "11", a[0], 0))
+        steps.append(piece(pa, pb, c1[3], abs(t2 - c1[4])))
+    elif found is None:
+        return None
+    else:
+        nodes = found[0]
+        first, last = nodes[0], nodes[-1]
+        _, _, a, first_is_u = src[first]
+        _, _, b, last_is_u = dst[last]
+        pa, pb = on_edge(a), on_edge(b)
+        if a[0] > 1:
+            steps.append(_Step([start[1], start[0]], pa, "11", a[0], 0))
+        ja, ta = a[3], a[4]
+        steps.append(piece(pa, pt(first), ja, ta if first_is_u else 1 - ta))
+        for u, v in zip(nodes, nodes[1:]):
+            j = _edge(g, u, v)
+            steps.append(_Step(pt(u), pt(v), str(int(g.kind[j])), float(g.length[j]), int(g.road[j])))
+        jb, tb = b[3], b[4]
+        steps.append(piece(pt(last), pb, jb, tb if last_is_u else 1 - tb))
+    steps = [st for st in steps if st.m > 0.05]
+    if b[0] > 1:
+        steps.append(_Step(pb, [end[1], end[0]], "11", b[0], 0))
+    if not g.sided:
+        steps = _infer_crossings(g, steps, crosswalks)
+    else:
+        for st in steps:   # 표시 없이 좁은 길을 건너는 선(build_walk_graph.PLAIN_CROSS)은 그냥 걷는 길로 답한다
+            if st.kind == PLAIN_CROSS:
+                st.kind = "11"
+        steps = _join_crossings(steps)
+    # 같은 종류가 이어지는 것끼리 한 선으로
+    pieces: list[list] = []
+    for st in steps:
+        if pieces and pieces[-1][0] == st.kind and pieces[-1][1][-1] == st.p:
+            pieces[-1][1].append(st.q)
+            pieces[-1][2] += st.m
+        else:
+            pieces.append([st.kind, [st.p, st.q], st.m])
+    if not pieces:
+        pieces.append(["11", [[start[1], start[0]], [end[1], end[0]]], 0.0])
+    total = sum(m for *_, m in pieces)
+    features = [{"type": "Feature", "geometry": {"type": "LineString", "coordinates": coords},
+                 "properties": {"index": i, "distance": round(m, 1), "facilityType": kind, "source": "osm"}}
+                for i, (kind, coords, m) in enumerate(pieces)]
+    return {"type": "FeatureCollection", "features": features,
+            "properties": {"totalDistance": round(total, 1), "source": "osm", "graph": g.built}}
+
+
+def crossings(data: dict) -> int:
+    """테스트·비교용: 답에 든 횡단보도 선의 수."""
+    return sum(1 for f in data.get("features", []) if f["properties"].get("facilityType") == FACILITY_CROSSWALK)

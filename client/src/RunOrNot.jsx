@@ -5,6 +5,8 @@
 // 예전에는 이 파일에 "노선 하나의 정류소를 골라 출발"하는 카드가 있었다. 목적지 경로로 바뀌면서
 // 정류소는 경로가 정하므로 그 카드는 뺐다. 답을 보여 주는 모양은 그대로다.
 
+import { mySpeeds } from "./mypace.js";
+
 // 서버가 주는 답의 이름 → 카드의 색(runornot.css)과 그림
 // 그림은 한눈에 알아보게 하려는 것이고, 뜻은 글자에 있다. (그림은 기기마다 모양이 조금 다르다)
 export const LOOK = {
@@ -23,7 +25,8 @@ const WARN_ACCURACY_M = 50;
 
 // 답: 큰 한마디("뛰세요")와 그 아래의 한 줄("버스 3분 뒤 | 다음 버스 9분 뒤").
 // 둘 다 서버가 만든 말이다. 소리로 읽는 말과 같은 말이 화면에 나온다.
-export function Answer({ result }) {
+// goTo: 큰 한마디 옆에 작게 적는, 지금 걸어갈 곳("숭실대입구역", "숭실대입구 정류장"). 없으면 적지 않는다.
+export function Answer({ result, goTo = null }) {
   const a = result.answer;
   const look = LOOK[a.answer] ?? LOOK.unknown;
   return (
@@ -33,9 +36,13 @@ export function Answer({ result }) {
         <span className="ron-icon" aria-hidden="true">
           {a.answer === "miss" && a.mode === "subway" ? "🚇" : look.icon}
         </span>
-        {a.headline ?? a.message /* 예전 서버는 headline을 주지 않는다 */}
+        <span className="ron-say">{a.headline ?? a.message /* 예전 서버는 headline을 주지 않는다 */}</span>
+        {goTo && a.answer !== "far" && <span className="ron-goto">→ {goTo}</span>}
       </p>
-      {a.detail?.length > 0 && <p className="ron-rest">{a.detail.join(" | ")}</p>}
+      {/* 신호를 맞춰 고른 길(서버 runornot_api.greener)이면 덧붙인다. 지도의 걷는 길이 TMAP 길과 다를 수 있어서 */}
+      {(a.detail?.length > 0 || a.greenRoute) && (
+        <p className="ron-rest">{[...(a.detail ?? []), ...(a.greenRoute ? ["🟢 신호 맞춘 길"] : [])].join(" | ")}</p>
+      )}
       {/* 위치가 많이 틀리면 답도 틀린다. 이것만은 접어 두지 않는다. 정류소가 아주 멀 때는 뜻이 없으니 뺀다. */}
       {a.answer !== "far" && result.position.accuracy > WARN_ACCURACY_M && (
         <p className="ron-caution">내 위치가 정확하지 않아요 (약 {Math.round(result.position.accuracy)} m 오차)</p>
@@ -58,6 +65,14 @@ export function Facts({ result }) {
   const scale = Math.max(bus ?? 0, a.mySec.walk, a.mySec.run, a.mySec.sprint) * 1.08 || 1;
   const ratio = (s) => Math.min(1, Math.max(0, s) / scale);
   const pct = (s) => `${ratio(s) * 100}%`;
+  // 막대마다 쓴 속도: 걸어 다니며 잰 내 속도(mypace.js), 아직 덜 쟀으면 기준 속도 (서버 runornot.SPEEDS_MPS와 같다)
+  const my = mySpeeds();
+  const mine = { walk: my.walk != null, run: my.run != null, sprint: my.run != null };
+  const speeds = {
+    walk: my.walk ?? BASE_MPS.walk,
+    run: my.run ?? BASE_MPS.run,
+    sprint: my.run != null ? Math.max(BASE_MPS.sprint, my.run * 1.25) : BASE_MPS.sprint,
+  };
   const paces = [
     ["walk", "걷기"],
     ["run", "뛰기"],
@@ -68,19 +83,25 @@ export function Facts({ result }) {
       <p className="facts-stop">
         {a.stop?.name}
         {a.exit?.ref && ` ${a.exit.ref}번 출구`}까지 <b>{a.walkM} m</b>
-        {exitSec > 0 && <span className="facts-exit"> · <b className="facts-exit-key">건물 나오는 시간</b> {exitSec}초 포함</span>}
-        {a.mode === "subway" && <span className="facts-exit"> · 승강장까지 (역 안 시간 포함)</span>}
+        {exitSec > 0 && (
+          <span className="facts-exit facts-exit-pill">
+            <span aria-hidden="true">🏢</span> 건물 나오는 시간 <b>{exitSec}초</b>
+          </span>
+        )}
       </p>
       <div className="facts-bars">
         {bus != null && (
           // 막대 칸은 이름 칸(44px)과 간격(8px) 뒤에서 시작해 시간 칸(62px)과 간격 앞에서 끝난다. 그 안에서 버스 시간의 자리
-          <div className="facts-bus" style={{ left: `calc(52px + (100% - 122px) * ${ratio(bus)})` }}>
+          <div className="facts-bus" style={{ left: `calc(64px + (100% - 134px) * ${ratio(bus)})` }}>
             <span>{a.mode === "subway" ? "열차" : "버스"} {sec(bus)}</span>
           </div>
         )}
         {paces.map(([key, label]) => (
           <div key={key} className={`facts-row${key === pace ? " on" : ""}`}>
-            <span className="facts-label">{label}</span>
+            <span className="facts-label" title={mine[key] ? "걸어 다니며 잰 내 속도" : "기준 속도 (아직 덜 쟀어요)"}>
+              {label}
+              <span className="facts-speed">{speeds[key].toFixed(1)} m/s</span>
+            </span>
             <span className="facts-track">
               <span className="facts-fill" style={{ width: pct(a.mySec[key]) }} />
             </span>
@@ -91,6 +112,10 @@ export function Facts({ result }) {
     </div>
   );
 }
+
+// 기준 속도(m/s). 서버 runornot.SPEEDS_MPS와 같다. 전속력은 내 뛰기의 1.25배 이상(runornot.MY_SPRINT_OVER_RUN)
+const BASE_MPS = { walk: 1.2, run: 2.2, sprint: 3.5 };
+
 
 // 초를 "2분 10초"처럼 쓴다.
 function sec(value) {
