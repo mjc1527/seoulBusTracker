@@ -468,6 +468,7 @@ export default function MapView({
   const overlayLayerRef = useRef(null); // 덧그린 길(버스가 정류소까지 오는 길)을 담는 묶음
   const walkLayerRef = useRef(null); // 걸어갈 길의 회색 선들
   const walkTrimRef = useRef(null); // 첫 회색 선을 걸어온 만큼 지우기: { line(그 선), path(받은 길), atM(지나온 거리) }
+  const routeTrimRef = useRef([]); // 고른 경로의 노선 선들: [{ i(구간), line, path, atM }]. 지나온 구간은 지우고 탄 구간은 지나온 만큼 자른다
   const marksLayerRef = useRef(null); // 가는 길목의 횡단보도·신호등 아이콘과 건물 아이콘을 담는 묶음
   const lastFitRef = useRef(null); // 마지막으로 경로에 맞춘 점들. 카드를 접고 펼 때 다시 맞춘다
   const fitKeyRef = useRef(""); // 마지막으로 맞춘 경로(목적지 + 구간마다 노선·탈 곳·내릴 곳). 같으면 다시 맞추지 않는다
@@ -747,6 +748,13 @@ export default function MapView({
     const layer = L.layerGroup().addTo(map);
     tripLayerRef.current = layer;
     let cancelled = false;
+    routeTrimRef.current = [];
+    // 노선 선을 기억해 두고, 지금 구간·내 위치에 맞게 바로 자른다
+    const keep = (i, line, path) => {
+      const r = { i, line, path, atM: 0 };
+      routeTrimRef.current.push(r);
+      trimRoute(r, myPositionRef.current, trip);
+    };
 
     const points = [[trip.dest.lat, trip.dest.lng]];
     const me = myPositionRef.current;
@@ -777,7 +785,7 @@ export default function MapView({
       if (subwayLeg) {
         // 지하철: 서버가 준 지나는 역들의 좌표를 이어 그린다 (노선 색)
         const line = (leg.path?.length ?? 0) >= 2 ? leg.path : [board, alight];
-        L.polyline(line, { color, weight: 6, opacity: 0.85, interactive: false }).addTo(layer);
+        keep(i, L.polyline(line, { color, weight: 6, opacity: 0.85, interactive: false }).addTo(layer), line);
         for (const p of line.slice(1, -1)) {
           L.circleMarker(p, { radius: 3, color: "#fff", weight: 1.5, fillColor: color, fillOpacity: 1, interactive: false }).addTo(layer);
         }
@@ -791,7 +799,7 @@ export default function MapView({
           const part = slicePath(path, board, alight);
           if (!part) return; // 경로에서 두 정류소를 찾지 못했다. 점선을 그대로 둔다
           guess.remove();
-          L.polyline(part, { color, weight: 6, opacity: 0.8, interactive: false }).addTo(layer);
+          keep(i, L.polyline(part, { color, weight: 6, opacity: 0.8, interactive: false }).addTo(layer), part);
         })
         .catch(() => {}); // 경로를 못 받으면 점선을 그대로 둔다
     });
@@ -929,8 +937,24 @@ export default function MapView({
   }
   useEffect(() => {
     trimWalked(myPosition);
+    for (const r of routeTrimRef.current) trimRoute(r, myPosition, trip);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [myPosition]);
+
+  // 노선 선 하나를 지금에 맞춘다: 이미 지나온 구간이면 지우고, 타고 있는 구간이면 지나온 만큼 잘라 낸다 (walkTrim.js, 걷는 길과 같은 방식).
+  // 타기 전에는 자르지 않는다 (정류소로 걸어가는 길이 노선과 나란하면 선이 먹힌다)
+  function trimRoute(r, me, t) {
+    if (t?.legAt == null) return;
+    if (r.i < t.legAt) {
+      r.line.setLatLngs([]);
+      return;
+    }
+    if (r.i !== t.legAt || !t.onBus) return;
+    const cut = trimWalk(r.path, me, r.atM);
+    if (!cut) return;
+    r.atM = cut.atM;
+    r.line.setLatLngs(cut.path);
+  }
 
   // 휴대폰에서 카드를 끝까지 내려 접으면 내 위치로 확대하고(지금 어디 있는지가 가장 궁금할 때다),
   // 다시 펴면 경로 전체를 카드가 가리지 않는 자리에 맞춘다

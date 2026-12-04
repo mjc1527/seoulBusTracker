@@ -380,12 +380,16 @@ export default function TripCard({ onPosition, onTripChange }) {
       mapRouteIds,
       paused,
       active: ride != null,
+      // 지금 몇 번째 구간인가, 그 구간의 차에 타 있는가. 지도가 지나온 구간의 노선 선을 지우고, 탄 구간은 지나온 만큼 자른다 (2026-12-04 사용자)
+      legAt: ride?.legIndex ?? null,
+      onBus: Boolean(riding || ride?.done),
       showAll: showMore, // 자세히 보기를 펼치면 지도에 숨겨 둔 버스도 보여 준다
       cardFolded: mini && ride != null, // 카드를 접었는가. 접고 펼 때 지도를 카드가 가리지 않는 곳에 다시 맞춘다
     });
     // onTripChange는 App이 매번 새로 만드는 함수라 넣지 않는다. 값이 바뀔 때만 알린다.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dest, plan, chosen, guide, targetVehId, backupKey, missedKey, overlayKey, mapRoutesKey, paused, ride != null, showMore,
+      ride?.legIndex, riding, ride?.done,
       marksKey, linesKey, building, mini]);
 
   useEffect(() => () => stopMeasureRef.current(), []);
