@@ -61,6 +61,7 @@ REFRESH_SEC = 600.0         # 배운 결과를 저장소에서 다시 읽는 간
 LEARN_EVERY_SEC = 3600.0    # 요청 안에서 배우는 간격
 LEARN_BATCH = 30            # 한 번에 다시 맞추는 번호 수
 MIN_LEN_M, MAX_LEN_M = 4.0, 80.0   # 받는 횡단보도 길이의 범위
+PRIOR_NEIGHBOR_M = 300.0    # 처음 짐작으로 주기를 빌릴 C-ITS 거리 (Fable: 150 m 안 95%, 150~300 m 91%, 300~600 m 66%)
 PER_SLOT = 40               # 배울 때 칸(요일 종류 × 시간대)마다 쓰는 최근 start·pass 수 (붐비는 칸이 다른 칸을 밀어내지 않게)
 SIG_SLACK_SEC = 600         # 기록의 시각은 그 번호의 서명을 만든 때보다 이만큼까지 앞서도 된다
                             # (안내 중 30초마다 길을 다시 구하면 서명도 새로 나온다. 기록은 보내기 몇십 초 전의 순간이다)
@@ -317,7 +318,8 @@ def fit_rows(rows_by_key: dict[str, list[dict]], now: float | None = None,
     def prior(key, at):
         # 곁(150 m) C-ITS 교차로의 주기가 먼저, 없으면 버스 위치로 어림한 주기 (build_bus_cycles.py — 곁 C-ITS가 있으면
         # 버스를 섞는 것이 오히려 나빴다: Fable 검토 95% → 85%)
-        c = neighbor_cycle(tuple(where[key][:2]), at, intersections, schedules) if intersections else None
+        c = (neighbor_cycle(tuple(where[key][:2]), at, intersections, schedules, max_m=PRIOR_NEIGHBOR_M)
+             if intersections else None)
         return c if c is not None else bus_cycle(key, at)
     fits = fit_walks(walks, prior=prior, reaction=reaction, sigma=sigma, per_slot=PER_SLOT,
                      hint=lambda key, at: bus_green_hint(key, at) if prior(key, at) == bus_cycle(key, at) else None)

@@ -118,7 +118,7 @@ def _put_starts(r, key, phase, cycle, days, hour=8.0):
 def _neighbor(monkeypatch, cycle=140.0):
     monkeypatch.setattr(cl, "_neighbor_data", lambda: ({"x": (37.5, 127.0)}, {}))
     import build_signal_taps
-    monkeypatch.setattr(build_signal_taps, "neighbor_cycle", lambda *a: cycle)
+    monkeypatch.setattr(build_signal_taps, "neighbor_cycle", lambda *a, **k: cycle)
 
 
 def test_learns_from_four_walks_on_different_days_and_uses_only_its_own_number(monkeypatch):

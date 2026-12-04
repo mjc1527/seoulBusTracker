@@ -47,13 +47,13 @@ def signal_crosswalks(path: str) -> list[tuple[str, float, float, float]]:
     return out
 
 
-def neighbor_cycle(where, at: float, intersections, schedules) -> float | None:
+def neighbor_cycle(where, at: float, intersections, schedules, max_m: float = NEIGHBOR_M) -> float | None:
     """150 m 안 C-ITS 교차로 가운데 가까운 순으로, 그 시각에 지난 날 기록 시간표가 있는 곳의 주기."""
     midnight = kst_midnight(at)
     schedule = schedules.get(day_type(midnight), {})
     second = at - midnight
     for _, itst in sorted((far_m(where, pos), itst) for itst, pos in intersections.items()
-                          if far_m(where, pos) <= NEIGHBOR_M):
+                          if far_m(where, pos) <= max_m):
         for key, segs in schedule.items():
             if key.split("|")[0] == itst:
                 seg = next((s for s in segs if s["begin"] <= second < s["finish"]), None)
