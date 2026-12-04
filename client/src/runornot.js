@@ -56,7 +56,8 @@ export function canLocate() {
 }
 
 function toPosition(p) {
-  return { lat: p.coords.latitude, lng: p.coords.longitude, accuracy: p.coords.accuracy };
+  // at: 그 위치를 잰 시각(밀리초). 걸으며 건넌 순간을 잡을 때 쓴다 (crossingWatch.js)
+  return { lat: p.coords.latitude, lng: p.coords.longitude, accuracy: p.coords.accuracy, at: p.timestamp };
 }
 
 // 내 위치를 한 번 받는다. { lat, lng, accuracy(오차, m) }

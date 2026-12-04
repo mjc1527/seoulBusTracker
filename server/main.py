@@ -765,3 +765,9 @@ app.include_router(subway_router, dependencies=[Depends(rate_limit)])
 from usage_log import router as usage_router  # noqa: E402
 
 app.include_router(usage_router, dependencies=[Depends(rate_limit)])
+
+# ---------------------------------------------------------------- 걸으며 잡은 횡단보도 기록 (3단계, 2026-12-04)
+# 주소(POST /api/crossings, POST /api/crossings/learn)와 배우기는 crossing_log.py에 있다. 저장소는 같은 Upstash Redis.
+from crossing_log import router as crossing_router  # noqa: E402
+
+app.include_router(crossing_router, dependencies=[Depends(rate_limit)])

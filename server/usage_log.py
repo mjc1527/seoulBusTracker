@@ -79,6 +79,33 @@ def _sign_key() -> bytes | None:
     return hashlib.sha256(b"run-or-not ticket\0" + store[1].encode()).digest() if store else None
 
 
+def sign_crossing(key: str, now: float | None = None) -> str | None:
+    """길 답에 실어 보내는 횡단보도 번호의 서명 "<만든 시각>.<서명>". 걸으며 잡은 기록(crossing_log)은 이 서명이 맞는
+    번호만 받는다 — 서버가 실제로 길 안내에 넣어 준 횡단보도만. 저장소가 없으면 None."""
+    sk = _sign_key()
+    if sk is None or not key:
+        return None
+    made = int(time.time() if now is None else now)
+    return f"{made}.{hmac.new(sk, f'cw|{key}|{made}'.encode(), hashlib.sha256).hexdigest()[:20]}"
+
+
+def read_crossing_sig(key: str, sig: str | None, now: float | None = None) -> float | None:
+    """서명이 맞고 TICKET_SEC 안에 만든 것이면 만든 시각, 아니면 None."""
+    sk = _sign_key()
+    if sk is None or not sig or "." not in sig:
+        return None
+    made_text, mac = sig.split(".", 1)
+    try:
+        made = int(made_text)
+    except ValueError:
+        return None
+    want = hmac.new(sk, f"cw|{key}|{made}".encode(), hashlib.sha256).hexdigest()[:20]
+    now = time.time() if now is None else now
+    if not hmac.compare_digest(want, mac) or not (now - TICKET_SEC <= made <= now + 60):
+        return None
+    return float(made)
+
+
 def _b64(b: bytes) -> str:
     return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 

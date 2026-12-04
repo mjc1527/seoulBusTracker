@@ -46,3 +46,15 @@ def test_green_walk_skips_osm_and_missing(monkeypatch):
     assert asyncio.run(ron.green_walk((0, 0), (1, 1), osm)) is None
     assert called == []
     assert asyncio.run(ron.green_walk((0, 0), (1, 1), {"features": [1]})) == osm
+
+
+def test_a_route_that_knows_less_about_its_signals_does_not_win():
+    # 2026-12-04 사당로: TMAP 길은 실시간(live), 도로망 길은 같은 횡단보도를 자료 숫자(data, 짧은 빨강)로 계산했다
+    live = {**ans("run", run=140), "crossings": [{"kind": "signal", "source": "live"}]}
+    data = {**ans("run", run=100), "crossings": [{"kind": "signal", "source": "data"}]}
+    unknown = {**ans("run", run=100), "crossings": [{"kind": "unknown", "source": None}]}
+    assert not ron.greener(live, data)
+    assert not ron.greener(live, unknown)
+    # 아는 만큼이 같거나 더 많으면 예전처럼 견준다
+    slow_data = {**ans("run", run=140), "crossings": [{"kind": "signal", "source": "data"}]}
+    assert ron.greener(slow_data, {**ans("run", run=100), "crossings": [{"kind": "signal", "source": "learned"}]})

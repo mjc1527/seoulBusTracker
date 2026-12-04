@@ -26,6 +26,12 @@ from runornot import SIGNAL_TOLERANCE_SEC, Pattern, Signal
 
 KST = timezone(timedelta(hours=9))
 
+try:   # 한국 공휴일 목록 (seoul-signal-clock). 라이브러리가 없으면 공휴일을 가리지 않는다
+    from seoul_signal_clock.holidays_kr import is_holiday as _is_holiday
+except ImportError:
+    def _is_holiday(day) -> bool:
+        return False
+
 # ---------------------------------------------------------------- 설정값
 # 하루를 나누는 시간대. (시작 시, 끝 시, 이름). 경계는 임시로 정한 것이다.
 # 신호가 실제로 몇 시에 바뀌는지는 확인하지 못했다. 밤 11시와 낮 12시 반이 다르다는 것만 안다.
@@ -34,9 +40,9 @@ MAX_PATTERN_AGE_DAYS = 30.0  # 잰 지 이보다 오래된 모양은 쓰지 않�
 
 
 def time_band(at: float) -> str:
-    """에포크 초 at이 어느 시간대인지를 "평일 낮", "주말 밤"처럼 돌려준다. 한국 시각으로 본다."""
+    """에포크 초 at이 어느 시간대인지를 "평일 낮", "주말 밤"처럼 돌려준다. 한국 시각으로 본다. 공휴일은 주말로 센다."""
     moment = datetime.fromtimestamp(at, KST)
-    day = "주말" if moment.weekday() >= 5 else "평일"
+    day = "주말" if moment.weekday() >= 5 or _is_holiday(moment.date()) else "평일"
     for start, end, name in HOUR_BANDS:
         if start <= moment.hour < end:
             return f"{day} {name}"

@@ -192,9 +192,12 @@ export function clockAfter(fromMs, sec) {
 }
 
 // 지도에서 누른 신호등 횡단보도의 지금 신호. { live, green, remainSec, pattern } (live가 false면 못 받았다)
-// mark는 서버가 준 횡단보도 표시다 (itstId, ends). 내 위치는 보내지 않는다.
+// mark는 서버가 준 횡단보도 표시다 (itstId, ends 또는 learnedKey). 내 위치는 보내지 않는다.
+// learnedKey는 실시간이 없어 직접 재서 배운 신호등이다: 서버가 계산만 한다 (source "learned")
 export async function fetchSignal(mark) {
-  if (USE_MOCK || !mark.itstId) return { live: false };
+  if (USE_MOCK) return { live: false };
+  if (mark.learnedKey) return getJson(`/api/signal-learned?${new URLSearchParams({ key: mark.learnedKey })}`);
+  if (!mark.itstId) return { live: false };
   const [[aLat, aLng], [bLat, bLng]] = mark.ends;
   const q = new URLSearchParams({ itst: mark.itstId, aLat, aLng, bLat, bLng });
   return getJson(`/api/signal?${q}`);
