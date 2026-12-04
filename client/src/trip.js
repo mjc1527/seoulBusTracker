@@ -12,6 +12,10 @@ export const MAX_MAP_ROUTES = 4; // 지도에 버스를 띄우는 노선 수의 
 export const MULTI_REFRESH_MS = 30_000; // 노선이 여럿일 때 버스 위치를 다시 받는 간격. 하나일 때(20초)보다 길게 둔다
 export const SUBWAY_REFRESH_MS = 30_000; // 지도의 지하철 열차 위치를 다시 받는 간격 (서울시 지하철 실시간 API 하루 1,000번)
 export const FRONTIER_REFRESH_MS = 30_000; // 첫 버스를 타기 전, 프런티어(정류소에서 탈 수 있는 버스들)를 다시 구하는 간격
+// 완충 박스: 맨 앞 차가 프런티어에서 빠졌지만 아직 오고 있으면(못 탐 목록에 있다), 놓쳤다고 하기 전에 한 번 더 본다.
+// 서버가 도착 예측을 20초 기억하므로 그보다 늦게 다시 묻는다. 그 전에 온 답은 같은 예측이라 "다시 봤다"로 치지 않는다.
+export const BOX_RECHECK_MS = 21_000;
+export const BOX_MIN_MS = 20_000;
 export const STOP_REACHED_M = 60; // 첫 정류소에 이만큼 가까워지면 "정류소에 닿았다"
 export const REPLAN_COOLDOWN_MS = 120_000; // 저절로 새로 찾는 것은 이 간격보다 자주 하지 않는다 (서울시 경로 조회 한도)
 export const GUIDE_MAX_MS = 30 * 60_000; // 안내를 시작하고 이만큼 지나면 다시 구하기와 버스 위치 받기를 멈춘다 (켜 두고 잊은 화면이 한도를 쓰지 않게)

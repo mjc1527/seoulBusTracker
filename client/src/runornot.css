@@ -532,3 +532,5 @@
 .judge-score { display: inline-flex; align-items: center; gap: 2px; padding: 2px 8px; border-radius: 999px;
   background: #ecfdf5; color: #047857; font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .trip-flash.score { background: #047857; color: #fff; font-weight: 700; }
+/* 완충 박스: 방금 "못 탐"으로 빠진 차 (TripCard.jsx). 직접 판단하라는 알림이라 눈에 띄게 */
+.trip-box { margin: 8px 0 0; padding: 8px 12px; border-radius: 10px; background: #fff7ed; color: #9a3412; border: 1px solid #fdba74; font-size: 14px; line-height: 1.45; }

@@ -26,6 +26,8 @@ import {
   BUS_MPS,
   clockAfter,
   distanceTo,
+  BOX_MIN_MS,
+  BOX_RECHECK_MS,
   FRONTIER_REFRESH_MS,
   FRONTIER_ROUTES,
   fetchRide,
@@ -110,6 +112,9 @@ export default function TripCard({ onPosition, onTripChange }) {
   const boardedRef = useRef(false); // 첫 정류소에 닿은 뒤 멀어졌는가 (= 버스를 탔다)
   const arrivedRef = useRef(new Set()); // "곧 와요"를 이미 알린 차 (차마다 한 번)
   const judgeRef = useRef(null); // 첫 차에 대한 판정 (judge.js). 탔거나 놓치면 기록한다
+  // 완충 박스: 방금 프런티어 맨 앞에서 빠졌지만 아직 오고 있는 차 { vehId, head, at, etaSec, seenAt } (updateFront)
+  const [boxed, setBoxed] = useState(null);
+  const boxRef = useRef(null);
   const meterRef = useRef(null); // 첫 정류장까지 걷는 동안 내 속도를 잰다 (mypace.js)
   const onBoardRef = useRef(null); // onBoard와 같다. 위치를 받는 함수가 지금 값을 보도록 ref에도 둔다
   const lastReplanRef = useRef(0); // 마지막으로 저절로 새로 찾은 시각(ms)
@@ -446,6 +451,19 @@ export default function TripCard({ onPosition, onTripChange }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [waiting]);
 
+  // 완충 박스에 차를 넣으면 BOX_RECHECK_MS 뒤에 한 번 더 본다 (30초마다 도는 다시 구하기를 기다리지 않는다)
+  useEffect(() => {
+    if (!boxed) return;
+    const timer = setTimeout(() => {
+      if (!boxRef.current || boardedRef.current || busyRef.current || document.hidden) return;
+      updateFront(false).then((lead) => {
+        if (lead) replan(dest, lead);
+      });
+    }, BOX_RECHECK_MS);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [boxed?.at]);
+
   // 정류장(역)에 닿아 기다리는 중: 탈 차가 곧 오면(ARRIVING_SEC 안) 한 번 알린다. 두리번거리느라 화면을 보기 어렵다 (voice.js)
   // 프런티어를 받을 때마다 그 차가 올 때에 맞춰 한 번 보고, 정류장에 닿는 순간(approach)에도 본다.
   function maybeArriving() {
@@ -641,6 +659,7 @@ export default function TripCard({ onPosition, onTripChange }) {
     boardedRef.current = false;
     arrivedRef.current = new Set();
     judgeRef.current = null; // 도중에 끝냈으면 탔는지 모른다. 기록하지 않는다
+    clearBox();
     endMeter();
     setRide(null);
     setGuide(null);
@@ -677,12 +696,15 @@ export default function TripCard({ onPosition, onTripChange }) {
 
   // 프런티어의 맨 앞 버스로 안내한다. before는 바로 전까지 맨 앞이던 버스(처음이면 null)다.
   // 맨 앞이 바뀌었거나 처음이면 소리로 알리고 true를 돌려준다.
-  function startFront(f, position, exitSec, before, lead = "") {
+  // quiet: 완충 박스에 차를 넣어 둔 동안. 화면만 바꾸고 말·진동·판정은 건드리지 않는다 (판정은 박스의 차에 그대로 있다)
+  function startFront(f, position, exitSec, before, lead = "", quiet = false) {
     const head = f.options[0];
     const next = f.options[1];
     const answer = frontAnswer(head, next);
     setGuide(head);
     setRide({ legIndex: 0, answer, position, exitSec, askedAt: Date.now(), done: false });
+    if (quiet) return false;
+    if (!before) clearBox();
     const place = voicePlace(head.legs[0]);
     const prevPace = rideRef.current?.answer?.answer; // 바로 전까지의 걸음 (setRide 전이라 옛 값이다)
     let say;
@@ -749,7 +771,44 @@ export default function TripCard({ onPosition, onTripChange }) {
       const data = await refreshFrontier(position, dest, f.stop.id, sent.slice(0, FRONTIER_ROUTES), r.exitSec ?? 0);
       if (stale(s) || rideRef.current?.legIndex !== 0) return null; // 그사이 끝냈거나 바꿨거나 갈아탔다
       if (req !== frontReqRef.current) return null; // 더 나중에 보낸 요청이 있다
-      if (!data.options?.length) {
+      const nf = { stop: data.stop ?? f.stop, options: data.options ?? [], missed: data.missed ?? [], at: Date.now(), only: f.only };
+      const exitSec = r.exitSec ?? 0;
+      const has = (id) => nf.options.some((o) => o.vehId === id);
+      const coming = (id) => nf.missed.find((m) => m.vehId === id);
+      // 완충 박스. 맨 앞 차가 빠졌는데 아직 오고 있으면(못 탐 목록에 있다) 바로 "놓쳤어요"라고 하지 않는다.
+      // 도착 예측이 몇 초만 흔들려도 빠졌다 돌아오기 때문이다. 박스에 넣고 BOX_RECHECK_MS 뒤에 한 번 더 본다.
+      //   돌아왔다 → 아무 일 없던 것처럼 그 차로 안내한다
+      //   다시 봐도 빠졌다(또는 정류소를 지나 목록에서 사라졌다) → 그때 놓친 것으로 한다: 판정 기록·"놓쳤어요"·경로 새로 찾기
+      // 박스에 있는 동안 화면은 다음 차를 맨 앞에 두고, 빠진 차는 "아슬아슬, 탈지는 직접 판단하세요"로 따로 보여 준다. 말·진동은 하지 않는다.
+      let before = f.options[0];
+      let lost = has(before.vehId) ? null : before;
+      const box = boxRef.current;
+      if (box) {
+        if (has(box.vehId)) {
+          clearBox();
+          before = box.head;
+          lost = null;
+        } else if (coming(box.vehId) && Date.now() - box.at < BOX_MIN_MS) {
+          keepBox(coming(box.vehId)); // 아직 다시 보지 않았다 (같은 예측에서 나온 답)
+          if (nf.options.length) {
+            setFront(nf);
+            startFront(nf, position, exitSec, before, "", true);
+          }
+          return null;
+        } else {
+          clearBox();
+          before = box.head;
+          lost = box.head;
+        }
+      } else if (lost && coming(lost.vehId)) {
+        openBox(lost, coming(lost.vehId));
+        if (nf.options.length) {
+          setFront(nf);
+          startFront(nf, position, exitSec, before, "", true);
+        }
+        return null;
+      }
+      if (!nf.options.length) {
         // 이 정류소에서 지금 탈 수 있는 버스가 없다. 다른 정류소까지 넣어 새로 찾는다.
         const subwayStop = isSubway(f.options[0]?.legs?.[0]);
         const lead = wantReplan(subwayStop ? "이 역엔 탈 열차가 없어요." : "이 정류장엔 탈 버스가 없어요.");
@@ -758,24 +817,46 @@ export default function TripCard({ onPosition, onTripChange }) {
           : "지금 이 정류소에서 탈 수 있는 버스가 없어요. 새로 찾기를 눌러 주세요.");
         return null;
       }
-      const nf = { stop: data.stop ?? f.stop, options: data.options, missed: data.missed ?? [], at: Date.now(), only: f.only };
       // 맨 앞 버스를 놓쳤으면(새 프런티어에 그 버스가 없다), 이 정류소의 다음 버스로 올리기 전에 경로를 새로 찾는다.
       // 놓친 지금은 다른 정류소에서 타는 경로가 더 빠를 수 있기 때문이다. 새로 찾은 1등이 다음 안내가 된다.
       // 서울시 경로 조회는 이때(그리고 이 정류소에 탈 버스가 없을 때)만 부른다.
-      const head = f.options[0];
-      if (!nf.options.some((o) => o.vehId === head.vehId)) {
+      if (lost) {
         // 정류장에 닿은 뒤 그 버스가 목록에서 빠졌으면 탔을 수도 있다(멀어지기 전). 모르니 기록하지 않는다
-        if (judgeRef.current?.vehId === head.vehId && !nearStopRef.current) scored(closeJudge(judgeRef.current, false));
+        if (judgeRef.current?.vehId === lost.vehId && !nearStopRef.current) scored(closeJudge(judgeRef.current, false));
         judgeRef.current = null;
         const lead = wantReplan("놓쳤어요.");
         if (lead) return lead;
       }
       setFront(nf);
       // "다시 확인"을 눌렀어도 바뀐 것이 없으면 말하지 않는다. 누른 사람은 화면을 보고 있다 (voice.js)
-      startFront(nf, position, r.exitSec ?? 0, f.options[0]);
+      startFront(nf, position, exitSec, before);
     } catch (e) {
       if (fresh && !stale(s)) setError(e.message);
     }
+  }
+
+  // 완충 박스 (updateFront). m은 못 탐 목록의 그 차 { vehId, busEtaSec }
+  function openBox(head, m) {
+    const b = { vehId: head.vehId, head, at: Date.now(), etaSec: m.busEtaSec, seenAt: Date.now() };
+    boxRef.current = b;
+    setBoxed(b);
+  }
+  function keepBox(m) {
+    const b = { ...boxRef.current, etaSec: m.busEtaSec, seenAt: Date.now() };
+    boxRef.current = b;
+    setBoxed(b);
+  }
+  function clearBox() {
+    boxRef.current = null;
+    setBoxed(null);
+  }
+  // 박스의 차가 화면 맨 앞 차보다 지금에 더 가까이 오는가 (탔다고 볼 차를 고를 때)
+  function boxCloser(b) {
+    const f = frontRef.current;
+    const h = f?.options?.[0];
+    const leftBox = boxLeftSec(b);
+    const leftHead = h?.busEtaSec == null ? Infinity : h.busEtaSec - (Date.now() - f.at) / 1000;
+    return Math.abs(leftBox) <= Math.abs(leftHead);
   }
 
   // 저절로 새로 찾아도 되는가. 너무 자주 하지 않게 REPLAN_COOLDOWN_MS를 지킨다. 되면 소리 앞에 붙일 말을, 안 되면 null을 돌려준다.
@@ -961,15 +1042,23 @@ export default function TripCard({ onPosition, onTripChange }) {
     // 익명 기록: "탔다" 판정 거리가 맞는지 보려고 (usage_log.py "board")
     report("board", { mode: isSubway(guideRef.current?.legs[i]) ? "subway" : "bus", awayM, byTime: awayM == null },
       rideRef.current?.answer?.ticket);
+    let vehId = targetRef.current;
     if (i === 0) {
       boardedRef.current = true;
-      // 판정: 타라고 한 차가 처음 판정한 차와 같으면 탔다. 다른 차(뒤차 등)를 탔으면 그 판정의 차는 놓쳤다
+      // 완충 박스에 차가 있으면, 지금 막 오는 쪽(박스의 차와 화면 맨 앞 가운데)을 탔다고 본다
+      const b = boxRef.current;
+      if (b && boxCloser(b)) {
+        vehId = b.vehId;
+        setGuide(b.head); // 탄 뒤 안내(경유 정류소·내릴 곳)는 그 차의 경로로
+      }
+      clearBox();
+      // 판정: 탄 차가 처음 판정한 차와 같으면 탔다. 다른 차(뒤차 등)를 탔으면 그 판정의 차는 놓쳤다
       const j = judgeRef.current;
-      if (j) scored(closeJudge(j, targetRef.current == null || targetRef.current === j.vehId));
+      if (j) scored(closeJudge(j, vehId == null || vehId === j.vehId));
       judgeRef.current = null;
       endMeter();
     }
-    const boarded = { legIndex: i, vehId: targetRef.current, at: Date.now() };
+    const boarded = { legIndex: i, vehId, at: Date.now() };
     onBoardRef.current = boarded;
     setOnBoard(boarded);
   }
@@ -1182,6 +1271,12 @@ export default function TripCard({ onPosition, onTripChange }) {
       {flash && (
         <p key={flash.at} className={`trip-flash${flash.score ? " score" : ""}`} role="status">
           {flash.text}
+        </p>
+      )}
+      {ride && boxed && (
+        // 완충 박스: 방금 "못 탐"으로 빠진 차. 정말 놓쳤는지는 곧 다시 본다. 그 사이 쫓아갈지는 사용자가 정한다
+        <p className="trip-box" role="status">
+          <b>⚠️ {boxName(boxed.head)} 아슬아슬해요</b>
         </p>
       )}
       {busy && <p className="ron-note">{busy}</p>}
@@ -1610,6 +1705,15 @@ function goToLabel(leg) {
 
 // 정류장에서 기다릴 때 탈 차가 이 시간(초) 안에 오면 "N64번 곧 와요"라고 알린다
 const ARRIVING_SEC = 60;
+
+// 완충 박스 (TripCard의 updateFront)
+function boxLeftSec(b) {
+  return b.etaSec - (Date.now() - b.seenAt) / 1000;
+}
+function boxName(head) {
+  const leg = head?.legs?.[0];
+  return isSubway(leg) ? `${head.routeName ?? ""} 열차`.trim() : `${head?.routeName ?? ""}번`;
+}
 
 // 소리로 부르는 이름들 (voice.js가 문장을 만든다)
 // 정류소 이름의 "."은 다른 이름을 잇는 것이라("서울역버스환승센터.강우규의거터") 소리로는 앞의 이름만 읽는다
