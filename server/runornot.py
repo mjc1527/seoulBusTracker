@@ -17,6 +17,7 @@
     계산할 수 없는 값(속도 0, 신호 주기 0 등)이 들어오면   ValueError를 낸다. 틀린 답을 조용히 내지 않는다
 """
 import math
+from contextvars import ContextVar
 from typing import NamedTuple
 
 from geometry import distance_m
@@ -26,6 +27,50 @@ from geometry import distance_m
 # 판정에 쓰는 값은 여기에 있고, 그 밖의 설정값은 그 일을 하는 파일의 맨 위에 있다.
 # (도착 예측 arrivals.py, 실시간 신호 signals.py, 재 둔 모양 signalstore.py, 걷는 길 walkroute.py, 서버 runornot_api.py)
 SPEEDS_MPS = {"walk": 1.2, "run": 2.2, "sprint": 3.5}  # 걷기·뛰기·전속력의 기준 속도(m/s). 조금 느리게 잡았다
+
+# ---------------------------------------------------------------- 내 속도 (2026-12-04)
+# 사람마다 걸음이 다르다. 화면이 걸어가는 동안 GPS로 내 걷기·뛰기 속도를 재어(client/src/mypace.js) 요청 머리에
+# "X-My-Speeds: walk=1.35,run=2.60"으로 보내면, 그 요청 동안만 기준 속도 대신 쓴다 (main.py의 미들웨어가 넣는다).
+# 서버는 이 값을 저장하지 않는다. 엉뚱한 값은 MY_SPEED_RANGE로 자르고, 전속력은 내 뛰기보다 MY_SPRINT_OVER_RUN배 이상.
+MY_SPEED_RANGE = {"walk": (0.7, 1.9), "run": (1.6, 4.5)}
+MY_SPRINT_OVER_RUN = 1.25
+_my_speeds: ContextVar[dict | None] = ContextVar("my_speeds", default=None)
+
+
+def parse_my_speeds(text: str | None) -> dict | None:
+    """"walk=1.35,run=2.6" → {"walk": 1.35, "run": 2.6, "sprint": ...}. 읽을 것이 없으면 None."""
+    got = {}
+    for part in str(text or "").split(",")[:4]:
+        name, _, value = part.partition("=")
+        name = name.strip()
+        if name not in MY_SPEED_RANGE:
+            continue
+        try:
+            v = float(value)
+        except ValueError:
+            continue
+        if not math.isfinite(v):
+            continue
+        lo, hi = MY_SPEED_RANGE[name]
+        got[name] = min(hi, max(lo, v))
+    if not got:
+        return None
+    run = got.get("run", SPEEDS_MPS["run"])
+    got["sprint"] = max(SPEEDS_MPS["sprint"], run * MY_SPRINT_OVER_RUN)
+    return got
+
+
+def use_my_speeds(speeds: dict | None):
+    """이 요청 동안 쓸 내 속도. 돌려준 토큰으로 _my_speeds.reset 하면 되돌린다."""
+    return _my_speeds.set(speeds)
+
+
+def speed(name: str) -> float:
+    """걷기·뛰기·전속력의 속도(m/s). 내 속도가 왔으면 그것, 아니면 기준 속도 SPEEDS_MPS."""
+    mine = _my_speeds.get()
+    if mine and name in mine:
+        return mine[name]
+    return SPEEDS_MPS[name]
 MARGIN_SEC = 30.0         # 버스가 예측보다 일찍 올 때를 대비해 두는 여유(초)
 LAST_SECTION_EXTRA_SEC = 30.0  # 버스가 내 정류소의 바로 앞 구간에 있을 때 더 두는 여유(초). decide()를 볼 것
 MAX_WALK_M = 3000.0      # 정류소가 이보다 멀면(남북 + 동서 거리, m) 계산하지 않고 "너무 멀어요"라고 답한다
@@ -300,7 +345,7 @@ def time_to_stop(
     if not _is_number(speed_mps) or speed_mps <= 0:
         raise ValueError(f"속도는 0보다 커야 한다: {speed_mps}")
     if cross_speed_mps is None:
-        cross_speed_mps = max(speed_mps, SPEEDS_MPS["run"])
+        cross_speed_mps = max(speed_mps, speed("run"))
     if not _is_number(cross_speed_mps) or cross_speed_mps <= 0:
         raise ValueError(f"건너는 속도는 0보다 커야 한다: {cross_speed_mps}")
     if not _is_number(total_m) or total_m < 0 or not _is_number(exit_sec) or exit_sec < 0:
@@ -355,10 +400,10 @@ def times_by_speed(
 ) -> dict[str, float]:
     """걷기·뛰기·전속력마다 정류소에 닿는 시간(초)을 구한다. decide()에 그대로 넣는 값이다.
 
-    속도는 설정값 SPEEDS_MPS를, 범위에서 고르는 방식은 pick_time()을 쓴다.
+    속도는 speed()(내 속도가 왔으면 그것, 아니면 SPEEDS_MPS)를, 범위에서 고르는 방식은 pick_time()을 쓴다.
     """
     return {
-        name: pick_time(time_to_stop(total_m, SPEEDS_MPS[name], exit_sec, crosswalks), policy)
+        name: pick_time(time_to_stop(total_m, speed(name), exit_sec, crosswalks), policy)
         for name in ORDER
     }
 

@@ -7,7 +7,9 @@
 
     GET  /api/trains?line=7
     받는 것     {"trains": [{"trainNo", "lat", "lng", "bearing", "toward", "dest", "status", "express", "last", "ageSec",
-                             "line", "station"}]}   지도에 놓을 열차들 (15초 동안 기억한다)
+                             "line", "station", "ahead"}]}   지도에 놓을 열차들 (응답은 30초 동안 기억한다)
+                lat·lng는 응답이 찍힌 뒤 지난 시간만큼 역 사이 시간으로 앞으로 옮긴 "지금" 자리,
+                ahead는 [[지금부터 초, 위도, 경도], ...] — 다음에 다시 받을 때까지 화면이 이 길을 따라 옮긴다
 
     GET  /api/subway-ride?line=7&trainNo=7352&board=숭실대입구&alight=고속터미널
     받는 것     {"stops": [{"name", "etaSec", "estimated"}], "trainAt": "남성"}   탄 열차가 내릴 역까지 지나는 역과
@@ -33,6 +35,7 @@ import logging
 import os
 import time
 import urllib.parse
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple
 
@@ -42,6 +45,7 @@ from pydantic import BaseModel, Field
 
 import runornot
 import runornot_api as ron
+import usage_log
 import subway
 import subway_data as sd
 import subway_fake
@@ -53,8 +57,17 @@ log = logging.getLogger("subway")
 router = APIRouter()
 
 SUBWAY_URL = "http://swopenapi.seoul.go.kr/api/subway"
-ARRIVAL_TTL_SEC = 20.0
-POSITION_TTL_SEC = 15.0
+# 서울시 지하철 실시간 API는 키 하나에 하루 1,000번이다 (2026-12-03 23:21 ERROR-337로 다 씀: 지하철 경로를 띄워 둔 화면 하나가
+# 지도 열차 위치 15초마다 + 30초마다 다시 구할 때 역 도착(이름 후보마다)·위치로 1분에 8~12번을 불렀다).
+# 그래서 노선 위치 한 번을 지도·탄 열차·도착 어림이 같이 쓰고, 역 도착은 60초 기억한다. 역 도착은 원래 1분 단위로 오고
+# 받은 뒤 지난 초를 빼서 쓰므로(subway.parse_arrivals, 만들어진 지 120초까지) 60초 기억해도 거의 같다.
+ARRIVAL_TTL_SEC = 60.0
+POSITION_TTL_SEC = 30.0
+QUOTA_CODE = "ERROR-337"
+QUOTA_NOTE = "오늘 받을 수 있는 실시간 열차 정보를 다 썼어요 (자정에 다시 열려요)"   # "일일 호출건수 최대 1000건을 넘을 수 없습니다"
+KST = timezone(timedelta(hours=9))
+_good_names: dict[tuple[str, str], str] = {}   # (노선, 역) → API가 답한 역 이름. 이름 후보를 헛부르지 않는다
+_quota_until = 0.0                             # 한도가 끝났으면 다음 자정(한국 시각)까지 부르지 않는다
 ron.DAILY_LIMITS.setdefault("subway", int(os.getenv("RUN_SUBWAY_DAILY_LIMIT", "900")))
 
 
@@ -95,6 +108,31 @@ def data() -> SubwayData | None:
         return None
 
 
+def quota_out(now: float | None = None) -> bool:
+    """오늘 지하철 실시간 API 한도가 끝났는가 (이 서버가 ERROR-337을 받은 뒤 자정 전)."""
+    return (time.time() if now is None else now) < _quota_until
+
+
+def _next_midnight(now: float) -> float:
+    d = datetime.fromtimestamp(now, KST)
+    return (d.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).timestamp()
+
+
+async def _call(client: httpx.AsyncClient, path: str):
+    """지하철 실시간 API 한 번. 한도가 끝났으면 부르지 않고 None. 한도가 끝났다는 답이 오면 자정까지 멈춘다."""
+    global _quota_until
+    key = os.getenv("SEOUL_SUBWAY_KEY")
+    if not key or quota_out():
+        return None
+    got = await ron._json(client, "subway", "GET", f"{SUBWAY_URL}/{key}/json/{path}")
+    err = (got.get("errorMessage") or got) if isinstance(got, dict) else {}
+    if isinstance(err, dict) and err.get("code") == QUOTA_CODE:
+        _quota_until = _next_midnight(time.time())
+        log.warning("subway daily quota used up; paused until midnight")
+        return None
+    return got
+
+
 def _api_names(line: str, name: str) -> list[str]:
     """실시간 API에 넣을 역 이름 후보. API는 "숭실대입구(살피재)"처럼 괄호까지 맞아야 답한다(2026-12-02 확인).
     표준데이터의 역사명을 먼저, 그다음 괄호를 뺀 이름."""
@@ -119,17 +157,27 @@ async def fetch_station_trains(client: httpx.AsyncClient, line: str, name: str, 
         "subway-arrive", norm)
     if hit is None:
         hit = []
-        for api_name in _api_names(line, name):
-            got = await ron._json(client, "subway", "GET",
-                                  f"{SUBWAY_URL}/{key}/json/realtimeStationArrival/0/40/{urllib.parse.quote(api_name)}")
+        names = _api_names(line, name)
+        good = _good_names.get((line, norm))
+        if good in names:   # 지난번에 답한 이름만 부른다
+            names = [good]
+        failed = False
+        for api_name in names:
+            got = await _call(client, f"realtimeStationArrival/0/40/{urllib.parse.quote(api_name)}")
+            failed = failed or got is None
             if isinstance(got, dict) and got.get("realtimeArrivalList"):
                 hit = got
+                _good_names[(line, norm)] = api_name
                 break
-        ron._remember("subway-arrive", norm, hit, ARRIVAL_TTL_SEC)
+            if quota_out():
+                break
+        if not quota_out():   # 한도가 끝난 빈 답은 기억하지 않는다 (자정 뒤 바로 다시 받게)
+            # 부르다 실패한 빈 답은 짧게만 기억한다. 한 번 끊기면 1분 내내 "열차 없음"이던 것 (2026-12-04 API 점검)
+            ron._remember("subway-arrive", norm, hit, ron.FAILED_TTL_SEC if failed and not hit else ARRIVAL_TTL_SEC)
     trains = subway.parse_arrivals(hit, now=now) if hit else []
     sub_id = next((k for k, v in sd.LINE_NAMES.items() if v == line), None)
     if sub_id is not None:   # 그 노선 열차가 하나도 안 와도(시간 없는 안내뿐이어도) 위치로 어림할 수 있다
-        # 번호가 위치 응답과 다를 수 있다. 지도가 같은 노선의 위치를 이미 받고 있으므로 (15초 기억) 호출은 거의 늘지 않는다
+        # 번호가 위치 응답과 다를 수 있다. 지도가 같은 노선의 위치를 이미 받고 있으므로 (POSITION_TTL_SEC 기억) 호출은 거의 늘지 않는다
         positions = await fetch_positions(client, line)
         trains = subway.match_numbers(trains, positions)
         # 도착 응답은 방향마다 두 대까지라 놓친 뒤 다음 열차를 모를 때가 있다. 노선 위치로 오고 있는 열차를 어림해 더한다
@@ -142,7 +190,7 @@ async def fetch_station_trains(client: httpx.AsyncClient, line: str, name: str, 
 
 
 async def fetch_positions(client: httpx.AsyncClient, line: str) -> list:
-    """노선의 열차 위치 (subway.TrainPosition 목록). 15초 동안 기억한다."""
+    """노선의 열차 위치 (subway.TrainPosition 목록). POSITION_TTL_SEC(30초) 동안 기억한다."""
     key = os.getenv("SEOUL_SUBWAY_KEY")
     d = data()
     if not key or d is None:
@@ -153,10 +201,10 @@ async def fetch_positions(client: httpx.AsyncClient, line: str) -> list:
     fake = subway_fake.scenario()
     hit = subway_fake.position_response(fake, d.net, line) if fake else ron._remembered("subway-pos", line)
     if hit is None:
-        got = await ron._json(client, "subway", "GET",
-                              f"{SUBWAY_URL}/{key}/json/realtimePosition/0/300/{urllib.parse.quote(word)}")
+        got = await _call(client, f"realtimePosition/0/300/{urllib.parse.quote(word)}")
         hit = got if isinstance(got, dict) else {}
-        ron._remember("subway-pos", line, hit, POSITION_TTL_SEC)
+        if not quota_out():   # 실패한 빈 답은 짧게만 기억한다 (위와 같다)
+            ron._remember("subway-pos", line, hit, POSITION_TTL_SEC if got is not None else ron.FAILED_TTL_SEC)
     return subway.parse_positions(hit, d.stations, network=d.net, coords=d.coords)
 
 
@@ -207,7 +255,10 @@ async def answer_for(client: httpx.AsyncClient, leg, start: tuple[float, float],
     g["exit"] = {"ref": gate.ref, "lat": gate.lat, "lng": gate.lng} if gate else None
     access = access_ranges(leg.line, leg.board_name)
     my = subway.platform_times(ground_sec, access)
-    return subway.build_answer(my, toward_trains, g, {"id": leg.board_id, "name": leg.board_name}, access)
+    answer = subway.build_answer(my, toward_trains, g, {"id": leg.board_id, "name": leg.board_name}, access)
+    if answer.get("answer") == "unknown" and quota_out():
+        answer["detail"] = [QUOTA_NOTE]   # "잠시 뒤에 다시 눌러 주세요"는 틀린 말이다. 자정까지 못 받는다
+    return answer
 
 
 async def station_walk(client: httpx.AsyncClient, place: tuple[float, float], station: tuple[float, float],
@@ -312,7 +363,7 @@ async def run_or_not_subway(ask: SubwayAsk) -> dict:
         got = await answer_for(client, leg, (ask.lat, ask.lng), time.time(), ask.exitSec,
                                from_line=ask.fromLine, from_station=ask.fromStation)
     log.info("run-or-not-subway answered answer=%s walk=%s", got["answer"], got.get("walkSource"))   # 위치는 남기지 않는다
-    return got
+    return usage_log.stamp(got)   # 익명 기록용 표 (usage_log.py)
 
 
 def line_segments(net, coords, line: str) -> list[list[list[float]]]:
@@ -363,7 +414,8 @@ async def trains(line: str = Query(min_length=1, max_length=10)) -> dict:
     return {"trains": [{"trainNo": p.train_no, "lat": round(p.lat, 6), "lng": round(p.lng, 6),
                         "bearing": None if p.bearing is None else round(p.bearing), "toward": p.toward, "dest": p.dest,
                         "status": p.status, "express": p.express, "last": p.is_last, "ageSec": round(p.age_sec),
-                        "line": line, "station": p.station_name} for p in got]}
+                        "line": line, "station": p.station_name,
+                        "ahead": [[s, round(a, 6), round(b, 6)] for s, a, b in p.ahead]} for p in got]}
 
 
 def ride_progress(net, line: str, path: list[str] | None, train_at: str | None, status: str | None,

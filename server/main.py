@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import threading
 import time
+import urllib.parse
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -20,6 +21,9 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from shapely.geometry import LineString, Point
+
+import predict
+import runornot
 
 load_dotenv()
 
@@ -37,6 +41,8 @@ def env_list(name: str, default: str = "") -> list[str]:
 
 
 SERVICE_KEY = os.getenv("SEOUL_BUS_KEY")
+# 공공데이터포털의 "인코딩" 키(%2B 등)를 넣어도 httpx가 한 번 더 인코딩하지 않게 풀어 둔다 (디코딩 키는 그대로)
+SERVICE_KEY = urllib.parse.unquote(SERVICE_KEY) if SERVICE_KEY else SERVICE_KEY
 if not SERVICE_KEY:
     raise RuntimeError("SEOUL_BUS_KEY is not set. Add it to server/.env")
 
@@ -52,7 +58,7 @@ COUNTDOWN = os.getenv("COUNTDOWN", "1") == "1"      # 터미널에 "다음 API �
 BASE = os.getenv("BUS_API_BASE", "http://ws.bus.go.kr/api/rest/buspos")
 PATH_BASE = os.getenv("BUS_PATH_API_BASE", "http://ws.bus.go.kr/api/rest/busRouteInfo")
 
-TTL = 15               # 결과를 신선한 것으로 보는 시간(초)
+TTL = 20               # 결과를 신선한 것으로 보는 시간(초). 서울시가 버스마다 약 20초마다 갱신해서 15초에서 늘림(호출 25% 감소)
 ERROR_TTL = 15         # 실패 결과를 기억해 두는 시간(초)
 NOT_FOUND_TTL = 600    # 없는 노선은 나중에 생기지 않으므로 더 오래 기억
 STALE_MAX = 120        # API가 실패하면 최대 이 시간(초)까지 오래된 데이터를 대신 제공
@@ -105,8 +111,18 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
     allow_methods=["GET", "POST"],     # POST는 /api/run-or-not이 쓴다 (내 위치를 주소에 넣지 않으려고)
-    allow_headers=["Content-Type"],    # 그 요청이 JSON을 보내므로 필요하다
+    allow_headers=["Content-Type", "X-My-Speeds"],  # JSON 본문, 내 걷기·뛰기 속도 (runornot.parse_my_speeds)
 )
+
+
+@app.middleware("http")
+async def my_speeds(request: Request, call_next):
+    """요청 머리의 내 속도(X-My-Speeds)를 이 요청 동안만 쓴다. 저장하지 않는다 (runornot.speed)."""
+    token = runornot.use_my_speeds(runornot.parse_my_speeds(request.headers.get("x-my-speeds")))
+    try:
+        return await call_next(request)
+    finally:
+        runornot._my_speeds.reset(token)
 
 
 @app.middleware("http")
@@ -234,6 +250,8 @@ def parse_ts(tm: str) -> float | None:
 
 # 노선ID -> 차량ID -> 마지막으로 받아들인 보고 {x, y, data_ts, bearing, stopped}
 route_state: dict[str, dict[str, dict]] = {}
+# 노선ID -> 그 노선 버스들이 최근 달린 속도(m/s, 정차 포함)의 이동 평균. 지금 자리를 앞당길 때 쓴다(predict.py)
+route_speed: dict[str, float] = {}
 
 
 def enrich(route_id: str, buses: list[dict], line: LineString | None, fetched_at: float) -> list[tuple]:
@@ -251,12 +269,13 @@ def enrich(route_id: str, buses: list[dict], line: LineString | None, fetched_at
     for b in buses:
         raw_lat, raw_lng = b["lat"], b["lng"]
         x, y = to_m(raw_lng, raw_lat)
-        off, snapped = None, False
+        off, snapped, measure = None, False, None
         if line is not None:
             p = Point(x, y)
             off = line.distance(p)
             if off <= SNAP_MAX_M:
-                q = line.interpolate(line.project(p))
+                measure = line.project(p)  # 노선 시작점에서 선을 따라 잰 거리(m). 지금 자리를 앞당길 때 쓴다
+                q = line.interpolate(measure)
                 x, y, snapped = q.x, q.y, True
 
         veh, data_ts = b["vehId"], parse_ts(b["dataTm"])
@@ -275,6 +294,9 @@ def enrich(route_id: str, buses: list[dict], line: LineString | None, fetched_at
                 stopped = moved < STOP_THRESHOLD_M
                 if not stopped:  # atan2(dx, dy): 0 = 북쪽, 시계 방향 (leaflet-rotatedmarker가 기대하는 방식)
                     bearing = (math.degrees(math.atan2(x - prev["x"], y - prev["y"])) + 360) % 360
+                if data_ts is not None and prev["data_ts"] is not None:  # 노선 속도(정차 포함)의 이동 평균
+                    route_speed[route_id] = predict.update_speed(
+                        route_speed.get(route_id), moved, data_ts - prev["data_ts"])
         if changed:
             state[veh] = {"x": x, "y": y, "data_ts": data_ts, "bearing": bearing, "stopped": stopped}
             rows.append((fetched_at, route_id, veh, data_ts, raw_lng, raw_lat, off,
@@ -284,7 +306,7 @@ def enrich(route_id: str, buses: list[dict], line: LineString | None, fetched_at
         b.update(
             lat=lat, lng=lng, rawLat=raw_lat, rawLng=raw_lng, snapped=snapped,
             bearing=None if bearing is None else round(bearing, 1),
-            stopped=stopped, dataTs=data_ts,
+            stopped=stopped, dataTs=data_ts, lineM=measure,
         )
 
     for veh in [v for v in state if v not in seen]:  # 노선에서 사라진 버스: 상태 삭제
@@ -459,6 +481,9 @@ async def get_line(route_id: str) -> LineString | None:
     except UpstreamError:
         log.warning("route path unavailable route=%s; running without snapping", route_id)
     path_cache[route_id] = (time.monotonic(), line)
+    # /api/path는 cache에 없는 노선도 부를 수 있어 evict_if_needed가 못 치운다. 여기서도 상한을 둔다 (2026-12-04 버그 점검)
+    while len(path_cache) > MAX_ROUTES:
+        path_cache.pop(min(path_cache, key=lambda k: path_cache[k][0]))
     return line
 
 
@@ -468,6 +493,7 @@ def evict_if_needed() -> None:
         cache.pop(oldest)
         path_cache.pop(oldest, None)
         route_state.pop(oldest, None)
+        route_speed.pop(oldest, None)
         lock = locks.get(oldest)
         if lock and not lock.locked():
             locks.pop(oldest, None)
@@ -580,6 +606,17 @@ def print_buses(route_id: str, entry: Entry) -> None:
 
 
 # ---------------------------------------------------------------- 라우트
+def latlng(x: float, y: float) -> list[float]:
+    """미터 좌표 → [위도, 경도] (소수 6자리 ≈ 0.1 m)."""
+    lng, lat = to_ll(x, y)
+    return [round(lat, 6), round(lng, 6)]
+
+
+def band_latlngs(line: LineString, center: float, back: float, front: float) -> list[list[float]]:
+    """예측 구간(띠)을 [[위도, 경도], ...]로. 화면이 노선 위에 옅은 띠로 그린다 (predict.band_m)."""
+    return [latlng(x, y) for x, y in predict.band_points(line, center, back, front)]
+
+
 @app.get("/api/buses/{route_id}", dependencies=[Depends(rate_limit)])
 async def buses(route_id: str, response: Response):
     # 캐시, 락, 상위 API에 손대기 전에 먼저 검증.
@@ -597,16 +634,34 @@ async def buses(route_id: str, response: Response):
     print_buses(route_id, entry)
 
     now = time.time()
+    hit = path_cache.get(route_id)
+    line = hit[1] if hit else None  # 노선 선은 이미 받아 둔 것만 쓴다(여기서 API를 부르지 않는다)
+    speed = route_speed.get(route_id)
     out = []
     for b in entry.buses:
         ts = b["dataTs"]
-        out.append({
-            **{k: v for k, v in b.items() if k != "dataTs"},
-            "dataAgeSec": None if ts is None else max(0, round(now - ts)),  # "n초 전 위치" 표시에 쓰는 값
-        })
+        bus = {k: v for k, v in b.items() if k not in ("dataTs", "lineM")}
+        bus["dataAgeSec"] = None if ts is None else max(0, round(now - ts))  # 받은 좌표가 찍힌 뒤 지난 초
+        bus["ahead"], bus["estimated"], bus["band"] = [], False, []
+        m = b.get("lineM")
+        on_line = line is not None and m is not None and ts is not None and predict.same_way(line, m, b.get("bearing"))
+        if on_line and b.get("stopped") is False:
+            # 달리는 중(직전 두 좌표가 15 m 넘게 떨어짐)이고 노선 방향과 맞으면 노선을 따라 지금 자리로 앞당긴다 (predict.py)
+            age = now - ts
+            (x, y), later = predict.track(line, m, speed, age)
+            lng, lat = to_ll(x, y)
+            bus.update(lat=lat, lng=lng, estimated=True)
+            bus["ahead"] = [[s, *latlng(px, py)] for s, px, py in later]
+            bus["band"] = [[s, band_latlngs(line, m + predict.ahead_m(speed, age + s), *predict.band_m(False, age + s))]
+                           for s in predict.BAND_SEC]
+        elif on_line and b.get("stopped") is True:
+            # 서 있는 버스: 받은 자리에서 앞쪽으로만 (곧 떠날 수 있다. 뒤로 가는 일은 거의 없다)
+            bus["band"] = [[s, band_latlngs(line, m, *predict.band_m(True, now - ts + s))] for s in predict.BAND_SEC]
+        out.append(bus)
 
-    remaining = max(0, int(entry.ttl - (time.monotonic() - entry.ts)))
-    response.headers["Cache-Control"] = f"public, max-age={remaining}"
+    # 응답의 지금 자리(estimated·ahead)와 dataAgeSec은 요청한 순간 기준으로 새로 계산한다. 브라우저가 옛 응답을 다시 쓰면
+    # 버스가 그만큼 뒤로 가므로 저장하지 못하게 한다 (2026-12-04 버그 점검). 서울시 호출은 서버 캐시(TTL)가 막는다
+    response.headers["Cache-Control"] = "no-store"
     return {
         "routeId": route_id,
         "buses": out,
@@ -661,3 +716,9 @@ app.include_router(trip_router, dependencies=[Depends(rate_limit)])
 from subway_api import router as subway_router  # noqa: E402
 
 app.include_router(subway_router, dependencies=[Depends(rate_limit)])
+
+# ---------------------------------------------------------------- 익명 사용 기록 (2026-12-04)
+# 주소(POST /api/events, GET /api/events/{종류})와 모으는 것의 표(KINDS)는 usage_log.py에 있다. 저장소는 Upstash Redis.
+from usage_log import router as usage_router  # noqa: E402
+
+app.include_router(usage_router, dependencies=[Depends(rate_limit)])
