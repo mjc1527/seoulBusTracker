@@ -273,3 +273,25 @@ def test_a_changed_length_breaks_the_signature(monkeypatch):
     ok = cl.CrossingEvent(key=key, ageSec=60, kind="start", sig=sig, lengthM=18)
     assert cl.clean_event(ok, now, KNOWN)["L"] == 18
     assert cl.clean_event(ok.model_copy(update={"lengthM": 80}), now, KNOWN) is None
+
+
+def test_bus_cycle_is_the_prior_only_without_a_cits_neighbor(monkeypatch, tmp_path):
+    """곁 C-ITS가 없을 때만 버스로 어림한 주기를 처음 짐작으로 쓴다 (build_bus_cycles.py)."""
+    key = "06-9@37.5000,127.0000"
+    f = tmp_path / "bus.json"
+    f.write_text(json.dumps({"cycles": {key: {"weekday": {"1": {"cycle": 170, "prob": 0.995, "passes": 30}}}}}))
+    monkeypatch.setenv("BUS_CYCLES", str(f))
+    monkeypatch.setattr(cl, "_bus", None)
+    at = MIDNIGHT + 8 * 3600                       # 화요일 08:00 → 평일 칸 1
+    assert cl.bus_cycle(key, at) == 170
+    assert cl.bus_cycle(key, MIDNIGHT + 12 * 3600) is None    # 다른 칸
+    assert cl.bus_cycle("06-8@37.5000,127.0000", at) is None
+    seen = []
+    import seoul_signal_clock.mixed as mixed
+    real = mixed.fit_mixed
+    monkeypatch.setattr(mixed, "fit_mixed", lambda *a, **k: seen.append(a[3]) or real(*a, **k))
+    monkeypatch.setattr(cl, "_crosswalk_points", lambda: {key: (37.5, 127.0, 15.0)})
+    monkeypatch.setattr(cl, "_neighbor_data", lambda: ({}, {}))      # 곁 C-ITS 없음
+    rows = [{"at": MIDNIGHT + d * DAY + 30.0 + k * 170 + cl.REACTION_SEC, "k": "start"} for d, k in ((0, 160), (1, 170))]
+    cl.fit_rows({key: rows}, now=MIDNIGHT + 2 * DAY)
+    assert seen and all(p == 170 for p in seen)

@@ -248,6 +248,41 @@ def _calibrated(cal: dict | None) -> tuple[float, float]:
             min(max(float(cal.get("sigma", SIGMA_SEC)), 1.5), 6.0))
 
 
+_bus: dict | None = None
+
+
+def _bus_entry(key: str, at: float) -> dict | None:
+    global _bus
+    if _bus is None:
+        try:
+            with open(os.getenv("BUS_CYCLES") or os.path.join(ROOT, "deploy-data", "bus_cycles.json"), encoding="utf-8") as f:
+                _bus = json.load(f).get("cycles") or {}
+        except (OSError, ValueError):
+            _bus = {}
+    from seoul_signal_clock.history import day_type, kst_midnight
+    from seoul_signal_clock.taps import band_of
+    midnight = kst_midnight(at)
+    return (_bus.get(key) or {}).get(day_type(midnight), {}).get(str(band_of(at - midnight)))
+
+
+BUS_GREEN_SD = 20.0   # 버스로 어림한 초록 가운데의 흔들림 (검토: 오차 중앙 15초, 20초 안 63~72%)
+
+
+def bus_green_hint(key: str, at: float) -> tuple[float, float, float] | None:
+    """버스가 안 지나가는 구간으로 어림한 보행 초록 가운데 → (주기, 가운데, 흔들림). 없으면 None (fit_mixed green_hint)."""
+    got = _bus_entry(key, at)
+    if not got or got.get("greenCenter") is None or got["cycle"] > 200:
+        return None
+    return float(got["cycle"]), float(got["greenCenter"]), BUS_GREEN_SD
+
+
+def bus_cycle(key: str, at: float) -> float | None:
+    """버스 위치로 어림한 그 횡단보도·그 시각 칸의 주기 (BUS_CYCLES, 기본 deploy-data/bus_cycles.json). 없으면 None."""
+    got = _bus_entry(key, at)
+    # 걸으며 배우는 학습기의 주기 후보는 200초까지라, 그보다 긴 버스 주기를 주면 엉뚱하게 200초에 무게가 실린다
+    return float(got["cycle"]) if got and got["cycle"] <= 200 else None
+
+
 def fit_rows(rows_by_key: dict[str, list[dict]], now: float | None = None,
              reaction: float = REACTION_SEC, sigma: float = SIGMA_SEC) -> dict:
     """{이름: [저장한 기록]} → {이름: {"where": [위도, 경도, 길이], "fits": {요일 종류: {칸: Fit}}, "last": 마지막 start}}.
@@ -280,8 +315,12 @@ def fit_rows(rows_by_key: dict[str, list[dict]], now: float | None = None,
         where[key], last[key] = [lat, lng, length], float(starts[-1]["at"])
 
     def prior(key, at):
-        return neighbor_cycle(tuple(where[key][:2]), at, intersections, schedules) if intersections else None
-    fits = fit_walks(walks, prior=prior, reaction=reaction, sigma=sigma, per_slot=PER_SLOT)
+        # 곁(150 m) C-ITS 교차로의 주기가 먼저, 없으면 버스 위치로 어림한 주기 (build_bus_cycles.py — 곁 C-ITS가 있으면
+        # 버스를 섞는 것이 오히려 나빴다: Fable 검토 95% → 85%)
+        c = neighbor_cycle(tuple(where[key][:2]), at, intersections, schedules) if intersections else None
+        return c if c is not None else bus_cycle(key, at)
+    fits = fit_walks(walks, prior=prior, reaction=reaction, sigma=sigma, per_slot=PER_SLOT,
+                     hint=lambda key, at: bus_green_hint(key, at) if prior(key, at) == bus_cycle(key, at) else None)
     return {k: {"where": where[k], "fits": f, "last": last[k]} for k, f in fits.items()}
 
 
