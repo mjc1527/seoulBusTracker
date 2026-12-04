@@ -28,6 +28,8 @@ class CrosswalkInfo(NamedTuple):
     has_signal: bool         # 보행자신호등유무가 "Y"인가
     green_sec: float | None  # 녹색신호시간. 신호등이 없거나 값이 비어 있으면 None
     red_sec: float | None    # 적색신호시간
+    push_button: bool = False  # 보행자작동신호기(누름 버튼)가 있나. 전국 자료의 칸 + 서울시 OA-15545 위치 (2026-12-04)
+    pole_ends: bool = False    # "보행등 없음"인데 횡단보도 면 양 끝에 보행등이 있나 (build_crosswalks.mark_pole_ends, 2026-12-04)
 
 
 def _number(text) -> float | None:
@@ -86,6 +88,8 @@ def load_crosswalks(
             has_signal=has_signal,
             green_sec=_number(row.get("녹색신호시간")) if has_signal else None,
             red_sec=_number(row.get("적색신호시간")) if has_signal else None,
+            push_button=str(row.get("보행자작동신호기유무", "")).strip().upper() == "Y",
+            pole_ends=str(row.get("보행등추정", "")).strip().upper() == "Y",
         ))
     return result
 

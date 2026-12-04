@@ -105,6 +105,37 @@
   margin-right: 8px;
 }
 
+/* "걸으세요 → 숭실대입구역": 큰 한마디 옆에 작게, 지금 걸어갈 곳 */
+.ron-goto {
+  margin-left: 10px;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0;
+  opacity: 0.85;
+  min-width: 0;   /* 이름이 길면 줄을 내리지 않고 옆에서 두 줄로 접힌다 (2026-12-04 "숭실대중문앞 정류장") */
+}
+
+/* 갈 곳이 있을 때만: 그림·큰 한마디·갈 곳을 한 줄에 놓는다 */
+.ron-head:has(.ron-goto) {
+  display: flex;
+  align-items: center;
+}
+
+.ron-head:has(.ron-goto) > .ron-icon {
+  flex: none;
+}
+
+/* 긴 한마디("열차 정보가 없어요")는 낱말 단위로만 접는다. 글자 하나씩 쪼개지지 않게 */
+.ron-say {
+  word-break: keep-all;
+}
+
+.ron-head:has(.ron-goto) > .ron-goto {
+  flex: 0 1 auto;
+  min-width: 84px;
+}
+
 .ron-rest {
   margin-top: 4px !important;
   font-size: 16px;
@@ -354,6 +385,13 @@
   color: #4b5563;
 }
 
+/* 구간 한 줄은 한 줄로: 역 이름을 줄여(TripCard.jsx stopLabel) 대개 들어가고, 그래도 길면 끝을 "…"로 */
+.trip-legs li {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .trip-legs .now {
   color: var(--ron-ink);
   font-weight: 600;
@@ -412,3 +450,85 @@
 .trip-backup-row {
   display: block;
 }
+
+/* 걸리는 시간 막대 (TripCard.jsx TimeBar, 2026-12-03): 걷기 회색 · 기다림 점선 테두리 · 타고 가기 노선 색. 조각마다 분을 쓴다 */
+.time-bar {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  margin: 8px 0 2px;
+}
+.tb-part {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-basis: 0;
+  min-width: 30px;
+  height: 18px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+}
+.tb-walk {
+  background: #e5e7eb;
+  color: #4b5563;
+}
+.tb-wait {
+  border: 1.5px dashed #cbd5e1;
+  background: #fff;
+  color: #64748b;
+}
+.tb-ride {
+  height: 22px;
+  min-width: 52px;
+  background: var(--c, #33a23d);
+  color: #fff;
+}
+.tb-icon {
+  position: absolute;
+  left: -2px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 2px solid var(--c, #33a23d);
+  border-radius: 50%;
+  background: #fff;
+  font-size: 12px;
+}
+.tb-ride .tb-min {
+  padding-left: 20px;
+}
+
+/* 판정 자세히 첫 줄: "○○역까지 334 m" 아래에 건물 나오는 시간을 작은 주황 표식으로 (가운뎃점 없이, 2026-12-03) */
+.facts-stop .facts-exit-pill {
+  display: flex; /* 거리 아래 줄에 따로 (좁은 폰에서 줄이 들쭉날쭉 꺾이지 않게) */
+  width: fit-content;
+  align-items: center;
+  gap: 3px;
+  margin: 6px 0 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #fff7ed;
+  color: #c2410c;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.facts-stop .facts-exit-pill b {
+  color: #c2410c;
+}
+
+
+/* 막대 이름 밑의 속도 (내 속도 또는 기준 속도) */
+.facts-label { display: flex; flex-direction: column; line-height: 1.15; }
+.facts-speed { font-size: 10.5px; font-weight: 400; color: #6b7280; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* 첫 화면의 맞은 판정 수, 맞았을 때의 +1 */
+.judge-score { display: inline-flex; align-items: center; gap: 2px; padding: 2px 8px; border-radius: 999px;
+  background: #ecfdf5; color: #047857; font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.trip-flash.score { background: #047857; color: #fff; font-weight: 700; }

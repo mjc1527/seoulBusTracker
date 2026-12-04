@@ -58,16 +58,6 @@ body {
   color: var(--ink-soft);
 }
 
-.legend {
-  gap: 12px;
-}
-
-.legend i {
-  width: 8px;
-  height: 8px;
-  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.9);
-}
-
 .footer {
   position: absolute;
   right: 8px;
@@ -391,24 +381,43 @@ body {
 
 /* 다른 경로: 한 줄 ("501 숭실대입구역 | 13:51 도착 (53분) 예상"). 넘치면 끝을 … 으로 */
 .trip-other {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   min-height: 40px;
   padding: 9px 14px;
-  overflow: hidden;
   white-space: nowrap;
-  text-overflow: ellipsis;
   font-size: 14px;
   color: var(--ink-soft);
+}
+
+/* 다른 경로 한 줄: 도착 시각(굵게) · 노선(길면 줄임) · 걸리는 시간(오른쪽) */
+.trip-other .oth-time {
+  flex: none;
+  width: 44px;
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.trip-other .oth-legs {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.trip-other .oth-dur {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.trip-other.unknown {
+  opacity: 0.55;
 }
 
 .trip-other b {
   margin-right: 4px;
   color: var(--ink);
   font-size: 15px;
-}
-
-.trip-other-sep {
-  margin: 0 4px;
-  color: #cbd5e1;
 }
 
 .trip-others .trip-list {
@@ -534,7 +543,7 @@ body {
 
 .facts-row {
   display: grid;
-  grid-template-columns: 44px 1fr 62px;
+  grid-template-columns: 56px 1fr 62px; /* 이름(+속도) · 막대 · 시간. 바꾸면 RunOrNot.jsx의 facts-bus 자리도 */
   align-items: center;
   gap: 8px;
   color: var(--ink-soft);
@@ -679,4 +688,206 @@ body {
   color: #fff;
   font-size: 11px;
   font-weight: 700;
+}
+
+/* 가는 길목의 횡단보도·신호등, 건물 아이콘 (MapView.jsx의 MARK_ICONS). 누르면 계산에 쓴 값이 팝업으로 나온다 */
+.mark-icon {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: #fff;
+  border: 2px solid #94a3b8;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.25);
+  cursor: pointer;
+}
+.mark-icon.signal {
+  border-color: #1f2937;
+}
+.mark-icon.building {
+  border-color: #2563eb;
+}
+
+/* 팝업 맨 위의 지금 신호 (MapView.jsx의 liveText) */
+.mark-live {
+  margin: 0;
+  color: #0f172a;
+  font-size: 15px;
+  font-weight: 700;
+}
+.mark-live.wait {
+  color: #64748b;
+  font-weight: 500;
+}
+
+/* 저절로 경로·탈 버스가 바뀌었을 때 잠깐 뜨는 한 줄 (TripCard.jsx의 flash) */
+.trip-flash {
+  margin: 8px 0 0;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: #1f2a4d;
+  color: #fff;
+  font-size: 14px;
+  font-weight: 700;
+  animation: trip-flash-in 0.25s ease-out;
+}
+@keyframes trip-flash-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .trip-flash {
+    animation: none;
+  }
+}
+
+/* 카드 접기 (TripCard.jsx의 mini). 손잡이는 휴대폰에서만 보인다 */
+.trip-grip {
+  display: none;
+}
+@media (max-width: 600px) {
+  /* 손잡이 띠: 카드 맨 위 가로 전체. 여기서 끌면 카드가 손가락을 따라 움직인다 */
+  .trip-grip {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    height: 26px;
+    margin: -14px -14px 6px;
+    cursor: grab;
+    touch-action: none;
+  }
+  .trip-grip-bar {
+    width: 44px;
+    height: 5px;
+    border-radius: 3px;
+    background: #cbd5e1;
+  }
+  .ron.trip.dragging {
+    transition: none;
+  }
+  /* 목적지를 찾을 때: 입력창은 엄지가 닿는 아래(키보드 바로 위)에 두고, 찾은 장소와 최근 목적지는 입력창 위로 쌓는다.
+     결과가 떠 있는 동안 나머지 지도는 어둡게 해서 고르는 데만 눈이 가게 한다 */
+  .ron.trip.searching {
+    display: flex;
+    flex-direction: column;
+  }
+  .ron.trip.searching .trip-list {
+    order: -1;
+    margin: 0 0 10px;
+  }
+  .ron.trip.searching .trip-list {
+    max-height: calc(100dvh - 170px);
+    overflow-y: auto;
+  }
+  .ron.trip.has-results {
+    box-shadow: 0 0 0 100vmax rgba(15, 23, 42, 0.35), var(--shadow);
+  }
+  .ron.trip.mini {
+    padding-top: 12px;
+    padding-bottom: 12px;
+    overflow: hidden;
+  }
+  /* 접으면 답 상자(또는 탄 뒤의 한 줄)와 잠깐 뜨는 알림만 남긴다 */
+  .ron.trip.mini > :not(.trip-grip):not(.trip-answer):not(.trip-ride):not(.ron-head):not(.trip-flash) {
+    display: none;
+  }
+  .ron.trip.mini .trip-ride-stops {
+    display: none;
+  }
+  .ron.trip.mini .trip-answer {
+    margin: 0;
+  }
+}
+
+/* 내 위치 점 (MapView.jsx의 ME_ICON). 지도 맨 위 칸에 크게, 퍼져 나가는 고리로 눈에 띄게 */
+.me-icon {
+  position: relative;
+}
+.me-icon .me-dot {
+  position: absolute;
+  inset: 2px;
+  border: 3px solid #fff;
+  border-radius: 50%;
+  background: #1e6fd9;
+  box-shadow: 0 1px 6px rgba(15, 23, 42, 0.45);
+}
+.me-icon .me-pulse {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: rgba(30, 111, 217, 0.35);
+  animation: me-pulse 1.8s ease-out infinite;
+}
+@keyframes me-pulse {
+  from {
+    transform: scale(1);
+    opacity: 0.9;
+  }
+  to {
+    transform: scale(3);
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .me-icon .me-pulse {
+    animation: none;
+  }
+}
+
+/* 말로 찾기 단추 (TripCard.jsx의 trip-mic). 듣는 동안은 빨갛게 숨 쉬듯 */
+.trip-mic {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border: 0;
+  border-radius: 50%;
+  background: #eef2ff;
+  color: #24366e;
+  cursor: pointer;
+}
+.trip-mic.on {
+  background: #dc2626;
+  color: #fff;
+  animation: mic-breathe 1.2s ease-in-out infinite;
+}
+@keyframes mic-breathe {
+  50% {
+    box-shadow: 0 0 0 8px rgba(220, 38, 38, 0.2);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .trip-mic.on {
+    animation: none;
+  }
+}
+
+/* 입력창 오른쪽 단추 하나 (TripCard.jsx의 trip-side): 비어 있으면 🎤, 글자가 있으면 → */
+.trip-side {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 46px;
+  border: 0;
+  border-radius: 50%;
+  cursor: pointer;
+}
+.trip-go-arrow {
+  background: linear-gradient(135deg, #24366e, #4b3fa8);
+  color: #fff;
+}
+.trip-go-arrow:disabled {
+  opacity: 0.5;
+  cursor: default;
 }

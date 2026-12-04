@@ -5,6 +5,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import runornot_api
+import signal_wait
 from runornot import find_stop, parse_stops
 from runornot_api import build_answer, router
 from signals import load_intersections
@@ -92,6 +93,8 @@ def test_build_answer_uses_the_data_file_when_there_is_no_live_signal():
 
 def test_build_answer_adds_a_wait_for_each_crosswalk_with_an_unknown_signal(monkeypatch):
     # 신호를 알 수 없는 횡단보도가 1곳이면, 속도마다 걸리는 시간에 30초를 더한다. 0초로 두면 답이 실제보다 빠르게 나온다.
+    # (어림표 signal_wait.json이 없을 때. 있을 때는 아래 test_build_answer_uses_the_wait_model_for_unknown_signals)
+    monkeypatch.setattr(signal_wait, "_load", lambda: None)
     known = build_answer(STOP, START, [stop_row()], ROUTE, [NO_SIGNAL], [], {}, {}, NOW)    # 신호등이 없는 횡단보도
     unknown = build_answer(STOP, START, [stop_row()], ROUTE, [], [GATE], {}, {}, NOW)       # 신호를 모르는 횡단보도
     assert (known["unknownSignals"], known["unknownWaitSec"]) == (0, 0)
@@ -105,10 +108,38 @@ def test_build_answer_adds_a_wait_for_each_crosswalk_with_an_unknown_signal(monk
     assert build_answer(STOP, START, [stop_row()], None, [], [GATE], {}, {}, NOW)["unknownWaitSec"] == 0
 
 
+def test_build_answer_uses_the_wait_model_for_unknown_signals(monkeypatch):
+    # 곁의 C-ITS 교차로(GATE)의 주기 100초·초록 20초. 초록 가운데 건너는 시간(길이 ÷ 2.2 m/s)은 빼고 센다
+    # (signal_wait.usable_green): 빨강만이면 80² / (2·100) = 32초인데, 이 길의 횡단보도로는 40초
+    known = build_answer(STOP, START, [stop_row()], ROUTE, [NO_SIGNAL], [], {}, {}, NOW)
+    model = {"lengthEdges": [10.0], "lengthWaits": [25.0, 40.0], "cits": {str(GATE.itst_id): [[100.0, 20.0]] * 24}}
+    monkeypatch.setattr(signal_wait, "_load", lambda: model)
+    got = build_answer(STOP, START, [stop_row()], ROUTE, [], [GATE], {}, {}, NOW)
+    assert (got["unknownSignals"], got["unknownWaitSec"]) == (1, 40)
+    assert got["mySec"]["walk"] == known["mySec"]["walk"] + 40
+
+
 def test_build_answer_adds_the_time_to_leave_the_building():
     base = build_answer(STOP, START, [stop_row()], ROUTE, [], [], {}, {}, NOW)
     slow = build_answer(STOP, START, [stop_row()], ROUTE, [], [], {}, {}, NOW, exit_sec=45)
     assert slow["mySec"]["walk"] == base["mySec"]["walk"] + 45
+    assert (base["exitSec"], base["insideGuess"]) == (0, False)   # START는 걷는 길의 첫 점: 길 위다
+    assert (slow["exitSec"], slow["insideGuess"]) == (45, False)
+
+
+def test_build_answer_guesses_inside_when_the_walk_starts_far_away():
+    # 위치 오차가 작아도 건물 안일 수 있다(2026-12-03). 걷는 길 첫 점이 내 자리에서 35 m 넘게 떨어져 있으면
+    # 아직 길에 나서지 못한 것으로 보고 120초를 더한다. 잰 시간(exit_sec)이 있으면 그것을 쓴다.
+    base = build_answer(STOP, START, [stop_row()], ROUTE, [], [], {}, {}, NOW)
+    inside = (START[0] + 0.0005, START[1])   # 북쪽으로 약 55 m
+    near = (START[0] + 0.0002, START[1])     # 약 22 m: 길 위로 친다
+    guess = build_answer(STOP, inside, [stop_row()], ROUTE, [], [], {}, {}, NOW)
+    assert (guess["exitSec"], guess["insideGuess"]) == (120, True)
+    assert guess["mySec"]["walk"] == base["mySec"]["walk"] + 120
+    on_road = build_answer(STOP, near, [stop_row()], ROUTE, [], [], {}, {}, NOW)
+    assert (on_road["exitSec"], on_road["insideGuess"]) == (0, False)
+    measured = build_answer(STOP, inside, [stop_row()], ROUTE, [], [], {}, {}, NOW, exit_sec=45)
+    assert (measured["exitSec"], measured["insideGuess"]) == (45, False)
 
 
 # ---------------------------------------------------------------- 주소 (바깥 API는 가짜로 바꿔 끼운다)
@@ -139,6 +170,7 @@ def client(monkeypatch):
     monkeypatch.setattr(runornot_api, "fetch_signal", signal)
     monkeypatch.setattr(runornot_api, "signal_intersections", lambda: [GATE])
     monkeypatch.setattr(runornot_api, "signal_store", lambda: {})
+    monkeypatch.setattr(runornot_api, "clock_row", lambda name, now, itst=None: None)  # 신호 시간표 계산은 test_signal_clock에서 본다
     monkeypatch.setattr(runornot_api, "crosswalks_near", lambda stop_id, lat, lng: [SIGNAL, NO_SIGNAL])
     monkeypatch.delenv("ALLOWED_ROUTES", raising=False)
     app = FastAPI()
@@ -428,3 +460,130 @@ def test_endpoint_says_too_far_without_asking_for_a_route(client):
     # 3 km 안이면 평소처럼 계산한다.
     near = test_client.post("/api/run-or-not", json=dict(body, lat=STOP.lat + 0.02)).json()
     assert near["answer"] != "far"
+
+
+# ---------------------------------------------------------------- 지도에서 누른 횡단보도의 지금 신호
+ENDS = {"aLat": 37.49515, "aLng": 126.95700, "bLat": 37.49535, "bLng": 126.95700}
+
+
+def test_signal_endpoint_tells_the_light_now(client):
+    # 4초 전에 찍힌 "빨강, 50초 남음" → 지금은 빨강 약 46초 남음 (초록까지)
+    r = client.get("/api/signal", params={"itst": "2589", **ENDS})
+    assert r.status_code == 200
+    data = r.json()
+    assert data["live"] is True and data["green"] is False
+    assert data["remainSec"] == pytest.approx(46, abs=1.5)
+    assert data["pattern"] is None                  # 재 둔 모양이 없으면 비어 있다
+    assert ("tdata", "2589") in client.calls
+
+
+def test_signal_endpoint_refuses_unknown_intersections(client):
+    assert client.get("/api/signal", params={"itst": "9999", **ENDS}).status_code == 404
+    assert client.get("/api/signal", params={"itst": "abc", **ENDS}).status_code == 422
+
+
+def test_crossing_marks_carry_the_intersection_for_the_live_light():
+    from walkroute import crosswalks_with_signals, parse_tmap_route
+    marks: list = []
+    crosswalks_with_signals(parse_tmap_route(ROUTE), [SIGNAL], [GATE], {}, {}, 1_795_923_000.0, marks=marks)
+    assert marks[0]["itstId"] == "2589" and len(marks[0]["ends"]) == 2
+
+
+def test_signal_endpoint_says_when_the_intersection_gives_no_countdown(client, monkeypatch):
+    async def blank(_client, itst_id, fresh=False):
+        now = runornot_api.time.time()
+        return now - 1, tdata_row(now - 3, et=("stop-And-Remain", 36001), se=("stop-And-Remain", 36001))
+    monkeypatch.setattr(runornot_api, "fetch_signal", blank)
+    monkeypatch.setattr(runornot_api, "SIGNAL_RETRY_WAIT_SEC", 0)
+    got = client.get("/api/signal", params={"itst": "2589", **ENDS}).json()
+    assert got == {"live": False, "reason": "no-countdown"}
+
+
+def test_fetch_walk_reuses_route_while_i_walk_along_it(monkeypatch):
+    # 안내 중 30초마다 다시 구해도, 받은 길 위에 있으면 TMAP을 다시 부르지 않는다 (하루 1,000번)
+    import asyncio
+    from test_walkroute import _walk3
+    from walkroute import parse_tmap_route
+    data, x = _walk3()
+    calls = []
+
+    async def fake_json(client, kind, method, url, **kw):
+        calls.append(kw["json"]["startX"])
+        return data
+
+    monkeypatch.setenv("TMAP_APP_KEY", "test")
+    monkeypatch.setattr(runornot_api, "_json", fake_json)
+    monkeypatch.setattr(runornot_api, "_walks", {})
+    monkeypatch.setattr(runornot_api, "_tmap_down_until", 0.0)
+    end = (37.5, x(230))
+    asyncio.run(runornot_api.fetch_walk(None, (37.5, x(0)), end))
+    again = asyncio.run(runornot_api.fetch_walk(None, (37.5, x(60)), end))      # 60 m 걸었다
+    assert len(calls) == 1 and 165 < parse_tmap_route(again).total_m < 175
+    asyncio.run(runornot_api.fetch_walk(None, (37.502, x(60)), end))           # 길에서 벗어났다
+    assert len(calls) == 2
+
+
+def test_signals_are_fetched_per_district_and_shared(monkeypatch):
+    import asyncio
+
+    calls = []
+
+    async def fake_json(_client, kind, method, url, **kwargs):
+        calls.append(kwargs["params"].get("sggCd") or kwargs["params"].get("itstId"))
+        await asyncio.sleep(0)
+        if kwargs["params"].get("sggCd") == "11210":
+            return [{"itstId": "2589", "trsmUtcTime": 1}, {"itstId": "2590", "trsmUtcTime": 1}]
+        return [{"itstId": kwargs["params"].get("itstId"), "trsmUtcTime": 2}]
+
+    monkeypatch.setattr(runornot_api, "_json", fake_json)
+    monkeypatch.setattr(runornot_api, "_cache", {})
+    monkeypatch.setattr(runornot_api, "_sgg_locks", {})
+    monkeypatch.setattr(runornot_api, "_signal_sgg", {"2589": "11210", "2590": "11210"})
+    monkeypatch.setenv("TDATA_API_KEY", "test-key")
+
+    async def go():
+        a, b = await asyncio.gather(runornot_api.fetch_signal(None, "2589"), runornot_api.fetch_signal(None, "2590"))
+        c = await runornot_api.fetch_signal(None, "9999")   # 구를 모르는 교차로는 따로 부른다
+        return a, b, c
+
+    a, b, c = asyncio.run(go())
+    assert a[1]["itstId"] == "2589" and b[1]["itstId"] == "2590" and c[1]["itstId"] == "9999"
+    assert calls == ["11210", "9999"]      # 같은 구의 두 교차로는 한 번에
+
+
+def test_fetch_walk_falls_back_to_osm_when_tmap_fails(monkeypatch):
+    # TMAP 하루 한도·실패·키 없음이면 OSM 도로망으로 직접 계산한 길을 쓴다 (osm_walk)
+    import asyncio
+    asked = []
+
+    async def osm(start, end):
+        asked.append((start, end))
+        return {"type": "FeatureCollection", "features": [], "properties": {"source": "osm"}}
+
+    async def quota(client, kind, method, url, **kw):
+        return {"error": {"code": "QUOTA_EXCEEDED"}}
+
+    monkeypatch.setattr(runornot_api, "osm_walk", osm)
+    monkeypatch.setattr(runornot_api, "_json", quota)
+    monkeypatch.setattr(runornot_api, "_walks", {})
+    monkeypatch.setattr(runornot_api, "_tmap_down_until", 0.0)
+    monkeypatch.setenv("TMAP_APP_KEY", "test")
+    got = asyncio.run(runornot_api.fetch_walk(None, (37.5, 127.0), (37.501, 127.0)))
+    assert got["properties"]["source"] == "osm" and runornot_api._walks == {}   # 직접 계산한 길은 기억하지 않는다
+    monkeypatch.delenv("TMAP_APP_KEY")
+    asyncio.run(runornot_api.fetch_walk(None, (37.5, 127.0), (37.501, 127.0)))
+    assert len(asked) == 2
+
+
+def test_osm_walk_wait_uses_signal_guess_when_clock_cannot(monkeypatch):
+    """신호 시계로 못 하면 곁 신호 교차로의 어림(답의 시간에 더하는 것과 같은 값), 곁에 없으면 None."""
+    import signal_wait
+    from signals import Intersection
+    monkeypatch.setattr(signal_wait, "guess_wait", lambda itst, length, at=None: 41.0 if itst == "7" else 0.0)
+    inters = [Intersection("7", "교차로", 37.5, 127.0)]
+    wait = runornot_api._osm_wait(lambda _i: (lambda *a: None), inters)
+    path = ((37.5001, 127.0), (37.5001, 127.0002))
+    assert wait(37.5001, 127.0001, path, 0.0) == 41.0
+    assert wait(37.51, 127.01, path, 0.0) is None
+    clock = runornot_api._osm_wait(lambda _i: (lambda *a: 5.0), inters)
+    assert clock(37.5001, 127.0001, path, 0.0) == 5.0

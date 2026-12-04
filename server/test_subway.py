@@ -65,6 +65,13 @@ def test_platform_times_uses_run_inside_for_sprint():
     assert got == {"walk": 500.0, "run": 310.0, "sprint": 290.0}
 
 
+def test_platform_times_uses_the_middle_of_station_time_by_default():
+    # 역 안 시간은 가운데로 (늦은 끝은 에스컬레이터가 꽉 찬 때다). 2026-12-03: 12분 뒤 열차를 놓친다고 하던 것
+    access = {"walk": (300.0, 400.0), "run": (150.0, 250.0)}
+    got = subway.platform_times({"walk": 100.0, "run": 60.0, "sprint": 40.0}, access)
+    assert got == {"walk": 450.0, "run": 260.0, "sprint": 240.0}
+
+
 def test_transfer_sec():
     assert subway.transfer_sec(159, "walk") == pytest.approx(132.5)
     assert subway.transfer_sec(159, "sprint") == subway.transfer_sec(159, "run")
@@ -191,9 +198,53 @@ def test_parse_positions_places_trains_by_status():
     here, prev, nxt = STATIONS["1007000738"], STATIONS["1007000739"], STATIONS["1007000737"]
     assert (got["7350"].lat, got["7350"].lng) == here
     assert 170 < got["7350"].bearing < 190  # 남쪽
-    assert got["A"].lat == pytest.approx(prev[0] + (here[0] - prev[0]) * 0.8)
-    assert got["B"].lat == pytest.approx(here[0] + (nxt[0] - here[0]) * 0.15)
+    # 10초 전에 찍힌 값이라 그만큼 앞으로 옮긴다. 역 사이 시간을 모르면 120초, 그중 서 있는 25초를 뺀 95초 동안 달린다
+    run = subway_data.DEFAULT_SEGMENT_SEC - subway.DWELL_SEC
+    assert got["A"].lat == pytest.approx(prev[0] + (here[0] - prev[0]) * (0.8 + 10 / run))
+    assert got["B"].lat == pytest.approx(here[0] + (nxt[0] - here[0]) * (0.15 + 10 / run))
     assert got["7350"].age_sec == pytest.approx(10.0)
+
+
+def test_positions_move_on_with_time_and_stop_at_the_next_station():
+    here, nxt = STATIONS["1007000738"], STATIONS["1007000737"]
+    run = subway_data.DEFAULT_SEGMENT_SEC - subway.DWELL_SEC
+
+    def one(**over):
+        return subway.parse_positions({"realtimePositionList": [position_row(**over)]}, STATIONS, now=NOW)[0]
+
+    # 도착(1): 서 있는 30초(subway_data.DWELL_SEC) 동안은 역에, 그 뒤로는 다음 역 쪽으로
+    stay = one(recptnDt=made(20))
+    assert (stay.lat, stay.lng) == here
+    left = one(recptnDt=made(subway.DWELL_SEC + 19))   # 떠난 지 19초
+    assert left.lat == pytest.approx(here[0] + (nxt[0] - here[0]) * 19 / run)
+    # 출발(2)이 오래 전이면 다음 역을 지나치지 않고 거기서 기다린다
+    old = one(trainSttus="2", recptnDt=made(500))
+    assert (old.lat, old.lng) == pytest.approx(nxt)
+    # 진입(0)이 오래 전이면 이 역에 멈춰 있다
+    entered = one(trainSttus="0", recptnDt=made(300))
+    assert (entered.lat, entered.lng) == pytest.approx(here)
+
+
+def test_positions_give_the_way_ahead():
+    p = subway.parse_positions({"realtimePositionList": [position_row(trainSttus="2", recptnDt=made(0))]},
+                               STATIONS, now=NOW)[0]
+    assert [a[0] for a in p.ahead] == list(subway.AHEAD_SEC)
+    here, nxt = STATIONS["1007000738"], STATIONS["1007000737"]
+    lats = [p.lat] + [a[1] for a in p.ahead]
+    assert all(x > y for x, y in zip(lats, lats[1:]))  # 남쪽(다음 역)으로 점점 간다
+    assert lats[0] < here[0] and lats[-1] > nxt[0]
+
+
+def test_track_uses_the_running_time():
+    a, b, c = (0.0, 0.0), (1.0, 0.0), (2.0, 0.0)
+    run = subway._run_sec(90)            # 역 사이 90초 − 서 있는 30초 = 60초
+    assert run == 60
+    assert subway._run_sec(30) == subway.MIN_RUN_SEC   # 자료가 짧아도 순간이동하지 않는다
+    assert subway._track("2", 0, a, b, c, run, run) == (b, c, pytest.approx(0.15))
+    assert subway._track("2", 60 * 0.5, a, b, c, run, run) == (b, c, pytest.approx(0.65))
+    assert subway._track("1", 10, a, b, c, run, run) == (b, b, 0.0)
+    assert subway._track("1", 30 + 60, a, b, c, run, run) == (b, c, 1.0)
+    assert subway._track("2", 0, a, b, None, run, run) == (b, b, 0.0)   # 다음 역을 모르면 이 역에
 
 
 # ---------------------------------------------------------------- 노선 연결 (갈래길·고리)
@@ -413,3 +464,16 @@ def test_after_a_miss_the_next_train_is_one_i_can_catch():
     a = subway.build_answer(my, trains((60, 90), (200, 230), (800, 830)), {}, {"id": "1", "name": "역"}, {})
     assert a["answer"] == "miss" and a["nextBusVehId"] == "2" and "13분 뒤" in a["message"]
     assert subway.build_answer(my, trains((60, 90), (200, 230)), {}, {"id": "1", "name": "역"}, {})["nextBusVehId"] is None
+
+
+def test_nearest_exit_picks_the_exit_on_my_side_of_the_station():
+    import subway_data as sd
+    # 숭실대입구역 둘레 출구 (OpenStreetMap, 2026-12-03). 정보과학관 쪽(동남)에서 오면 4번
+    exits = [sd.Exit(37.4956527, 126.9539481, "2"), sd.Exit(37.4959585, 126.9541188, "3"),
+             sd.Exit(37.4953038, 126.9546635, "4"), sd.Exit(37.4951391, 126.9544107, "1"),
+             sd.Exit(37.5100, 126.9700, "9")]                                  # 다른 역의 출구
+    station = (37.4963, 126.9536)
+    assert sd.nearest_exit(exits, station, (37.4950, 126.9600)).ref == "4"
+    assert sd.nearest_exit(exits, station, (37.4990, 126.9520)).ref == "3"
+    assert sd.nearest_exit(exits, (37.60, 127.10), (37.4950, 126.9600)) is None   # 둘레에 출구가 없으면 역 가운데로
+    assert sd.nearest_exit(None, station, (37.4950, 126.9600)) is None

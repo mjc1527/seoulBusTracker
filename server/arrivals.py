@@ -80,6 +80,10 @@ def find_stop_item(items: list[dict], stop_id: str, seq: int | None = None) -> d
     return None
 
 
+# 예측 시간이 이만큼 넘게 지났으면 지나간 버스로 보고 뺀다. 그 안이면 정류소에 서 있는 중일 수 있어 0초로 둔다
+PASSED_GRACE_SEC = 15.0
+
+
 def parse_arrivals(item: dict, now: float | None = None, max_age_sec: float | None = None) -> list[Arrival]:
     """내 정류소의 줄에서, 지금 오고 있는 버스의 도착 예측을 가까운 순서로 읽는다. 0대, 1대 또는 2대다.
 
@@ -114,6 +118,10 @@ def parse_arrivals(item: dict, now: float | None = None, max_age_sec: float | No
         eta = _number(item.get("traTime" + n))
         if eta is None or eta < 0:
             continue
+        if eta - age < -PASSED_GRACE_SEC:
+            # 예측이 만들어진 뒤 남은 시간보다 오래 지났다 → 이미 지나간 버스. 0초로 남기면 "놓침"이 되고
+            # 걸어서 탈 수 있는 두 번째 버스가 이번 버스로 올라오지 못한다 (2026-12-04 버그 점검)
+            continue
         away = _STOPS_AWAY.search(message)
         arrivals.append(Arrival(
             veh_id=veh_id,
@@ -129,6 +137,72 @@ def coming_buses(items: list[dict], stop_id: str, seq: int | None = None, now: f
     """내 정류소에 오고 있는 버스들을 가까운 순서로 돌려준다. 0대, 1대 또는 2대다."""
     item = find_stop_item(items, stop_id, seq)
     return parse_arrivals(item, now) if item is not None else []
+
+
+class Waiting(NamedTuple):
+    eta_sec: float      # 다음 버스가 내 정류소에 닿기까지 어림한 초 (배차 간격의 가운데로 잡은 값)
+    headway_sec: float  # 배차 간격(초)
+
+
+START_WORDS = ("출발대기", "회차대기")  # 다음 버스가 아직 기점(회차 지점)에 있다. 곧 떠난다
+TURN_WAIT_SEC = 300.0  # 노선 가운데 회차 지점에서 쉬는 버스가 다시 떠나기까지 (배차 간격의 절반이 이보다 길면 이것)
+
+
+def _clock(text) -> float | None:
+    """firstTm·lastTm("20261203231300", 한국 시각)을 에포크 초로. 자리가 모자라면("2026120300") None."""
+    text = str(text or "")
+    if len(text) < 14 or not text[:14].isdigit():
+        return None
+    try:
+        return datetime.strptime(text[:14], "%Y%m%d%H%M%S").replace(tzinfo=KST).timestamp()
+    except ValueError:
+        return None
+
+
+def waiting_estimate(items: list[dict], stop_id: str, seq: int | None, now: float, sec_per_stop: float,
+                     default_headway_sec: float = 600.0) -> Waiting | None:
+    """도착 예측에 오고 있는 버스가 없고 안내가 "출발대기"·"회차대기"일 때, 다음 버스가 언제 올지 어림한다. 못 하면 None.
+
+    마을버스처럼 버스가 적은 노선은 내 정류소에 "출발대기"만 나오는 때가 많다. 2026-12-03 동작14·동작A01에서 봤다.
+    그래도 응답에는 배차 간격(term, 분)과 정류소마다 첫차·막차 시각(firstTm·lastTm)이 있다.
+        첫차 전이다     첫차 시각까지
+        막차가 지났다   None (운행이 끝났다)
+        그 밖          기점에서 내 정류소까지 (정류소 수 × sec_per_stop) + 기점에서 떠나기까지 (배차 간격의 절반)
+    """
+    item = find_stop_item(items, stop_id, seq)
+    if item is None or not any(word in str(item.get("arrmsg1") or "") for word in START_WORDS):
+        return None
+    last = _clock(item.get("lastTm"))
+    if last is not None and now > last:
+        return None
+    term = _number(item.get("term"))
+    headway = term * 60 if term is not None and term > 0 else default_headway_sec
+    first = _clock(item.get("firstTm"))
+    # 첫차와 막차가 같은 시각이면 믿지 않는다 (2026-12-03 동작14 2번째 정류소: 둘 다 17:24라 6시간 기다린다고 잡혔다)
+    if first is not None and now < first and first != last:
+        return Waiting(first - now, headway)
+    # 버스가 기다리는 곳: 내 정류소부터 거꾸로 "출발대기"·"회차대기"가 이어지는 첫 정류소. 노선 가운데의 회차 지점일 수 있다
+    # (2026-12-03 6019: 32~38번째가 "회차대기"인데 1번째부터 오는 시간으로 잡아 2시간 넘게 기다린다고 했다)
+    rows = sorted(((o, it) for it in items if isinstance(it, dict) and (o := _number(it.get("staOrd"))) is not None),
+                  key=lambda r: r[0])
+    here = _number(item.get("staOrd"))
+    if here is None or not rows:
+        return Waiting(headway / 2, headway)
+    start = here
+    for o, it in reversed([r for r in rows if r[0] <= here]):
+        if not any(word in str(it.get("arrmsg1") or "") for word in START_WORDS):
+            break
+        start = o
+    travel = max(0.0, here - start) * sec_per_stop
+    leave = headway / 2 if start <= rows[0][0] else min(headway / 2, TURN_WAIT_SEC)
+    return Waiting(travel + leave, headway)
+
+
+def off_hours(items: list[dict], stop_id: str, seq: int | None) -> bool:
+    """내 정류소의 안내가 "운행종료"인가. 막차가 지났거나 아직 첫차 전이라 지금은 이 노선을 탈 수 없다.
+    (새벽 버스는 낮에 모든 정류소가 "운행종료"다. 출발대기·회차대기는 여기에 들지 않는다 — waiting_estimate가 다룬다)"""
+    item = find_stop_item(items, stop_id, seq)
+    return item is not None and "운행종료" in str(item.get("arrmsg1") or "")
 
 
 def bus_times(

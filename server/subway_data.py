@@ -376,3 +376,55 @@ def load_stations(path) -> dict[str, tuple[float, float]]:
         s[1] += lng
         s[2] += 1
     return {sid: (s[0] / s[2], s[1] / s[2]) for sid, s in sums.items()}
+
+
+# ---------------------------------------------------------------- 역 출구
+# OpenStreetMap의 지하철 출구(railway=subway_entrance, ref = 출구 번호). 2026-12-03에 수도권 범위를 Overpass로 받았다
+# (3,053곳, 번호 있는 것 3,026곳, 역 676곳 가운데 657곳이 300 m 안에 출구가 있다). © OpenStreetMap contributors (ODbL)
+# 칸: lat, lng, ref, name
+EXIT_RADIUS_M = 300.0   # 역 좌표에서 이 거리 안의 출구를 그 역의 출구로 본다
+
+
+class Exit(NamedTuple):
+    lat: float
+    lng: float
+    ref: str     # 출구 번호 ("4"). 모르면 ""
+
+
+def load_exits(path) -> list[Exit]:
+    rows = _read_rows(path)
+    _need(rows, ("lat", "lng", "ref"), path)
+    out = []
+    for r in rows:
+        lat, lng = _num(r.get("lat")), _num(r.get("lng"))
+        if lat is not None and lng is not None and 33 <= lat <= 39 and 124 <= lng <= 132:
+            out.append(Exit(lat, lng, str(r.get("ref") or "").strip()))
+    return out
+
+
+def exits_near(exits: list[Exit] | None, station: tuple[float, float], radius_m: float = EXIT_RADIUS_M) -> list[Exit]:
+    """역(station) 둘레 radius_m 안의 출구들."""
+    from geometry import distance_m
+
+    dlat, dlng = radius_m / 111000, radius_m / 88000
+    return [e for e in exits or [] if abs(e.lat - station[0]) <= dlat and abs(e.lng - station[1]) <= dlng
+            and distance_m(station[0], station[1], e.lat, e.lng) <= radius_m]
+
+
+def nearest_exit(exits: list[Exit] | None, station: tuple[float, float], toward: tuple[float, float],
+                 radius_m: float = EXIT_RADIUS_M) -> Exit | None:
+    """역(station) 둘레 radius_m 안의 출구 가운데 toward(걸어오는 곳·걸어갈 곳)에 가장 가까운 것. 없으면 None.
+    걷는 길을 역 가운데 한 점으로 받으면 출구를 두고 길을 건너게 될 수 있다 (2026-12-03 숭실대입구 4번 출구)."""
+    from geometry import distance_m
+
+    best, best_d = None, None
+    dlat, dlng = radius_m / 111000, radius_m / 88000
+    for e in exits or []:
+        if abs(e.lat - station[0]) > dlat or abs(e.lng - station[1]) > dlng:
+            continue
+        if distance_m(station[0], station[1], e.lat, e.lng) > radius_m:
+            continue
+        d = distance_m(toward[0], toward[1], e.lat, e.lng)
+        if best_d is None or d < best_d:
+            best, best_d = e, d
+    return best

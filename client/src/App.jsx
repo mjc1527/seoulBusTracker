@@ -5,7 +5,7 @@ import TripCard from "./TripCard.jsx";
 import "./theme.css"; // 겉모습. 다른 CSS 위에 덧씌우므로 맨 나중에 불러온다
 import { fetchBuses, fetchPath, USE_MOCK, REFRESH_MS } from "./api.js";
 import { getPosition, watchPosition } from "./runornot.js";
-import { MULTI_REFRESH_MS, fetchTrains, tripRoutes } from "./trip.js";
+import { MULTI_REFRESH_MS, SUBWAY_REFRESH_MS, fetchSubwayLine, fetchTrains, tripRoutes } from "./trip.js";
 
 const NO_BACKUPS = []; // 매번 새 빈 배열을 만들면 지도가 바뀐 줄 알고 다시 그린다
 
@@ -42,7 +42,8 @@ export default function App() {
         r.routeId.startsWith("subway:")
           ? fetchTrains(r.routeId.slice("subway:".length)).then((buses) => ({ buses }))
           : fetchBuses(r.routeId),
-      refetchInterval: trip?.paused ? false : refreshMs, // 오래 켜 두어 멈췄으면 버스 위치도 더 받지 않는다
+      // 지하철은 30초마다. 서울시 지하철 실시간 API는 하루 1,000번이고, 서버도 노선 위치를 30초 기억한다
+      refetchInterval: trip?.paused ? false : r.routeId.startsWith("subway:") ? Math.max(refreshMs, SUBWAY_REFRESH_MS) : refreshMs, // 오래 켜 두어 멈췄으면 버스 위치도 더 받지 않는다
       retry: 1, // 실패하면 한 번만 다시 시도 (기본값 3번은 서버 요청 제한에 걸리기 쉽다)
     })),
   });
@@ -58,6 +59,9 @@ export default function App() {
           ...b,
           routeId: r.routeId,
           routeName: r.routeName, // 마커의 이름표. 위쪽 줄에 노선 이름을 쓰지 않으므로 노선이 하나여도 붙인다
+          // 이 노선을 받은 시각. 노선마다 받는 때가 달라서, 지도는 이 값이 바뀐 버스만 다시 움직이고
+          // "n초 전"·띠도 이 값으로 센다 (2026-12-04: 다른 노선이 갱신될 때 버스가 뒤로 되돌아가던 것)
+          receivedAt: q.dataUpdatedAt,
           dim: chosenRoutes != null && !chosenRoutes.has(r.routeId),
         });
       }
@@ -95,10 +99,11 @@ export default function App() {
   // 노선마다 처음 한 번만 서버에서 받고, 그 뒤로는 받아 둔 것을 쓴다(staleTime: Infinity).
   const queryClient = useQueryClient();
   async function loadPath(routeId) {
-    if (String(routeId).startsWith("subway:")) throw new Error("지하철 노선 선은 구간의 path로 그린다");
+    // 지하철("subway:7")은 노선 전체의 역 사이 토막들([[점, 점], ...])이 온다. 지도는 둘 다 같은 점선으로 그린다.
+    const subway = String(routeId).startsWith("subway:");
     const data = await queryClient.fetchQuery({
       queryKey: ["path", routeId],
-      queryFn: () => fetchPath(routeId),
+      queryFn: () => (subway ? fetchSubwayLine(String(routeId).slice("subway:".length)) : fetchPath(routeId)),
       staleTime: Infinity,
     });
     return data.path;
@@ -134,6 +139,10 @@ export default function App() {
           missedVehIds={trip?.missedVehIds ?? NO_BACKUPS}
           showAllBuses={Boolean(trip?.showAll)}
           overlay={trip?.overlay ?? null}
+          crossings={trip?.crossings ?? NO_BACKUPS}
+          walkLines={trip?.walkLines ?? NO_BACKUPS}
+          building={trip?.building ?? null}
+          cardFolded={Boolean(trip?.cardFolded)}
         />
         <TripCard onPosition={setMyPosition} onTripChange={setTrip} />
       </div>

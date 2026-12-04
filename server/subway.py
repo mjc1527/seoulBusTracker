@@ -24,7 +24,7 @@ from typing import NamedTuple
 
 import runornot
 from arrivals import KST
-from subway_data import normalize
+from subway_data import DWELL_SEC, normalize
 
 # ---------------------------------------------------------------- 설정값 (근거, 시연·실측으로 고칠 것)
 # 에스컬레이터: 서울교통공사가 5~8호선 에스컬레이터를 분당 25 m에서 법정 최대치인 분당 30 m(0.5 m/s)로 올렸다
@@ -72,6 +72,11 @@ CODE_ETA_SEC = {"0": (0.0, 30.0), "1": (0.0, 0.0), "3": (60.0, 150.0), "4": (90.
 DEPARTED_CODES = ("2",)
 TRUST_CODE_FIRST = ("0", "1")  # 이 안내 코드면 남은 초보다 안내를 믿는다
 
+# 역 안 시간의 범위에서 판정에 쓰는 값. 버스의 신호 대기(WAIT_POLICY "worst")와 달리 가운데를 쓴다.
+# 늦은 끝은 "에스컬레이터에 사람이 꽉 서 있어 걸어 내려가지 못한다"는 가정이라, 거기에 열차의 이른 끝까지 겹치면
+# 숭실대입구(깊이 약 42 m)에서 669 m 떨어져 12분 뒤 열차도 못 탄다고 했다 (2026-12-03 실제 화면)
+ACCESS_POLICY = "middle"
+
 ORDER = ("walk", "run", "sprint")
 ACCESS_MODE = {"walk": "walk", "run": "run", "sprint": "run"}  # 지상 속도 → 역 안에서 쓰는 속도. 역 안에서는 달림이 최대
 
@@ -90,6 +95,11 @@ def floors_of(text) -> int | None:
     if text.startswith("B") and text[1:].isdigit():
         return int(text[1:])
     return 0 if text == "지상" else None
+
+
+def _flat(mode: str) -> float:
+    """역 안 평지 속도. 내 속도가 왔으면(runornot.speed) 그것을 쓴다."""
+    return runornot.speed(mode) if mode in FLAT_MPS else FLAT_MPS[mode]
 
 
 def station_access(depth_m: float, mode: str, line: str | None = None, name: str | None = None,
@@ -120,7 +130,7 @@ def station_access(depth_m: float, mode: str, line: str | None = None, name: str
     else:
         esc_lo = slope_m / (ESCALATOR_MPS + ESCALATOR_WALK_EXTRA_MPS[1])
         esc_hi = standing
-    v = FLAT_MPS[mode]
+    v = _flat(mode)
     return esc_lo + h_lo / v + t_lo, esc_hi + h_hi / v + t_hi
 
 
@@ -130,14 +140,15 @@ def platform_times(ground_sec: dict[str, float], access: dict[str, tuple[float, 
 
     ground_sec: 지금 위치 → 출입구, 속도마다 (runornot.times_by_speed와 같은 꼴. 신호 대기까지 들어 있다)
     access:     출입구 → 승강장, {"walk": (빠를 때, 늦을 때), "run": (...)} (station_access)
-    전속력도 역 안에서는 달림으로 셈한다. 범위에서 고르는 방식은 버스와 같다(runornot.pick_time).
+    전속력도 역 안에서는 달림으로 셈한다. 범위에서 고르는 값은 ACCESS_POLICY(가운데)다.
     """
+    policy = ACCESS_POLICY if policy is None else policy
     return {s: ground_sec[s] + runornot.pick_time(access[ACCESS_MODE[s]], policy) for s in ORDER}
 
 
 def transfer_sec(distance_m: float, mode: str) -> float:
     """환승 걸리는 시간 = 환승 거리 ÷ 속도. 역 안이라 전속력은 달림으로 셈한다."""
-    return distance_m / FLAT_MPS[ACCESS_MODE.get(mode, mode)]
+    return distance_m / _flat(ACCESS_MODE.get(mode, mode))
 
 
 # ---------------------------------------------------------------- 도착 예측
@@ -318,6 +329,11 @@ def build_answer(my_sec: dict[str, float], trains: list[TrainArrival], ground: d
     if answer not in ("walk", "unknown") and _when(next_sec):
         detail.append(f"다음 열차 {_when(next_sec)}")
     spoken = [headline(answer) + "."]
+    # 들어갈 출구 (subway_api.station_walk가 고른 것. ground["exit"] = {"ref": "3", ...} 또는 None)
+    gate = (ground.get("exit") or {}).get("ref")
+    if gate and answer != "unknown":
+        detail.insert(0, f"{gate}번 출구로")
+        spoken.append(f"{gate}번 출구로 들어가세요.")
     if answer in ("walk", "run", "sprint") and _when(this_sec):
         w = _when(this_sec)
         spoken.append(f"{side + ' ' if side else ''}열차가 곧 도착합니다." if w == "곧 도착"
@@ -424,6 +440,8 @@ def arrivals_from_positions(net, line: str, board: str, positions: list, arrival
         path = line_path(net, line, at, b)
         if not path or len(path) < 2 or path[1] != step:
             continue   # 이 역에서 멀어지고 있다
+        if passes_station(net, line, at, b, p.dest) is False:
+            continue   # 이 역 앞에서 끝나거나 다른 갈래로 가는 열차 (2026-12-04 버그 점검: 강동행이 길동에 온다고 넣었다)
         after, _ = next_and_prev(net, p.subway_id, b, p.dest, p.updn)
         if not after:
             continue   # 이 역에서 끝나는 열차
@@ -462,10 +480,37 @@ class TrainPosition(NamedTuple):
     bearing: float | None  # 북쪽 0도, 시계 방향. 알 수 없으면 None
     next_name: str = ""  # 다음 역 이름. 모르면 ""
     toward: str = ""     # "남성 방면". 모르면 "장암행"(종착역)으로 대신한다
+    ahead: tuple = ()    # 앞으로 있을 자리 ((지금부터 초, 위도, 경도), ...). 화면이 다음 응답까지 이 길을 따라 옮긴다
 
 
 # 상태마다 앞 역 → 이 역 → 다음 역 사이의 어디에 놓을지. ("앞→이", 비율) 또는 ("이→다음", 비율)
+# 응답이 만들어진 그 순간(지난 초 0)의 자리다. 그 뒤로는 _track이 역 사이 시간으로 앞으로 옮긴다.
 STATUS_PLACE = {"0": ("prev", 0.8), "1": ("here", 0.0), "2": ("next", 0.15), "3": ("prev", 0.25)}
+# 역에 서 있는 초(DWELL_SEC)는 subway_data의 값(30초, 시간표의 도착·출발 차이)을 그대로 쓴다. 역 사이 시간(segment_sec)에
+# 더한 값과 여기서 빼는 값이 같아야 달리는 시간이 맞는다 (전에는 25초를 빼서 5초씩 어긋났다, 2026-12-04)
+MIN_RUN_SEC = 20.0     # 역 사이를 달리는 시간의 하한 (자료가 이상해도 순간이동하지 않게)
+AHEAD_SEC = (10, 20, 30, 40)  # 화면에 넘겨 줄 앞날의 자리. 지도는 30초마다 다시 받으니 그보다 조금 길게
+
+
+def _run_sec(seg_sec: float) -> float:
+    return max(MIN_RUN_SEC, seg_sec - DWELL_SEC)
+
+
+def _track(status: str, elapsed: float, prev, here, nxt, run_in: float, run_out: float):
+    """응답이 만들어진 뒤 elapsed초 지난 지금, 열차가 있을 자리 ((출발 역, 도착 역, 비율) — 비율 0~1).
+
+    상태가 찍힌 순간의 자리(STATUS_PLACE)에서 시작해 달리는 시간(run_in: 앞 역 → 이 역, run_out: 이 역 → 다음 역)만큼
+    걸려 다음 역에 닿는다고 본다. 다음 역에 닿으면 거기 멈춘다(그 뒤는 다음 응답이 알려 준다).
+    도착(1)은 DWELL_SEC 동안 서 있다가 다음 역으로 떠난다. 앞·다음 역을 모르면 지금 역에 둔다.
+    """
+    where, start = STATUS_PLACE.get(status, ("here", 0.0))
+    if where == "prev" and prev:
+        return prev, here, min(1.0, start + elapsed / run_in)  # 이 역에 닿으면 서 있는 시간을 모르니 여기서 기다린다
+    if where == "next" and nxt:
+        return here, nxt, min(1.0, start + elapsed / run_out)
+    if where == "here" and nxt and elapsed > DWELL_SEC:
+        return here, nxt, min(1.0, (elapsed - DWELL_SEC) / run_out)
+    return here, here, 0.0
 
 
 def _graph_name(graph: dict, raw: str) -> str | None:
@@ -535,6 +580,23 @@ def next_and_prev(net, subway_id: str, station: str, terminal: str, updn: str) -
     others = sorted(graph[cur] - {nxt}) if nxt else []
     prev = others[0] if len(others) == 1 else None
     return nxt, prev
+
+
+def passes_station(net, line: str | None, at: str, station: str, terminal: str) -> bool | None:
+    """at에 있는 열차가 종착역(terminal)으로 가며 station을 지나는가(station이 종착역이어도 지난다고 본다). 모르면 None.
+
+    갈래길(5호선 마천·하남, 1호선 인천·신창)과 중간 종착(광운대행)에서는 "다음 역"이 같아도 내 역에 안 가는 열차가 있다.
+    2호선 고리 위에서 종착역도 고리 위면 어느 쪽으로든 도니 따지지 않는다(None)."""
+    graph = (net.adjacent.get(line or "") if net else None) or {}
+    term, st = _graph_name(graph, terminal) if terminal else None, _graph_name(graph, station)
+    cur = _graph_name(graph, at)
+    if term is None or st is None or cur is None:
+        return None
+    loop = _loop_of(net, line)
+    if loop and cur in loop and term in loop:
+        return None
+    path = line_path(net, line, cur, term)
+    return None if not path else st in path
 
 
 def line_path(net, line: str | None, board: str, alight: str) -> list[str] | None:
@@ -612,7 +674,7 @@ def parse_positions(data, stations: dict[str, tuple[float, float]], now: float |
     coords(subway_data.load_station_coords, 표준데이터)를 주면 역 좌표를 먼저 거기서 찾는다(역 자체의 자리라 더 정확하고,
     T Data 파일에 없는 역도 있다). 없으면 stations(역 ID → 좌표, T Data)에서 찾는다.
     """
-    from subway_data import line_of
+    from subway_data import DEFAULT_SEGMENT_SEC, line_of, segment_sec
 
     def place(sub: str, name: str | None, station_id: str | None):
         hit = coords.find(line_of(sub), name) if coords and name else None
@@ -650,22 +712,34 @@ def parse_positions(data, stations: dict[str, tuple[float, float]], now: float |
             prev, nxt = place(sub, prev_name, prev_id), place(sub, next_name, next_id)
             if not nxt:
                 next_name = ""
-        where, t = STATUS_PLACE.get(status, ("here", 0.0))
-        if where == "prev" and prev:
-            lat, lng = _between(prev, here, t)
-            bearing = _bearing(prev[0], prev[1], here[0], here[1])
-        elif where == "next" and nxt:
-            lat, lng = _between(here, nxt, t)
-            bearing = _bearing(here[0], here[1], nxt[0], nxt[1])
+        # 응답이 만들어진 뒤 지난 시간만큼 역 사이 시간으로 앞으로 옮긴다. 역 사이 시간을 모르면 DEFAULT_SEGMENT_SEC.
+        line = line_of(sub)
+        graph = (network.adjacent.get(line or "") if network else None) or {}
+        here_name = _graph_name(graph, str(r.get("statnNm") or "")) if graph else None
+
+        def seg(a, b):
+            return segment_sec(network, line or "", a, b) if network and a and b else DEFAULT_SEGMENT_SEC
+
+        run_in, run_out = _run_sec(seg(prev_name, here_name)), _run_sec(seg(here_name, next_name))
+        age = max(0.0, now - made)
+
+        def at(sec):
+            return _track(status, age + sec, prev, here, nxt, run_in, run_out)
+
+        a, b, f = at(0)
+        lat, lng = _between(a, b, f)
+        if a != b:
+            bearing = _bearing(a[0], a[1], b[0], b[1])
         else:
-            lat, lng = here
             bearing = (_bearing(here[0], here[1], nxt[0], nxt[1]) if nxt
                        else _bearing(prev[0], prev[1], here[0], here[1]) if prev else None)
+        ahead = tuple((s, *_between(*at(s))) for s in AHEAD_SEC)
         out.append(TrainPosition(
             train_no=str(r.get("trainNo") or ""), subway_id=str(r.get("subwayId") or ""), station_id=sid,
             station_name=str(r.get("statnNm") or ""), updn=updn, status=status, dest=dest,
             express=str(r.get("directAt")) == "1", is_last=str(r.get("lstcarAt")) == "1",
-            age_sec=max(0.0, now - made), lat=lat, lng=lng, bearing=bearing,
+            age_sec=age, lat=lat, lng=lng, bearing=bearing,
             next_name=next_name or "", toward=f"{next_name} 방면" if next_name else (f"{dest}행" if dest else ""),
+            ahead=ahead,
         ))
     return out

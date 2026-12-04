@@ -9,3 +9,9 @@ dist/
 signal_patterns.json
 signal_intersections.csv
 signal_intersections.csv.next
+
+# Vercel 배포 때만 쓰는 공공데이터 원본 파일 (api/index.py 참고). 저장소에는 넣지 않는다
+deploy-data/
+
+.vercel
+.env*

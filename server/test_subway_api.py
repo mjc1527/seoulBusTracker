@@ -66,3 +66,63 @@ def test_same_station_transfer_without_distance_uses_default(monkeypatch):
     asyncio.run(subway_api.transfer_answer(None, _leg(), 0.0, 0.0, [], "7"))
     assert seen["my"]["walk"] == trip.SUBWAY_TRANSFER_SEC
     assert seen["my"]["run"] == trip.SUBWAY_TRANSFER_SEC * 0.6
+
+
+def test_line_segments_draws_each_neighbor_pair_once():
+    # 가-나-다 + 나-라 갈래. 좌표 모르는 라는 빠진다
+    net = SimpleNamespace(adjacent={"7": {"가": {"나"}, "나": {"가", "다", "라"}, "다": {"나"}, "라": {"나"}}})
+    where = {"가": (37.0, 127.0), "나": (37.1, 127.0), "다": (37.2, 127.0)}
+    coords = SimpleNamespace(find=lambda line, name: where.get(name))
+    got = subway_api.line_segments(net, coords, "7")
+    assert sorted(got) == [[[37.0, 127.0], [37.1, 127.0]], [[37.1, 127.0], [37.2, 127.0]]]
+    assert subway_api.line_segments(net, coords, "9") == []
+
+
+def test_approach_points_follow_the_line_in_order(monkeypatch):
+    monkeypatch.setattr(subway_api.subway, "line_path", lambda net, line, a, b: ["가", "나", "다"])
+    where = {"가": (37.0, 127.0), "나": (37.1, 127.0), "다": (37.2, 127.0)}
+    coords = SimpleNamespace(find=lambda line, name: where.get(name))
+    assert subway_api.approach_points(None, coords, "7", "가", "다") == [[37.0, 127.0], [37.1, 127.0], [37.2, 127.0]]
+    monkeypatch.setattr(subway_api.subway, "line_path", lambda net, line, a, b: None)
+    assert subway_api.approach_points(None, coords, "7", "가", "없음") == []
+
+
+# ---------------------------------------------------------------- 지하철 실시간 API 아끼기 (하루 1,000번)
+def _quiet_subway(monkeypatch, answer):
+    calls = []
+
+    async def fake_json(client, kind, method, url, **kw):
+        calls.append(url.rsplit("/", 1)[-1])
+        return answer(url)
+
+    monkeypatch.setenv("SEOUL_SUBWAY_KEY", "test")
+    monkeypatch.delenv("SUBWAY_FAKE", raising=False)
+    monkeypatch.setattr(subway_api.ron, "_json", fake_json)
+    monkeypatch.setattr(subway_api.ron, "_cache", {})
+    monkeypatch.setattr(subway_api, "data", lambda: None)
+    monkeypatch.setattr(subway_api, "_quota_until", 0.0)
+    monkeypatch.setattr(subway_api, "_good_names", {})
+    return calls
+
+
+def test_quota_answer_stops_calls_until_midnight(monkeypatch):
+    calls = _quiet_subway(monkeypatch, lambda url: {"errorMessage": {"status": 500, "code": "ERROR-337",
+                                                                      "message": "일일 호출건수 최대 1000건"}})
+    assert asyncio.run(subway_api.fetch_station_trains(None, "7", "숭실대입구")) == []
+    assert subway_api.quota_out() and len(calls) == 1          # 다른 이름 후보도 부르지 않는다
+    asyncio.run(subway_api.fetch_station_trains(None, "7", "숭실대입구"))
+    assert len(calls) == 1                                     # 자정까지 더 부르지 않는다
+    left = subway_api._quota_until - subway_api.time.time()
+    assert 0 < left <= 24 * 3600
+
+
+def test_station_name_that_answered_is_remembered(monkeypatch):
+    calls = _quiet_subway(monkeypatch, lambda url: {"realtimeArrivalList": [{}]} if url.endswith("%EC%97%AD") else {})
+    monkeypatch.setattr(subway_api, "_api_names", lambda line, name: ["숭실대입구(살피재)", "숭실대입구역"])
+    asyncio.run(subway_api.fetch_station_trains(None, "7", "숭실대입구"))
+    assert len(calls) == 2                                     # 처음에는 첫 후보가 헛돌았다
+    asyncio.run(subway_api.fetch_station_trains(None, "7", "숭실대입구"))
+    assert len(calls) == 2                                     # 60초 안에는 기억한 것을 쓴다
+    subway_api.ron._cache.clear()
+    asyncio.run(subway_api.fetch_station_trains(None, "7", "숭실대입구"))
+    assert len(calls) == 3 and calls[-1].endswith("%EC%97%AD")  # 답한 이름만 부른다

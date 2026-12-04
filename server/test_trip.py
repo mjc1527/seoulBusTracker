@@ -4,6 +4,8 @@
 """
 from datetime import datetime
 
+import time
+
 import pytest
 
 import runornot
@@ -92,6 +94,24 @@ def test_reach_sec_extends_from_the_last_stop_where_the_bus_is_listed():
     assert reach_sec(etas, None, 20, 10, 300, 100) == (300 + 10 * 100, True)  # 버스를 모른다: 탈 곳에서 늘림
 
 
+def test_stop_pace_uses_each_stretchs_own_time():
+    # A: 10→11은 60초, B: 11→14를 600초(구간마다 200초, 막히는 곳). 노선 가운데 값 하나로는 이 차이를 못 본다
+    etas = {"A": [(10, 100), (11, 160)], "B": [(11, 50), (14, 650)]}
+    pace = trip.stop_pace(etas)
+    assert pace.seg == {10: 60, 11: 200, 12: 200, 13: 200}
+    assert pace.travel(10, 14) == 60 + 3 * 200
+    assert pace.travel(14, 16) == 2 * pace.rate                     # 자료 없는 구간은 가운데 값
+    assert trip.stop_pace(etas, skip="B").seg == {10: 60}            # 그 차 자신의 값은 빼고 잴 수 있다
+
+
+def test_buses_behind_extends_with_the_stretch_times():
+    etas = {"A": [(10, 100), (11, 160)], "B": [(11, 50), (14, 650)], "C": [(9, 40)]}
+    got = trip.buses_behind(etas, 14, trip.stop_pace(etas), {"B"})
+    # C는 9번에 40초. 9→10은 자료가 없어 가운데 값, 10→11은 60초, 11→14는 200초씩
+    assert [a.veh_id for a in got] == ["A", "C"]
+    assert got[1].eta_sec == 40 + trip.stop_pace(etas).rate + 60 + 600
+
+
 def arr(veh, eta):
     return Arrival(veh, eta, None, "", False)
 
@@ -156,6 +176,26 @@ def test_plan_with_a_transfer_waits_for_the_next_routes_bus():
     # 같은 정류소에서 갈아탄다(걷기 0초). 1,300 + 여유 30초 뒤에 오는 첫 버스는 Y(1,500초).
     assert b["walkToSec"] == 0 and b["boardInSec"] == 1500 and b["waitSec"] == 200
     assert b["alightInSec"] == 1900 and not b["estimated"]
+    assert (a["busSource"], b["busSource"], p["unsureLegs"]) == ("live", "live", [])
+
+
+def test_plan_marks_a_transfer_bus_that_is_not_a_real_vehicle():
+    # 갈아탈 정류소에 두 대(X 1,000초·Y 1,200초)뿐인데 1,300초에 내린다. 앞 정류소에 보이는 차도 없다.
+    # 다음 버스는 배차 간격(200초)으로 1,400초라고 칠 수밖에 없다 → 실제 차가 아니라고 표시한다 (2026-12-03 "가서 버스가 안 오면?")
+    two = parse_candidates([{"time": "54", "distance": "1", "pathList": [
+        leg(), leg(route="100100057", name="360", fid="101000007", tid="T2")]}])[0]
+    second_items = [row("101000007", 5, "X", 1000, "Y", 1200), row("T2", 9, "Y", 1600)]
+    p = plan(two, first("walk"), {"100100081": ROUTE_ITEMS, "100100057": second_items}, DEST_AT_ALIGHT, NOW)
+    b = p["legs"][1]
+    assert b["boardInSec"] == 1400 and b["busSource"] == "headway" and b["estimated"]
+    assert p["unsureLegs"] == [1]
+
+
+def test_rank_puts_routes_on_real_buses_before_any_route_on_a_guessed_bus():
+    def p(total, name, unsure=()):
+        return {"totalSec": total, "apiMinutes": 30, "legs": [{"routeName": name}], "unsureLegs": list(unsure)}
+    got = rank([p(1000, "guess", [0]), p(3000, "real slow"), p(1200, "real"), p(None, "unknown")])
+    assert [x["legs"][0]["routeName"] for x in got] == ["real", "real slow", "guess", "unknown"]
 
 
 def test_rank_puts_unknown_last_and_keeps_one_per_route_numbers():
@@ -194,7 +234,12 @@ def client(monkeypatch):
         return None   # TMAP 장소 검색은 부르지 않는다 (.env에 키가 있어도). 쓰는 테스트에서 따로 바꿔 끼운다
 
     monkeypatch.setattr(trip_api, "_seoul", fake_seoul)
+    async def no_stinfo(client, op, params, key):
+        return None   # 근처 정류소·노선(정류소정보조회)도 부르지 않는다. 안 막으면 테스트가 서울시 서버를 실제로 불러
+                      # 한 번에 1~2초, 느릴 땐 몇 분씩 걸렸다 (2026-12-04)
+
     monkeypatch.setattr(trip_api, "_tmap_places", no_tmap)
+    monkeypatch.setattr(trip_api, "_stinfo", no_stinfo)
     monkeypatch.setattr(ron, "fetch_arrivals", fake_arrivals)
     monkeypatch.setattr(ron, "fetch_walk", fake_walk)
     # 가짜 도착 예측은 NOW(12-02 14:00)에 만든 것이다. 서버의 "지금"도 NOW로 고정해야 날짜·시각과 상관없이 같은 답이 나온다
@@ -500,3 +545,270 @@ def test_subway_frontier_splits_catchable_and_missed_trains():
     assert [o["vehId"] for o in options] == ["7002"]
     assert options[0]["mode"] == "subway" and options[0]["toward"] == "남성 방면"
     assert [m["vehId"] for m in missed] == ["7001"]
+
+
+# ---------------------------------------------------------------- 갈아타러 걷는 길·마지막에 걷는 길
+def test_plan_uses_walks_found_in_advance_for_the_last_walk():
+    dest = (37.5600, 126.9729)   # 내릴 곳에서 북쪽으로 약 520 m
+    plain = plan(ONE, first("run"), {"100100081": ROUTE_ITEMS}, dest, NOW)
+    assert plain["endCrossings"] is None and plain["endWalkSec"] == round(trip.walk_sec(37.5553, 126.9729, *dest))
+    marks = [{"lat": 37.557, "lng": 126.9729, "kind": "signal"}]
+    walks = {trip.seg_key(37.5553, 126.9729, *dest): {"sec": 600.0, "crossings": marks}}
+    p = plan(ONE, first("run"), {"100100081": ROUTE_ITEMS}, dest, NOW, walks=walks)
+    assert p["endWalkSec"] == 600 and p["endCrossings"] == marks
+    assert p["totalSec"] == plain["totalSec"] - plain["endWalkSec"] + 600
+
+
+def test_walk_segments_skip_the_same_stop_and_the_first_walk():
+    two = parse_candidates([{"time": "40", "distance": "6000", "pathList": [
+        leg(), leg(route="100100082", name="750A", fid="101000007", tid="102000001")]}])[0]
+    # 같은 정류소에서 갈아타면 걷는 구간이 없다. 남는 것은 마지막 정류소 → 목적지 하나
+    assert trip.walk_segments(two, (37.6, 126.98)) == [(37.5553, 126.9729, 37.6, 126.98)]
+
+
+# ---------------------------------------------------------------- 다시 계산할 후보 고르기 (2026-12-03)
+def _cand(route, fid, tid, minutes, sub=None):
+    legs = [trip.Leg(route, route, fid, "탈곳", 37.49, 126.96, tid, "내릴곳", 37.5, 126.96)]
+    if sub:
+        legs.append(trip.Leg("subway:7", "7호선", tid, "역", 37.5, 126.96, sub, "고속터미널", 37.5, 127.0, "subway", "7", 5))
+    return Candidate(tuple(legs), float(minutes), 0.0)
+
+
+def test_pick_candidates_counts_one_path_once_and_cuts_by_time():
+    # 정보과학관 → 고속터미널 (2026-12-03 실제 응답의 모양): 버스 번호만 다른 같은 길이 앞자리를 차지하고, 남성역 길은 12번째
+    same = [_cand(r, "레지던스홀", "숭실대입구", 22, sub="T") for r in ("742", "752", "040", "6019")]
+    middle = [_cand(r, "중문", "숭실대입구", 26, sub="T") for r in ("753", "A01")]
+    namseong = _cand("동작14", "후문", "남성", 28, sub="T")
+    slow = _cand("5517", "봉천고개", "숭실대입구", 33, sub="T")
+    got = trip.pick_candidates(same + middle + [namseong, slow])
+    names = [c.legs[0].route_name for c in got]
+    assert names == ["742", "752", "040", "753", "A01", "동작14"]   # 같은 길은 3개까지, 33분은 22+10분 밖
+
+
+def test_pick_candidates_caps_paths_and_handles_missing_times():
+    many = [_cand(str(i), f"s{i}", "t", 20 + i * 0.1) for i in range(12)]
+    assert len(trip.pick_candidates(many, max_paths=8)) == 8
+    no_time = [_cand("1", "a", "b", 0), _cand("2", "c", "d", 0)]
+    assert len(trip.pick_candidates(no_time)) == 2              # 시간이 하나도 없으면 그대로
+    assert [c.legs[0].route_name for c in trip.pick_candidates(no_time + [_cand("3", "e", "f", 30)])] == ["3"]
+    assert trip.pick_candidates([]) == []
+
+
+# ---------------------------------------------------------------- 마을버스 "출발대기" 어림 (2026-12-03)
+from arrivals import waiting_estimate  # noqa: E402
+
+_NOW = datetime(2026, 12, 3, 9, 40, tzinfo=KST).timestamp()
+
+
+def _waiting_items(msg="출발대기", term="21", first="20261203060000", last="20261203231300"):
+    """동작14 모양: 1~3번 정류소가 모두 출발대기. 3번이 내 정류소."""
+    return [{"stId": f"S{n}", "staOrd": str(n), "arrmsg1": msg, "arrmsg2": msg, "vehId1": "0", "traTime1": "0",
+             "term": term, "firstTm": first, "lastTm": last} for n in (1, 2, 3)]
+
+
+def test_waiting_estimate_uses_headway_and_stops_from_the_start():
+    w = waiting_estimate(_waiting_items(), "S3", 3, _NOW, 90.0)
+    assert w.headway_sec == 21 * 60
+    assert w.eta_sec == 2 * 90 + 21 * 60 / 2          # 기점에서 두 정류소 + 배차 간격의 절반
+
+
+def test_waiting_estimate_none_when_service_is_over_or_not_waiting():
+    assert waiting_estimate(_waiting_items(last="20261203080000"), "S3", 3, _NOW, 90.0) is None   # 막차 지남
+    assert waiting_estimate(_waiting_items(msg="운행종료"), "S3", 3, _NOW, 90.0) is None
+    before = waiting_estimate(_waiting_items(first="20261203100000"), "S3", 3, _NOW, 90.0)
+    assert before.eta_sec == 20 * 60                                                          # 첫차 전: 첫차까지
+
+
+def test_waiting_estimate_ignores_same_first_and_last_time():
+    # 동작14 2번째 정류소처럼 첫차·막차가 같은 시각(17:24)이면 첫차까지 기다린다고 보지 않는다
+    w = waiting_estimate(_waiting_items(first="20261203172400", last="20261203172400"), "S3", 3, _NOW, 90.0)
+    assert w.eta_sec == 2 * 90 + 21 * 60 / 2
+
+
+def test_waiting_estimate_counts_from_a_mid_route_turnaround():
+    # 6019 모양: 1~4번은 버스가 오고 있고, 5~7번이 "회차대기". 7번이 내 정류소면 5번(회차 지점)부터 센다
+    items = [{"stId": f"S{n}", "staOrd": str(n), "arrmsg1": "3분후[1번째 전]" if n < 5 else "회차대기", "vehId1": "1",
+              "term": "50", "firstTm": "20261203043100", "lastTm": "20261203201200"} for n in range(1, 8)]
+    w = waiting_estimate(items, "S7", 7, _NOW, 190.0)
+    assert w.eta_sec == 2 * 190 + 300               # 회차 지점에서 두 정류소 + 쉬는 시간(배차 간격 절반 25분 대신 5분)
+
+
+def test_plan_first_leg_estimates_a_waiting_village_bus():
+    items = _waiting_items() + [{"stId": "S9", "staOrd": "9", "arrmsg1": "출발대기", "vehId1": "0", "term": "21"}]
+    cand = Candidate((trip.Leg("119900012", "동작14", "S3", "후문", 37.49, 126.96, "S9", "사당중", 37.48, 126.97),), 20, 0)
+    first = {"answer": "unknown", "mySec": {"walk": 120, "run": 80, "sprint": 60}}
+    p = plan(cand, first, {"119900012": items}, (37.48, 126.97), _NOW)
+    assert p["totalSec"] is not None and p["estimated"]
+    assert p["legs"][0]["boardInSec"] == round(2 * 90 + 21 * 30)
+    assert p["legs"][0]["busSource"] == "waiting" and p["unsureLegs"] == [0]
+
+
+# ---------------------------------------------------------------- 직접 잇기: 버스 → 역 → 지하철 (2026-12-03)
+from runornot import Stop  # noqa: E402
+
+
+def _join_world():
+    """7호선 숭실대입구 - 남성 - 이수 - 고속터미널. 버스 742는 정보과학관앞 → 남성역 정류소 → (돌아서) 이수역 정류소."""
+    adj = {"7": {"숭실대입구": {"남성"}, "남성": {"숭실대입구", "이수"}, "이수": {"남성", "고속터미널"},
+                 "고속터미널": {"이수"}}}
+    net = _sd.Network(adj, {}, {("1007", "남성"): "1007000737", ("1007", "고속터미널"): "1007000734"}, {})
+    coords = _sd.StationCoords({("7", "숭실대입구"): (37.4963, 126.9536), ("7", "남성"): (37.4846, 126.9711),
+                                ("7", "이수"): (37.4867, 126.9821), ("7", "고속터미널"): (37.5049, 127.0049)}, {})
+    stops = [Stop(1, "B1", "", "정보과학관앞", 37.4950, 126.9600, "", 0, 0),
+             Stop(2, "B2", "", "남성역", 37.4848, 126.9713, "", 0, 0),
+             Stop(12, "B3", "", "이수역", 37.4869, 126.9822, "", 0, 0)]
+    seoul = [Candidate((trip.Leg("100100118", "742", "B1", "정보과학관앞", 37.4950, 126.9600, "X", "숭실대입구역",
+                                 37.4963, 126.9536), SUB_LEG), 22, 0)]
+    return net, coords, {"100100118": stops}, seoul
+
+
+def test_join_bus_subway_finds_a_transfer_station_seoul_did_not_pick():
+    net, coords, stops, seoul = _join_world()
+    got = trip.join_bus_subway(ROUTE_742, stops, net, coords, (37.4947, 126.9603), (37.5050, 127.0050), seoul)
+    assert len(got) == 1                                          # 노선·호선마다 가장 빠른 것 하나
+    bus, train = got[0].legs
+    assert (bus.route_name, bus.board_name, bus.alight_name) == ("742", "정보과학관앞", "남성역")
+    assert (train.line, train.board_name, train.alight_name, train.hops) == ("7", "남성", "고속터미널", 2)
+    assert train.board_id == "1007000737" and train.route_id == "subway:7" and got[0].api_min > 0
+
+
+def test_join_bus_subway_needs_a_station_near_the_destination():
+    net, coords, stops, seoul = _join_world()
+    assert trip.join_bus_subway(ROUTE_742, stops, net, coords, (37.4947, 126.9603), (37.60, 127.10), seoul) == []
+    assert trip.join_bus_subway(ROUTE_742, stops, None, coords, (37.4947, 126.9603), (37.5050, 127.0050), seoul) == []
+
+
+ROUTE_742 = [("100100118", "742")]
+
+
+def test_join_bus_subway_also_uses_nearby_routes_seoul_never_mentioned():
+    net, coords, stops, _ = _join_world()
+    got = trip.join_bus_subway(ROUTE_742, stops, net, coords, (37.4947, 126.9603), (37.5050, 127.0050), [])
+    assert [c.legs[0].route_name for c in got] == ["742"]     # 서울시 후보가 없어도 근처 노선으로 만든다
+
+
+def test_join_subway_bus_is_the_mirror_for_the_last_leg():
+    # 고속터미널에서 7호선 → 남성역에서 내려 742 → 정보과학관앞. 이수역 정류소는 버스로 한참 앞이라 남성역이 빠르다
+    net, coords, _, _ = _join_world()
+    stops = {"100100118": [Stop(1, "B3", "", "이수역", 37.4869, 126.9822, "", 0, 0),
+                           Stop(11, "B2", "", "남성역", 37.4848, 126.9713, "", 0, 0),
+                           Stop(12, "B1", "", "정보과학관앞", 37.4950, 126.9600, "", 0, 0)]}
+    got = trip.join_subway_bus(ROUTE_742, stops, net, coords, (37.5050, 127.0050), (37.4947, 126.9603))
+    assert len(got) == 1
+    train, bus = got[0].legs
+    assert (train.line, train.board_name, train.alight_name, train.hops) == ("7", "고속터미널", "남성", 2)
+    assert (bus.route_name, bus.board_name, bus.alight_name) == ("742", "남성역", "정보과학관앞")
+    # 서울시가 이미 준 조합(742 남성역 정류소 ← 7호선 남성)은 다시 만들지 않는다
+    seoul = [Candidate((train, bus), 30, 0)]
+    again = trip.join_subway_bus(ROUTE_742, stops, net, coords, (37.5050, 127.0050), (37.4947, 126.9603), seoul)
+    assert all((c.legs[1].board_id, c.legs[0].alight_name) != ("B2", "남성") for c in again)
+
+
+def test_merge_joined_gives_joined_paths_their_own_seats():
+    seoul = [_cand(str(i), f"s{i}", "t", 20 + i, sub="T") for i in range(8)]      # 서울시 길 8개가 자리를 다 채웠다
+    joined = [_cand("742", "B1", "남성", 29, sub="Y"), _cand("752", "B1", "남성", 30, sub="Y"),
+              _cand("9", "x", "y", 45, sub="Y")]                                    # 45분은 20 + 10분 밖
+    got = trip.merge_joined(trip.pick_candidates(seoul), joined)
+    names = [c.legs[0].route_name for c in got]
+    assert "742" in names and "752" in names and "9" not in names
+    assert [c.api_min for c in got] == sorted(c.api_min for c in got)
+    assert trip.merge_joined(seoul, []) == seoul
+
+
+# ---------------------------------------------------------------- 갈아탈 버스: 셋째 이후 버스 (2026-12-03)
+def test_buses_behind_projects_the_third_bus_from_stops_before_mine():
+    # 내 정류소(20번)에는 A(1분)·B(10분)만 나온다. C는 앞 정류소 12번에 5분, 15번에 9분으로 나온다
+    etas = {"A": [(19, 0), (20, 60)], "B": [(18, 400), (20, 600)], "C": [(12, 300), (15, 540)],
+            "D": [(21, 30)]}                                      # D는 이미 지나갔다
+    got = trip.buses_behind(etas, 20, 90.0, {"A", "B"})
+    assert [(a.veh_id, a.eta_sec) for a in got] == [("C", 540 + 5 * 90)]
+
+
+def test_catch_after_uses_the_third_bus_before_guessing_by_headway():
+    two = [Arrival("A", 36, None, "", False), Arrival("B", 612, None, "", False)]
+    third = [Arrival("C", 990, None, "", False)]
+    assert catch_after(two, 900, third) == (990, "C", True)      # 실제 차량, 시간은 이어 잡은 값
+    assert catch_after(two, 100, third) == (612, "B", False)     # 두 대 안에서 타면 그대로
+    t, veh, guess = catch_after(two, 1200, third)
+    assert veh is None and guess and t >= 1200                   # 셋째도 놓치면 배차 간격으로
+
+
+def test_plan_passes_the_walk_lines_it_was_given():
+    two = Candidate((trip.Leg("1", "1", "A", "a", 37.50, 126.96, "B", "b", 37.51, 126.97),), 10, 0)
+    items = [{"stId": "A", "staOrd": "1", "arrmsg1": "3분후[1번째 전]", "vehId1": "V", "traTime1": "180"},
+             {"stId": "B", "staOrd": "5", "arrmsg1": "9분후[4번째 전]", "vehId1": "V", "traTime1": "540"}]
+    dest = (37.515, 126.975)
+    walks = {trip.seg_key(37.51, 126.97, *dest): {"sec": 100, "crossings": [], "path": [[37.51, 126.97], [37.515, 126.975]]}}
+    first = {"answer": "walk", "mySec": {"walk": 60, "run": 40, "sprint": 30}}
+    p = plan(two, first, {"1": items}, dest, time.time(), walks=walks)
+    assert p["endPath"] == [[37.51, 126.97], [37.515, 126.975]]
+    assert plan(two, first, {"1": items}, dest, time.time())["endPath"] is None
+
+
+def test_station_ends_marks_which_end_of_a_walk_is_a_subway_station():
+    import trip_api
+    bus = trip.Leg("1", "752", "A", "a", 37.49, 126.96, "B", "남성역", 37.485, 126.971)
+    train = trip.Leg("subway:7", "7호선", "1", "남성", 37.4846, 126.9711, "2", "고속터미널", 37.5049, 127.0049, "subway", "7", 2)
+    c = Candidate((bus, train), 25, 0)
+    dest = (37.506, 127.006)
+    segs = trip.walk_segments(c, dest)
+    assert [trip_api._station_ends(c, s, dest) for s in segs] == [(False, True), (True, False)]
+
+
+def test_plan_marks_off_hours_and_rank_drops_it():
+    # 새벽A504처럼 내 정류소가 "운행종료"면 그 경로는 지금 탈 수 없다. 다른 경로가 있으면 목록에서 뺀다
+    items = [{"stId": f"S{n}", "staOrd": str(n), "arrmsg1": "운행종료", "vehId1": "0", "term": "0",
+              "firstTm": "20261203033000", "lastTm": "20261203060000"} for n in (1, 2, 3)]
+    cand = Candidate((trip.Leg("101000010", "새벽A504", "S1", "가", 37.49, 126.96, "S3", "나", 37.48, 126.97),), 20, 0)
+    first = {"answer": "unknown", "mySec": {"walk": 120, "run": 80, "sprint": 60}}
+    p = plan(cand, first, {"101000010": items}, (37.48, 126.97), _NOW)
+    assert p["offHours"] and p["totalSec"] is None and "운행하지 않아요" in p["problem"]
+    ok = {**p, "offHours": False, "totalSec": 900, "legs": [{**p["legs"][0], "routeName": "6515"}]}
+    assert [r["legs"][0]["routeName"] for r in trip.rank([p, ok])] == ["6515"]
+    assert len(trip.rank([p])) == 1                 # 다 운행하지 않으면 남긴다 (왜 없는지 보이게)
+
+
+def test_access_sec_uses_the_middle_like_the_run_or_not_answer():
+    # 경로 순위의 역 안 시간은 달릴지 말지 판정(subway.platform_times)과 같은 가운데 값이다 (2026-12-03, 전에는 가장 늦은 끝)
+    import subway
+    from trip import access_sec
+    lo, hi = subway.station_access(17.0, "walk")   # 깊이를 모르는 역은 가운데 깊이(17 m)로
+    assert access_sec(None, "7", "어딘가") == (lo + hi) / 2
+
+
+def _line7(names):
+    """동쪽으로 1 km마다 역 하나인 가짜 7호선. 역 ID는 1007000 + 순번."""
+    from subway_data import Network, StationCoords
+    adjacent = {n: set() for n in names}
+    for a, b in zip(names, names[1:]):
+        adjacent[a].add(b)
+        adjacent[b].add(a)
+    coords = {("7", n): (37.5, 127.0 + i * 0.0113) for i, n in enumerate(names)}
+    net = Network({"7": adjacent}, {"7": list(names)}, {("1007", n): str(1007000 + i) for i, n in enumerate(names)},
+                  {str(1007000 + i): n for i, n in enumerate(names)})
+    from trip import SubwayCtx
+    return SubwayCtx(net, StationCoords(coords, {}), [], [], {}), coords
+
+
+def test_best_alight_picks_the_station_nearest_in_time_on_the_same_direction():
+    # 서울시는 내릴 역을 하나만 준다(2026-12-03 숭실대 → 고속터미널: 숭실대입구에서 타면 반포).
+    # 같은 노선·같은 방향의 역 가운데 "열차 + 역 안 + 곧은 거리 걷기"가 가장 작은 역에서 내리게 바꾼다.
+    from trip import Leg, best_alight
+    ctx, at = _line7(["서쪽", "가", "나", "다", "라"])
+    def cand(board, alight):
+        return Candidate((Leg("subway:7", "7호선", "1", board, *at[("7", board)], "2", alight, *at[("7", alight)],
+                              "subway", "7", 1),), 20, 0)
+    near_da = (37.5003, at[("7", "다")][1])           # 다역 바로 옆
+    moved = best_alight(cand("가", "라"), ctx, near_da).legs[-1]
+    assert (moved.alight_name, moved.alight_id, moved.hops) == ("다", "1007003", 2)
+    assert moved.alight_lat == at[("7", "다")][0]
+    assert best_alight(cand("가", "나"), ctx, near_da).legs[-1].alight_name == "다"   # 더 가서 내린다
+    same = cand("가", "다")
+    assert best_alight(same, ctx, near_da) == same                                    # 이미 가장 낫다
+    # 반대 방향 역(서쪽)은 목적지 옆이어도 고르지 않는다
+    near_west = (37.5003, at[("7", "서쪽")][1])
+    assert best_alight(cand("가", "라"), ctx, near_west).legs[-1].alight_name == "나"
+    # 버스로 끝나는 후보·노선 연결을 모를 때는 그대로
+    bus = Candidate((Leg("100100117", "752", "1", "a", 37.5, 127.0, "2", "b", 37.5, 127.01),), 20, 0)
+    assert best_alight(bus, ctx, near_da) == bus
+    assert best_alight(same, None, near_da) == same
