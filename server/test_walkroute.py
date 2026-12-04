@@ -9,6 +9,7 @@ from walkroute import (
     Crossing,
     crosswalks_on_route,
     match_crossing,
+    unsignalized,
     parse_tmap_route,
     crosswalks_with_signals,
     intersections_on_route,
@@ -270,8 +271,8 @@ def test_crosswalks_with_signals_falls_back_to_the_data_file():
 
 def test_crosswalks_with_signals_counts_what_it_cannot_know():
     route = parse_tmap_route(ROUTE)
-    # 신호 교차로가 곁에 있는데 계산에 쓸 값을 못 얻었고, 횡단보도 자료에도 신호 줄이 없다 → 신호를 알 수 없다.
-    assert crosswalks_with_signals(route, [NO_SIGNAL], [GATE], {}, {}, DEPARTED) == ([], 1)
+    # 신호 교차로가 곁에 있어도, 둘레 20 m의 자료가 모두 "보행등 없음"이면 기다리지 않는다 (2026-12-03 서울시 자료)
+    assert crosswalks_with_signals(route, [NO_SIGNAL], [GATE], {}, {}, DEPARTED) == ([], 0)
     assert crosswalks_with_signals(route, [], [GATE], {}, {}, DEPARTED) == ([], 1)
     # 신호 교차로가 없고 자료에 신호등이 없는 줄만 있다 → 기다리지 않는 횡단보도다.
     assert crosswalks_with_signals(route, [NO_SIGNAL], [], {}, {}, DEPARTED) == ([], 0)
@@ -459,3 +460,19 @@ def test_with_underground_adds_station_to_exit_walk():
     back = parse_tmap_route(with_underground(data, station, gate, at_end=True))
     assert 325 < back.total_m < 335 and back.crossings[0].at_m < 105  # 끝에 붙였다
     assert 99 < underground_m(station, gate) < 101 and underground_m(station, None) == 0
+
+
+def test_unsignalized_only_when_every_nearby_row_says_no_signal():
+    crossing = parse_tmap_route(ROUTE).crossings[0]
+    assert unsignalized(crossing, [NO_SIGNAL])
+    assert not unsignalized(crossing, [NO_SIGNAL, SIGNAL])   # 보행등 있는 줄이 곁에 있으면 0초로 보지 않는다
+    assert not unsignalized(crossing, [])                    # 자료가 없으면 모른다
+    assert not unsignalized(crossing, [FAR._replace(has_signal=False)])  # 멀리 있는 줄은 이 횡단보도가 아니다
+
+
+def test_match_crossing_prefers_a_row_with_signal_times():
+    crossing = parse_tmap_route(ROUTE).crossings[0]
+    untimed = SIGNAL._replace(crosswalk_id="서울1", green_sec=None, red_sec=None, lat=SIGNAL.lat + 0.00001)
+    near_untimed = SIGNAL._replace(lat=SIGNAL.lat + 0.0001)          # 시간이 적힌 줄이 조금 더 멀다
+    assert match_crossing(crossing, [untimed, near_untimed]) == near_untimed
+    assert match_crossing(crossing, [untimed]) == untimed

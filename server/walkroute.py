@@ -21,6 +21,7 @@ import runornot
 from crosswalks import CrosswalkInfo, to_crosswalk
 from geometry import distance_m
 from runornot import Crosswalk, Signal
+from signal_wait import guess_wait
 from signals import Intersection, names_for_crossing, nearest_intersection, pick_for_crossing, relative_to
 from signalstore import contradicts, get_pattern, patterns_at
 
@@ -202,7 +203,10 @@ def cut_at_exit(data, exits, at_end: bool = True, radius_m: float = EXIT_TOUCH_M
     return data, None
 
 
-WALK_REUSE_M = 30.0   # 받아 둔 걷는 길에서 이 거리 안에 있으면 그 길을 지금 위치부터 잘라 다시 쓴다
+# 받아 둔 걷는 길에서 이 거리 안에 있으면 그 길을 지금 위치부터 잘라 다시 쓴다.
+# 30 m였을 때는 서울 큰길(폭 20~30 m) 건너편에 서 있어도 같은 길로 봐서, 건널 필요 없는 횡단보도가 남거나
+# 건너야 할 횡단보도가 빠졌다 (2026-12-04 버그 점검). 바깥 GPS 오차(10 m 안팎)는 넘고 길 폭보다는 좁게 둔다
+WALK_REUSE_M = 15.0
 
 
 def walk_from(data, start: tuple[float, float], radius_m: float = WALK_REUSE_M):
@@ -331,13 +335,42 @@ def match_crossing(
     spots = [first, last, ((first[0] + last[0]) / 2, (first[1] + last[1]) / 2)]
 
     best, best_m = None, max_m
+    timed, timed_m = None, max_m
     for info in infos:
         if signal_only and not info.has_signal:
             continue
         d = min(distance_m(lat, lng, info.lat, info.lng) for lat, lng in spots)
         if d <= best_m:
             best, best_m = info, d
-    return best
+        if signal_only and info.green_sec is not None and info.red_sec is not None and d <= timed_m:
+            timed, timed_m = info, d
+    # 신호등 있는 줄 가운데 신호 시간이 적힌 줄(전국 자료)을 먼저 쓴다. 서울시 자료의 줄은 시간이 비어 있다 (build_crosswalks.py)
+    return timed or best
+
+
+FREE_MATCH_M = 20.0   # 횡단보도 둘레 이 안의 자료가 모두 "보행등 없음"이면 기다리지 않는 횡단보도로 본다
+
+
+def unsignalized(crossing: Crossing, infos: list[CrosswalkInfo], max_m: float = FREE_MATCH_M) -> bool:
+    """걷는 길의 횡단보도가 보행등이 없는 곳인가: 건너는 길의 양 끝·가운데에서 max_m 안에 자료의 줄이 있고,
+    그 줄들이 모두 보행등 없음일 때만 True (2026-12-03 서울시 횡단보도 자료로 서울 전체에서 쓸 수 있게 됨).
+    보행등 있는 줄이 하나라도 가까이 있으면 False — 옆 횡단보도를 잘못 집어 0초로 빠르게 답하지 않게.
+    "보행등 없음"이라도 면 양 끝에 보행등이 있는 줄(pole_ends)이 가까이 있으면 False (2026-12-04)."""
+    if not crossing.path:
+        return False
+    first, last = crossing.path[0], crossing.path[-1]
+    spots = [first, last, ((first[0] + last[0]) / 2, (first[1] + last[1]) / 2)]
+    near = [i for i in infos if min(distance_m(a, b, i.lat, i.lng) for a, b in spots) <= max_m]
+    return bool(near) and not any(i.has_signal or i.pole_ends for i in near)
+
+
+def pole_ends_near(crossing: Crossing, infos: list[CrosswalkInfo], max_m: float = FREE_MATCH_M) -> bool:
+    """건너는 길의 양 끝·가운데에서 max_m 안에 보행등추정 줄이 있나 (2026-12-04)."""
+    if not crossing.path:
+        return False
+    first, last = crossing.path[0], crossing.path[-1]
+    spots = [first, last, ((first[0] + last[0]) / 2, (first[1] + last[1]) / 2)]
+    return any(i.pole_ends and min(distance_m(a, b, i.lat, i.lng) for a, b in spots) <= max_m for i in infos)
 
 
 def crosswalks_on_route(
@@ -364,7 +397,7 @@ def crosswalks_on_route(
     for crossing in route.crossings:
         info = match_crossing(crossing, infos)
         if info is None:
-            if match_crossing(crossing, infos, signal_only=False) is None:
+            if match_crossing(crossing, infos, signal_only=False) is None or pole_ends_near(crossing, infos):
                 unknown += 1
             continue
         made = to_crosswalk(info, crossing.at_m, signals.get(info.crosswalk_id))
@@ -410,6 +443,7 @@ def crosswalks_with_signals(
     departed_at: float,
     max_m: float = 40.0,
     marks: list | None = None,
+    guesses: list | None = None,
 ) -> tuple[list[Crosswalk], int]:
     """걷는 길 위의 횡단보도를, 받아 온 실시간 신호와 재 둔 모양으로 runornot.time_to_stop()에 넣을 목록으로 만든다.
 
@@ -431,7 +465,7 @@ def crosswalks_with_signals(
                                       어느 방향인지도 모르면 재 둔 방향들 가운데 빨강이 가장 긴 것을 쓴다
         3. 횡단보도 자료               crosswalks_on_route()처럼 "0초 ~ 자료의 빨강 시간"으로 계산한다
         4. 아무것도 없다               목록에 넣지 않고, 신호를 알 수 없는 횡단보도로 센다.
-                                      부르는 쪽이 한 곳마다 runornot.UNKNOWN_SIGNAL_WAIT_SEC을 더한다
+                                      부르는 쪽이 한 곳마다 어림한 기다림(guesses)을 더한다
 
     재 둔 모양을 자료보다 먼저 쓰는 까닭: 횡단보도 자료의 좌표는 주소의 점이라 큰 교차로에서는 옆의 횡단보도가 잡히고,
     자료의 빨강 시간은 실제보다 짧은 곳이 있었다(62초와 34.5초가 번갈아 나오는 곳에 34초만 적혀 있었다).
@@ -439,12 +473,23 @@ def crosswalks_with_signals(
     횡단보도의 길이는 걷는 길에서 온 값을 쓴다.
 
     marks에 빈 목록을 주면 횡단보도마다 지도에 띄울 표시 하나씩을 가는 순서대로 담는다 (crossing_mark).
+    guesses에 빈 목록을 주면 신호를 알 수 없는 횡단보도마다 기다릴 시간의 어림(signal_wait.guess_wait, 초)을 담는다.
+    곁의 C-ITS 교차로·횡단보도 길이·시간(시)으로 어림한다. 부르는 쪽은 30초씩 대신 이 값들의 합을 더한다.
     """
     result = []
+
+    def unknown_here(item):   # 지금 보고 있는 crossing의 어림을 담는다
+        if guesses is not None:
+            guesses.append(guess_wait(item.itst_id if item is not None else None, crossing.length_m, departed_at))
+
     unknown = 0
     for crossing in route.crossings:
+        if unsignalized(crossing, infos):
+            _add_mark(marks, crossing, "free")   # 보행등이 없다: 기다리지 않는다
+            continue
         made = None
         changed = False
+        button = push_button_near(crossing, infos)
         middle = _middle(crossing)
         item = nearest_intersection(middle[0], middle[1], intersections, max_m) if middle else None
         got_row = received.get(item.itst_id) if item is not None else None
@@ -476,27 +521,39 @@ def crosswalks_with_signals(
             if info is None:
                 # 신호 교차로가 곁에 있는데 계산에 쓸 값을 얻지 못했거나, 자료에 아무 줄도 없으면 신호를 알 수 없는 것이다.
                 # 자료에 신호등이 없는 줄만 있고 신호 교차로도 없으면 기다리지 않는 횡단보도다.
-                if item is not None or match_crossing(crossing, infos, signal_only=False) is None:
+                if (item is not None or match_crossing(crossing, infos, signal_only=False) is None
+                        or pole_ends_near(crossing, infos)):
                     unknown += 1
-                    _add_mark(marks, crossing, "unknown", itst=item)
+                    unknown_here(item)
+                    _add_mark(marks, crossing, "unknown", itst=item, button=button)
                 else:
                     _add_mark(marks, crossing, "free")
                 continue
             made = to_crosswalk(info, crossing.at_m)
             if made is None:
                 unknown += 1
-                _add_mark(marks, crossing, "unknown", itst=item)
+                unknown_here(item)
+                _add_mark(marks, crossing, "unknown", itst=item, button=button)
                 continue
             if crossing.length_m > 0:
                 made = made._replace(length_m=crossing.length_m)
             source = "data"
         result.append(made)
-        _add_mark(marks, crossing, "signal", made, source, itst=item)
+        _add_mark(marks, crossing, "signal", made, source, itst=item, button=button)
     return result, unknown
 
 
+def push_button_near(crossing: Crossing, infos: list[CrosswalkInfo], max_m: float = FREE_MATCH_M) -> bool:
+    """건너는 길의 양 끝·가운데에서 max_m 안에 버튼식(보행자작동신호기) 횡단보도 줄이 있나 (2026-12-04)."""
+    if not crossing.path:
+        return False
+    first, last = crossing.path[0], crossing.path[-1]
+    spots = [first, last, ((first[0] + last[0]) / 2, (first[1] + last[1]) / 2)]
+    return any(i.push_button and min(distance_m(a, b, i.lat, i.lng) for a, b in spots) <= max_m for i in infos)
+
+
 def crossing_mark(crossing: Crossing, kind: str, made: Crosswalk | None = None, source: str | None = None,
-                  itst: Intersection | None = None) -> dict | None:
+                  itst: Intersection | None = None, button: bool = False) -> dict | None:
     """지도에 띄울 횡단보도 표시 하나. 위치가 없으면 None.
 
         kind     signal: 신호등이 있다 · free: 신호등이 없다(기다리지 않는다) · unknown: 신호를 알 수 없다
@@ -504,6 +561,7 @@ def crossing_mark(crossing: Crossing, kind: str, made: Crosswalk | None = None, 
         lightAt  live일 때 받은 순간의 신호 {"green", "remainSec"}
         itstId   곁에 신호 교차로가 있으면 그 번호. 화면이 아이콘을 누르면 이 번호와 ends로 지금 신호를 묻는다 (/api/signal)
         ends     건너는 길의 처음과 끝 [[위도, 경도], [위도, 경도]]. 교차로의 어느 방향 신호인지 고를 때 쓴다
+        button   버튼을 눌러야 초록이 오는 횡단보도(보행자작동신호기)인가. 화면·소리가 "버튼을 누르세요"를 알릴 때 쓴다
     """
     middle = _middle(crossing)
     if middle is None:
@@ -512,7 +570,8 @@ def crossing_mark(crossing: Crossing, kind: str, made: Crosswalk | None = None, 
             "lengthM": round(crossing.length_m), "kind": kind, "source": source,
             "greenSec": None, "redSec": None, "pattern": None, "lightAt": None,
             "itstId": itst.itst_id if itst is not None else None,
-            "ends": [[round(p[0], 6), round(p[1], 6)] for p in (crossing.path[0], crossing.path[-1])]}
+            "ends": [[round(p[0], 6), round(p[1], 6)] for p in (crossing.path[0], crossing.path[-1])],
+            "button": button}
     if made is not None:
         mark["greenSec"], mark["redSec"] = round(made.green_sec), round(made.red_sec)
         if made.pattern:
@@ -523,8 +582,8 @@ def crossing_mark(crossing: Crossing, kind: str, made: Crosswalk | None = None, 
 
 
 def _add_mark(marks: list | None, crossing: Crossing, kind: str, made: Crosswalk | None = None,
-              source: str | None = None, itst: Intersection | None = None) -> None:
+              source: str | None = None, itst: Intersection | None = None, button: bool = False) -> None:
     if marks is not None:
-        mark = crossing_mark(crossing, kind, made, source, itst)
+        mark = crossing_mark(crossing, kind, made, source, itst, button)
         if mark is not None:
             marks.append(mark)
