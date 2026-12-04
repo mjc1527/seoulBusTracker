@@ -1389,8 +1389,10 @@ export default function TripCard({ onPosition, onTripChange }) {
         </>
       )}
 
-      {/* 걸어서 가는 길 (2026-12-04): 추천 줄 · 걷는 길 한 줄 · 횡단보도와 신호 대기. 길과 횡단보도 신호는 지도에 */}
-      {walking && plan?.walk && <WalkGuide walk={plan.walk} at={plan.plannedAt} dest={dest} />}
+      {/* 걸어서 가는 길 (2026-12-04): 추천 줄 · 걷는 길 한 줄. 횡단보도와 신호 대기는 걷는 길 줄을 눌러 자세히 보기를 펼쳐야 보인다(2026-12-04 사용자 결정). 길과 횡단보도 신호는 지도에 */}
+      {walking && plan?.walk && (
+        <WalkGuide walk={plan.walk} at={plan.plannedAt} dest={dest} open={showMore} onToggle={() => setShowMore(!showMore)} />
+      )}
 
       {/* 안내를 시작하지 못했을 때(위치를 못 받았거나 서버 오류): 후보를 눌러 다시 시작할 수 있다 */}
       {plan && !ride && !walking && !busy && candidates.length > 0 && (
@@ -1653,8 +1655,8 @@ function useTick(ms) {
 }
 
 // 걸어서 가는 길 안내. 추천 줄은 버스 안내와 같은 꼴(추천 · 도착 시각 · 걸리는 시간)이다.
-// 걸리는 시간에는 실제 걷는 길(TMAP)과 횡단보도 신호 대기가 들어 있다. 신호 대기만 따로 한 줄로 알린다
-function WalkGuide({ walk, at, dest }) {
+// 걸리는 시간에는 실제 걷는 길(TMAP)과 횡단보도 신호 대기가 들어 있다. 신호 대기는 걷는 길 줄을 눌러 펼친 자세히에만 보인다
+function WalkGuide({ walk, at, dest, open, onToggle }) {
   useTick(15_000);
   const left = Math.max(0, (at + walk.totalSec * 1000 - Date.now()) / 1000);
   const waitMin = Math.round(walk.waitSec / 60);
@@ -1665,16 +1667,33 @@ function WalkGuide({ walk, at, dest }) {
         <span className="oth-time">{clockAfter(at, walk.totalSec)}</span>
         <span className="oth-dur">{minutes(left)} 예상</span>
       </p>
-      <ol className="trip-legs">
-        <li className="now">
-          🚶 <b>걸어서</b> {dest?.name ?? "목적지"}까지 {meters(walk.walkM)}
-        </li>
-      </ol>
-      <p className="trip-walk-facts">
-        {walk.crosswalkCount > 0
-          ? `횡단보도 ${walk.crosswalkCount}곳${waitMin > 0 ? ` · 신호 대기 약 ${waitMin}분 포함` : " · 신호 대기 거의 없음"}`
-          : "건너는 횡단보도 없음"}
-      </p>
+      <div
+        className={`trip-walk-row${open ? " open" : ""}`}
+        role="button"
+        tabIndex={0}
+        aria-expanded={open}
+        aria-label="자세히 보기"
+        onClick={onToggle}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onToggle();
+          }
+        }}
+      >
+        <ol className="trip-legs">
+          <li className="now">
+            🚶 <b>걸어서</b> {dest?.name ?? "목적지"}까지 {meters(walk.walkM)}
+          </li>
+        </ol>
+      </div>
+      {open && (
+        <p className="trip-walk-facts">
+          {walk.crosswalkCount > 0
+            ? `횡단보도 ${walk.crosswalkCount}곳, ${waitMin > 0 ? `신호 대기 약 ${waitMin}분 포함` : "신호 대기 거의 없음"}`
+            : "건너는 횡단보도 없음"}
+        </p>
+      )}
       {walk.source === "straight" && <p className="ron-warn">걷는 길을 받지 못해 곧은 거리로 어림했어요.</p>}
     </>
   );
