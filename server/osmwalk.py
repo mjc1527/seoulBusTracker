@@ -40,6 +40,8 @@ SNAP_TRIES = 3
 # 2026-12-04 숭실대 신양관 → 숭실대입구역: 앱이 건물 뒤 길에서 출발했다. OSM 입구 표시는 건물의 약 3%뿐이라(서울 27.9만 채 중
 # 7,890채, 숭실대는 0) 표시가 없으면 테두리에서 길과 맞닿은 곳(EXIT_SNAP_M 안)을 EXIT_STEP_M 간격으로 입구 후보로 둔다.
 # 어느 입구로 나갈지는 길찾기가 정한다: 건물 안 거리 + 바깥 길이 가장 짧은 입구 = 가야 할 곳 쪽 입구.
+POCKET_MOUTH_M = 10.0       # 안뜰이 트인 쪽(볼록 껍질의 건물 벽이 아닌 변) 바깥 이 안도 안뜰로 본다. 휴대폰 위치가 5~10 m 흔들려
+                            # 껍질 선 안팎을 오가면 길이 90 m ↔ 240 m로 바뀌었다 (2026-12-04 숭실대 레지던스홀)
 INDOOR_FACTOR = 1.3         # 건물 안에서 걷는 거리 / 곧은 거리 (복도가 곧지 않다)
 EXIT_SNAP_M = 60.0          # 입구 자리에서 이 안의 길에 붙인다. 20 m로 두었더니 길이 조금 먼 쪽 벽은 후보에서 빠져
 #   반대쪽으로 나가 185 m 돌았다 (2026-12-04 서울 곳곳 점검 #35). 대신 입구→길 곧은 선이 다른 건물을 뚫으면 버린다
@@ -144,7 +146,7 @@ class Graph:
 
     def pocket_of(self, lat: float, lng: float) -> int | None:
         """(lat, lng)가 큰 건물의 오목한 안쪽(ㄷ·ㅁ자 안뜰)에 있으면 그 건물 번호 (겹치면 작은 것). 없으면 None.
-        건물 테두리 밖이지만 볼록 껍질 안인 곳이다. 건물 곁에서는 위치가 건물 안 대신 안뜰로 잡히기 쉽다
+        건물 테두리 밖이지만 볼록 껍질 안인 곳, 또는 안뜰이 트인 쪽 바로 앞(POCKET_MOUTH_M 안)이다. 건물 곁에서는 위치가 건물 안 대신 안뜰로 잡히기 쉽다
         (2026-12-04 숭실대 레지던스홀: 안뜰로 잡혀 북쪽 안뜰 길로 240 m 돌아 나옴, 정류소는 건물 바로 앞)."""
         best = None
         for k in self.b_cells.get((math.floor(lat / CELL_DEG) << 32) + math.floor(lng / CELL_DEG), ()):
@@ -152,11 +154,28 @@ class Graph:
             if _in_poly(lng, lat, [(x, y) for y, x in poly]):
                 continue
             hull = _hull(poly)
-            if len(hull) >= 3 and _in_poly(lng, lat, [(x, y) for y, x in hull]):
+            if len(hull) >= 3 and (_in_poly(lng, lat, [(x, y) for y, x in hull]) or self._near_mouth(lat, lng, poly, hull)):
                 area = _area(poly)
                 if best is None or area < best[0]:
                     best = (area, k)
         return None if best is None else best[1]
+
+    def _near_mouth(self, lat: float, lng: float, poly: list, hull: list) -> bool:
+        """(lat, lng)가 볼록 껍질 밖 POCKET_MOUTH_M 안이고, 가장 가까운 껍질 변이 건물 벽이 아닌 변(안뜰 어귀를 가로막는 뚜껑)인가."""
+        at = {p: i for i, p in enumerate(poly)}
+        n = len(poly)
+        best = None
+        for a, b in zip(hull, hull[1:] + hull[:1]):
+            ay, ax = (a[0] - lat) * self.m_lat, (a[1] - lng) * self.m_lng
+            by, bx = (b[0] - lat) * self.m_lat, (b[1] - lng) * self.m_lng
+            dy, dx = by - ay, bx - ax
+            L2 = dy * dy + dx * dx
+            t = 0.0 if L2 == 0 else max(0.0, min(1.0, -(ay * dy + ax * dx) / L2))
+            d = math.hypot(ay + t * dy, ax + t * dx)
+            if best is None or d < best[0]:
+                wall = a in at and b in at and (at[a] - at[b]) % n in (1, n - 1)
+                best = (d, not wall)
+        return best is not None and best[0] <= POCKET_MOUTH_M and best[1]
 
     def near(self, lat: float, lng: float) -> tuple[int, float] | None:
         """가장 가까운 점과 거리(m)."""

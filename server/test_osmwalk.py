@@ -516,8 +516,12 @@ def test_courtyard_of_a_c_shaped_building_can_leave_through_the_building(tmp_pat
     assert parse_tmap_route(osmwalk.walk(ll(25, 30), ll(-12, 30))).total_m == pytest.approx(25 + 12, abs=2)
     # 뒤 길로 가면 안뜰에서 그대로 북쪽으로
     assert parse_tmap_route(osmwalk.walk(ll(25, 30), ll(45, 30))).total_m == pytest.approx(20, abs=2)
-    # 건물 볼록 껍질 밖(북쪽 길 너머)은 안뜰이 아니다
-    assert osmwalk.graph().pocket_of(*ll(50, 30)) is None
+    # 트인 쪽 바로 앞(껍질 선 밖 3 m)도 안뜰이다: 휴대폰 위치가 몇 m 흔들려도 같은 길 (2026-12-04 레지던스홀 90 m ↔ 240 m)
+    assert osmwalk.graph().pocket_of(*ll(43, 30)) is not None
+    assert parse_tmap_route(osmwalk.walk(ll(43, 30), ll(-12, 30))).total_m == pytest.approx(43 + 12, abs=2)
+    # 트인 쪽에서 멀리(16 m) 떨어진 곳, 건물 벽 바로 바깥은 안뜰이 아니다
+    assert osmwalk.graph().pocket_of(*ll(56, 30)) is None
+    assert osmwalk.graph().pocket_of(*ll(20, 63)) is None
 
 
 def test_a_mapped_entrance_is_the_only_way_out(tmp_path, monkeypatch):
