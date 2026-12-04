@@ -227,10 +227,13 @@ export function speakAgainOnFirstTouch() {
 }
 
 // 답을 소리로 읽고, 허용돼 있으면 알림도 띄운다.
-// buzz: 진동 무늬 (voice.js의 BUZZ). 주면 말과 함께 떤다
+// buzz: 진동 무늬 (voice.js의 BUZZ). 주면 말과 함께 떤다.
+// 화면이 꺼졌거나(주머니 속) 다른 앱을 보는 중이면 안드로이드 크롬은 navigator.vibrate를 조용히 버린다.
+// 그때는 알림이 떨게 한다: 같은 tag로 바꿔 띄우는 알림은 원래 조용하므로 renotify로 매번 다시 울리게 한다 (2026-12-04 사용자: "진동이 없어")
 export function tell(message, buzz = null) {
   lastMessage = message;
-  if (buzz) vibrate(buzz);
+  const shown = typeof document === "undefined" || document.visibilityState === "visible";
+  if (buzz && shown) vibrate(buzz);
   try {
     if ("speechSynthesis" in window) {
       const speech = new SpeechSynthesisUtterance(message);
@@ -241,7 +244,10 @@ export function tell(message, buzz = null) {
     // 소리를 못 내도 계속한다.
   }
   if (!("Notification" in window) || Notification.permission !== "granted") return;
-  const options = { body: message, tag: GUIDE_NOTE_TAG }; // tag: 앞의 알림을 새것으로 바꾼다
+  // tag: 앞의 알림을 새것으로 바꾼다. 화면을 보고 있으면 이미 떨었으니 알림은 조용히, 아니면 진동 무늬로 다시 울린다
+  const options = shown
+    ? { body: message, tag: GUIDE_NOTE_TAG, silent: true }
+    : { body: message, tag: GUIDE_NOTE_TAG, renotify: true, ...(buzz ? { vibrate: buzz } : {}) };
   const plain = () => {
     try {
       new Notification("달릴지 말지", options);
