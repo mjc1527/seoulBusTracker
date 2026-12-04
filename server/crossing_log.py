@@ -18,7 +18,7 @@
 저장(Upstash Redis): "cw:<관리번호>" 목록(새것이 앞, KEEP개, KEEP_DAYS 뒤 사라짐), "cw:keys" 집합,
     새 기록이 온 번호를 모으는 "cw:changed" 집합.
 배우기(learn): 바뀐 번호를 LEARN_BATCH개씩 꺼내 다시 맞추고 "cwfit"에 합쳐 둔다(번호마다 결과).
-    최근 FRESH_DAYS 안의 기록만. start·pass·서 있던 시간을 함께 쓰는 seoul_signal_clock.mixed.fit_mixed로 맞춘다
+    최근 FRESH_DAYS 안의 기록만. start·pass·서 있던 시간을 함께 쓰는 seoul_crosswalk_signal.mixed.fit_mixed로 맞춘다
     (흔들림은 보정한 값, 기본 SIGMA_SEC 3초). 쓸 수 있나: 주기 확률 0.9·위상 확신 0.97·들어맞은 기록 4개·
     위상 곁 start 2개·서로 다른 3일 — 이웃 주기가 있어도 같다 (익명 기록이라 가짜를 다 막을 수 없어 하루 이틀 몫으로는
     정하지 않는다).
@@ -226,8 +226,8 @@ def cits_near(key: str) -> str | None:
 
 def calibrate_rows(rows_by_key: dict[str, list[dict]], now: float | None = None) -> dict | None:
     """C-ITS 교차로 곁 횡단보도의 기록으로 반응 시간·흔들림·그냥 건넘이 초록이었던 비율을 잰다. 모자라면 None.
-    계산은 seoul_signal_clock.walkers.calibrate (횡단보도마다 묶고, 그 교차로의 보행 신호 가운데 가장 잘 맞는 것과 견준다)."""
-    from seoul_signal_clock.walkers import calibrate
+    계산은 seoul_crosswalk_signal.walkers.calibrate (횡단보도마다 묶고, 그 교차로의 보행 신호 가운데 가장 잘 맞는 것과 견준다)."""
+    from seoul_crosswalk_signal.walkers import calibrate
     now = time.time() if now is None else now
     _, schedules = _neighbor_data()
     fresh = lambda r: now - float(r.get("at", 0)) <= FRESH_DAYS * 86400
@@ -260,8 +260,8 @@ def _bus_entry(key: str, at: float) -> dict | None:
                 _bus = json.load(f).get("cycles") or {}
         except (OSError, ValueError):
             _bus = {}
-    from seoul_signal_clock.history import day_type, kst_midnight
-    from seoul_signal_clock.taps import band_of
+    from seoul_crosswalk_signal.history import day_type, kst_midnight
+    from seoul_crosswalk_signal.taps import band_of
     midnight = kst_midnight(at)
     return (_bus.get(key) or {}).get(day_type(midnight), {}).get(str(band_of(at - midnight)))
 
@@ -289,11 +289,11 @@ def fit_rows(rows_by_key: dict[str, list[dict]], now: float | None = None,
     """{이름: [저장한 기록]} → {이름: {"where": [위도, 경도, 길이], "fits": {요일 종류: {칸: Fit}}, "last": 마지막 start}}.
     자료에 없는 이름·start가 없는 이름은 빠진다. reaction·sigma는 보정(calibrate_rows)한 값을 넘긴다.
 
-    seoul_signal_clock.mixed.fit_walks로 start·pass·서 있던 시간을 함께 쓴다 (Fable 흉내: start만 쓸 때 기록 4~6개에서
+    seoul_crosswalk_signal.mixed.fit_walks로 start·pass·서 있던 시간을 함께 쓴다 (Fable 흉내: start만 쓸 때 기록 4~6개에서
     틀린 확신 7~10% → 5% 안팎). 평일·주말 × 시간대 칸마다 따로(칸마다 최근 PER_SLOT개), 이웃 C-ITS 주기는 그 칸의 시각으로.
     쓸 수 있나: 주기 확률 0.9·위상 확신 0.97·들어맞은 기록 4개·위상 곁 start 2개가 2일 이상·서로 다른 3일,
     길이(자료 또는 길 안내가 잰 값)나 pass가 있을 것 (fit_mixed 기본값)."""
-    from seoul_signal_clock.mixed import fit_walks
+    from seoul_crosswalk_signal.mixed import fit_walks
     from build_signal_taps import neighbor_cycle
     now = time.time() if now is None else now
     points = _crosswalk_points()

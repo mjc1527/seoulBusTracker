@@ -7,7 +7,7 @@
        보행자신호등유무 Y, 40 m 안)를 고른다. 횡단보도관리번호가 그 신호등의 이름이 된다.
     2. 곁(150 m 안)에 지난 날 기록이 있는 C-ITS 교차로가 있으면 그 시각의 주기를 처음 짐작으로 쓴다
        (교차로끼리 150 m 안이면 같은 주기일 확률 90%, 2026-12-04 검증).
-    3. seoul-signal-clock의 TapLearner로 요일 종류·시간대 칸마다 주기·위상·초록 길이를 맞춘다.
+    3. seoul-crosswalk-signal의 TapLearner로 요일 종류·시간대 칸마다 주기·위상·초록 길이를 맞춘다.
        사람이 그 자리에서 몇 주기를 지켜본 기록이라 같은 날 기록만으로도 쓴다(min_days=1). 켜짐이 3번 이상 맞아야 한다.
     4. 이미 있는 결과 파일의 기록("raw")에 새 기록을 더해 다시 맞춘다. 같은 순간(0.5초 안)은 한 번만 센다.
 
@@ -21,8 +21,8 @@ import math
 import os
 import time
 
-from seoul_signal_clock.history import day_type, kst_midnight
-from seoul_signal_clock.taps import TapLearner
+from seoul_crosswalk_signal.history import day_type, kst_midnight
+from seoul_crosswalk_signal.taps import TapLearner
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, "deploy-data")

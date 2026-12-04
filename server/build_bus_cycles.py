@@ -2,7 +2,7 @@
 
     .venv/Scripts/python server/build_bus_cycles.py ../bus-data/collect_*.jsonl [--out deploy-data/bus_cycles.json]
 
-하는 일 (seoul-signal-clock buses.py, Fable 검토 2번 반영):
+하는 일 (seoul-crosswalk-signal buses.py, Fable 검토 2번 반영):
     1. 차량마다 좌표(GPS 시각 dataTm, 원래 좌표, 정류장인가 stopFlag)를 시각순으로. 같은 시각의 겹친 좌표는 한 번만.
     2. 신호등 횡단보도(deploy-data/crosswalks.csv, 이름은 crosswalks.place_key) 가운데 150 m 안에 C-ITS 교차로가
        없는 곳마다, 버스가 그 자리를 빠르게(5 m/s 이상) 지나간 순간(초록 증거)과, 정류장이 아닌 곳에서 그 앞에 서 있다가
@@ -28,9 +28,9 @@ import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
-from seoul_signal_clock.buses import MAX_GAP_SEC, MIN_SPEED_MPS, fold_cycle, passes_through, quiet_window, stops_before
-from seoul_signal_clock.history import day_type, kst_midnight
-from seoul_signal_clock.taps import band_of
+from seoul_crosswalk_signal.buses import MAX_GAP_SEC, MIN_SPEED_MPS, fold_cycle, passes_through, quiet_window, stops_before
+from seoul_crosswalk_signal.history import day_type, kst_midnight
+from seoul_crosswalk_signal.taps import band_of
 
 from build_signal_taps import signal_crosswalks
 from crosswalks import place_key

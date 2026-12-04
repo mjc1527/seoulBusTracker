@@ -27,7 +27,7 @@ from runornot import SIGNAL_TOLERANCE_SEC, Pattern, Signal
 KST = timezone(timedelta(hours=9))
 
 try:   # 한국 공휴일 목록 (seoul-signal-clock). 라이브러리가 없으면 공휴일을 가리지 않는다
-    from seoul_signal_clock.holidays_kr import is_holiday as _is_holiday
+    from seoul_crosswalk_signal.holidays_kr import is_holiday as _is_holiday
 except ImportError:
     def _is_holiday(day) -> bool:
         return False

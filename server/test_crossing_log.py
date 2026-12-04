@@ -287,7 +287,7 @@ def test_bus_cycle_is_the_prior_only_without_a_cits_neighbor(monkeypatch, tmp_pa
     assert cl.bus_cycle(key, MIDNIGHT + 12 * 3600) is None    # 다른 칸
     assert cl.bus_cycle("06-8@37.5000,127.0000", at) is None
     seen = []
-    import seoul_signal_clock.mixed as mixed
+    import seoul_crosswalk_signal.mixed as mixed
     real = mixed.fit_mixed
     monkeypatch.setattr(mixed, "fit_mixed", lambda *a, **k: seen.append(a[3]) or real(*a, **k))
     monkeypatch.setattr(cl, "_crosswalk_points", lambda: {key: (37.5, 127.0, 15.0)})

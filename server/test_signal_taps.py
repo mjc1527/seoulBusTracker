@@ -1,8 +1,8 @@
 """직접 재서 배운 신호(signal_taps)를 걷는 시간 계산·지도 팝업에 쓰는지 (2026-12-04)."""
 import json
 
-from seoul_signal_clock.history import day_type, kst_midnight
-from seoul_signal_clock.taps import band_of
+from seoul_crosswalk_signal.history import day_type, kst_midnight
+from seoul_crosswalk_signal.taps import band_of
 
 import runornot_api
 import signal_taps

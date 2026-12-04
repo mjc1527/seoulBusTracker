@@ -1,7 +1,7 @@
 """직접 재서 배운 신호(실시간 신호가 없는 신호등)로 지금 신호를 계산한다 (2026-12-04).
 
 C-ITS 밖의 신호등(단일로 횡단보도 등)은 실시간도 지난 날 기록도 없다. 그 자리에서 초록이 켜지고 꺼지는 순간을
-재면(client/public/tap.html → build_signal_taps.py) seoul-signal-clock의 TapLearner가 주기·위상·초록 길이를 고른다.
+재면(client/public/tap.html → build_signal_taps.py) seoul-crosswalk-signal의 TapLearner가 주기·위상·초록 길이를 고른다.
 그 결과 파일을 읽어 걷는 시간 계산(walkroute.crosswalks_with_signals)과 지도 팝업(/api/signal-learned)에 쓴다.
 
     SIGNAL_TAPS   build_signal_taps.py가 만든 JSON (기본 deploy-data/signal_taps.json). 없으면 배운 신호 없이 한다
@@ -59,7 +59,7 @@ def _load() -> tuple:
         fits = {**store_fits, **file_fits}
         where = {**store_where, **file_where}
         try:
-            from seoul_signal_clock import TapClock
+            from seoul_crosswalk_signal import TapClock
         except ImportError:
             fits = {}
         _loaded = (TapClock(fits), where) if fits else (None, {})
@@ -144,7 +144,7 @@ def for_walk(key: str, departed_at: float, arrive_by: float) -> tuple[Signal, fl
     cycle, green = float(first["cycle"]), float(first["green"]) - 2 * MARGIN_SEC
     if green <= 0:
         return None
-    from seoul_signal_clock.history import kst_midnight
+    from seoul_crosswalk_signal.history import kst_midnight
     pos = (departed_at - kst_midnight(departed_at) - first["phase"] - MARGIN_SEC) % cycle
     is_green = pos < green
     remain = (green if is_green else cycle) - pos
