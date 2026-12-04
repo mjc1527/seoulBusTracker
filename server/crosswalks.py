@@ -30,6 +30,21 @@ class CrosswalkInfo(NamedTuple):
     red_sec: float | None    # 적색신호시간
     push_button: bool = False  # 보행자작동신호기(누름 버튼)가 있나. 전국 자료의 칸 + 서울시 OA-15545 위치 (2026-12-04)
     pole_ends: bool = False    # "보행등 없음"인데 횡단보도 면 양 끝에 보행등이 있나 (build_crosswalks.mark_pole_ends, 2026-12-04)
+    axis_deg: float | None = None   # 건너는 방향 (북쪽에서 시계 방향 0~180도, 서울시 횡단보도 면). 모르면 None (build_crosswalks.mark_axes)
+
+
+AXIS_TOL_DEG = 40.0   # 걷는 길이 건너는 방향과 횡단보도 면의 건너는 방향이 이보다 더 틀어지면 다른 횡단보도다
+
+
+def axis_off(a: float, b: float) -> float:
+    """두 방향(0~180도, 앞뒤 구분 없음) 사이의 각 (0~90도)."""
+    d = abs(a - b) % 180.0
+    return min(d, 180.0 - d)
+
+
+def crosses_along(info: "CrosswalkInfo", bearing: float | None) -> bool:
+    """bearing(건너는 방향, 도) 쪽으로 건너는 횡단보도인가. 어느 한쪽이라도 방향을 모르면 True (예전처럼 거리로만 고른다)."""
+    return info.axis_deg is None or bearing is None or axis_off(info.axis_deg, bearing) <= AXIS_TOL_DEG
 
 
 def place_key(crosswalk_id: str, lat: float, lng: float) -> str:
@@ -97,6 +112,7 @@ def load_crosswalks(
             red_sec=_number(row.get("적색신호시간")) if has_signal else None,
             push_button=str(row.get("보행자작동신호기유무", "")).strip().upper() == "Y",
             pole_ends=str(row.get("보행등추정", "")).strip().upper() == "Y",
+            axis_deg=_number(row.get("건너는방향")),
         ))
     return result
 

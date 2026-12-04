@@ -154,6 +154,7 @@ def _ew(e) -> float:
     return e[6] if len(e) > 6 and e[6] > 0 else WIDTH_M.get(e[4], 12.0)
 
 
+DROP_NEAR_M = 40.0     # 큰길 가지를 안 건너게 하는 건 교차로 점에서 이 안에 그 가지를 건너는 횡단보도 자료가 하나도 없을 때만 (면은 교차로 가장자리 20~40 m에 그려진다)
 ZEBRA_NEAR_M = 15.0    # 횡단보도 자료(전국횡단보도표준데이터)의 자리가 큰길 가지에서 이 안이면 그 가지의 횡단보도로 본다
 
 
@@ -165,20 +166,53 @@ def _zebra_grid(zebras) -> dict:
     return grid
 
 
-def _zebra_near(grid: dict, la: float, ln: float, within: float):
-    """(위도, 경도)에서 within m 안의 가장 가까운 횡단보도 자료. 없으면 None."""
+AXIS_TOL_DEG = 40.0   # 횡단보도의 건너는 방향이 이보다 더 틀어지면 그 가지를 건너는 횡단보도가 아니다 (crosswalks.AXIS_TOL_DEG)
+COVER_DEG = 0.002     # 서울시 횡단보도 면 자료가 있는 곳을 가르는 칸 (약 200 m). 둘레 칸 하나에라도 면이 있으면 서울 안
+
+
+def _axis_off(a: float, b: float) -> float:
+    d = abs(a - b) % 180.0
+    return min(d, 180.0 - d)
+
+
+def _face_dist(z, la: float, ln: float) -> float:
+    """(위도, 경도)에서 횡단보도 면 z까지(m): 가운데를 지나 건너는 방향으로 길이만큼 그은 선까지의 거리.
+    큰 교차로의 긴 횡단보도(30 m 넘음)는 가운데 점에서 재면 걸친 가지가 15 m 밖으로 빠진다 (2026-12-04 숭실대입구 상도로)."""
+    y, x = (la - z[0]) * M_LAT, (ln - z[1]) * M_LNG
+    uy, ux = math.cos(math.radians(z[4])), math.sin(math.radians(z[4]))
+    t = max(-z[2] / 2, min(z[2] / 2, y * uy + x * ux))
+    return math.hypot(y - t * uy, x - t * ux)
+
+
+def _zebra_near(grid: dict, la: float, ln: float, within: float, cross: float | None = None):
+    """(위도, 경도)에서 within m 안의 가장 가까운 횡단보도 자료. 없으면 None.
+    cross: 건너는 방향(도). 주면 건너는 방향을 아는 자료(5번째 값) 가운데 그쪽으로 건너지 않는 것은 뺀다
+    (점은 가까워도 옆 골목 어귀를 건너는 횡단보도일 수 있다 — 2026-12-04 상도로62길)."""
     best, cy, cx = None, int(la // 0.0005), int(ln // 0.0005)
     for y in (cy - 1, cy, cy + 1):
         for x in (cx - 1, cx, cx + 1):
             for z in grid.get((y, x), ()):
-                d = math.hypot((z[0] - la) * M_LAT, (z[1] - ln) * M_LNG)
+                if cross is not None and len(z) > 4 and z[4] is not None and _axis_off(z[4], cross) > AXIS_TOL_DEG:
+                    continue
+                d = _face_dist(z, la, ln) if len(z) > 5 and z[5] else math.hypot((z[0] - la) * M_LAT, (z[1] - ln) * M_LNG)
                 if d <= within and (best is None or d < best[0]):
                     best = (d, z)
     return best[1] if best else None
 
 
+def load_faces(path: str) -> list:
+    """build_crosswalks.write_faces가 만든 횡단보도 면 → [(위도, 경도, 길이, 양끝 보행등, 건너는 방향, True(면)), ...]. 없으면 []."""
+    import csv
+    try:
+        with open(path, encoding="utf-8") as f:
+            return [(float(r["위도"]), float(r["경도"]), float(r["길이"]), r["양끝보행등"] == "Y", float(r["건너는방향"]), True)
+                    for r in csv.DictReader(f) if _inside(float(r["위도"]), float(r["경도"]))]
+    except (OSError, KeyError, ValueError):
+        return []
+
+
 def add_sides(lat: list, lng: list, edges: list, flags: dict, zebras=None,
-              mouths: list | None = None) -> tuple[list, list, list, dict]:
+              mouths: list | None = None, faces=None) -> tuple[list, list, list, dict]:
     """큰길 가운데 선을 양쪽 보도 + 건너는 선으로 바꾼다. lat·lng: 점 위치(백만분의 1도), edges: (a, b, 길이, 종류, 급, 보도),
     flags: 점 번호 → 표시. 새 (lat, lng, edges, flags)를 돌려준다. 원래 큰길 점은 선이 없는 점으로 남는다.
     zebras: 횡단보도 자료 [(위도, 경도, 길이 m, 신호등 있음), ...] (도). 큰길 가지 가까이에 있으면 그 가지의 건너는 선을
@@ -187,6 +221,11 @@ def add_sides(lat: list, lng: list, edges: list, flags: dict, zebras=None,
     큰길 보도를 따라 걷다 옆 골목(차도) 어귀를 건너는 곳으로, 그 골목 가지 가까이 횡단보도 자료나 OSM 횡단보도 점이 있는 것만.
     골목은 가운데 선 하나라 그래프에서는 보도 점 하나로 지나간다. 그래서 길을 찾은 뒤 osmwalk가 그 자리에 건넘을 끼운다
     (2026-12-04 TMAP 40쌍: TMAP 건넘 104개 가운데 43개가 우리가 큰길 보도로 지나며 세지 않은 골목 어귀)."""
+    # faces: 서울시 횡단보도 면 [(위도, 경도, 길이, 양끝 보행등, 건너는 방향), ...]. 칠해진 횡단보도라 zebras와 같이 찾고,
+    # 면 자료가 있는 곳(COVER_DEG 칸)에서는 그 가지를 건너는 횡단보도가 자료·면·OSM 어디에도 없으면 큰길(3급, 10 m 넘음)을
+    # 건너는 선을 만들지 않는다 (예전에는 "OSM에 안 그려진 것"으로 보고 만들어, 횡단보도 없는 큰길을 건넜다 — 2026-12-04 상도로62길).
+    zebras = list(zebras or ()) + list(faces or ())
+    covered = {(int(f[0] // COVER_DEG), int(f[1] // COVER_DEG)) for f in faces or ()}
     from bisect import bisect_right
     from collections import defaultdict
 
@@ -259,7 +298,34 @@ def add_sides(lat: list, lng: list, edges: list, flags: dict, zebras=None,
         f = min(10.0, edges[i][2] / 2) / max(edges[i][2], 0.1)
         la = (lat[u] + (lat[v] - lat[u]) * f) / 1e6
         ln = (lng[u] + (lng[v] - lng[u]) * f) / 1e6
-        return _zebra_near(grid, la, ln, ZEBRA_NEAR_M)
+        arm = math.degrees(math.atan2((lng[v] - lng[u]) * M_LNG, (lat[v] - lat[u]) * M_LAT))
+        return _zebra_near(grid, la, ln, ZEBRA_NEAR_M, cross=(arm + 90.0) % 180.0)   # 가지를 가로질러 건넌다
+
+    def arm_far(u, i):
+        """점 u 둘레 DROP_NEAR_M 안에 큰길 가지 i를 가로질러 건너는 횡단보도 자료(건너는 방향을 아는 것)가 있나
+        (면은 교차로 가장자리에 그려져 가지 점에서 조금 떨어져 있어도 이 가지를 건너는 길이다)."""
+        if not grid:
+            return False
+        a, b = edges[i][0], edges[i][1]
+        v = b if a == u else a
+        arm = math.degrees(math.atan2((lng[v] - lng[u]) * M_LNG, (lat[v] - lat[u]) * M_LAT))
+        cross = (arm + 90.0) % 180.0
+        la, ln = lat[u] / 1e6, lng[u] / 1e6
+        cy, cx = int(la // 0.0005), int(ln // 0.0005)
+        for y in (cy - 1, cy, cy + 1):
+            for x in (cx - 1, cx, cx + 1):
+                for z in grid.get((y, x), ()):
+                    if len(z) < 5 or z[4] is None or _axis_off(z[4], cross) > AXIS_TOL_DEG:
+                        continue   # 건너는 방향을 모르는 줄은 어느 길을 건너는지 몰라 멀리서는 근거로 쓰지 않는다 (2026-12-04 상도로62길 06-0000040999)
+                    d = _face_dist(z, la, ln) if len(z) > 5 and z[5] else math.hypot((z[0] - la) * M_LAT, (z[1] - ln) * M_LNG)
+                    if d <= DROP_NEAR_M:
+                        return True
+        return False
+
+    def in_cover(u):
+        cy, cx = int(lat[u] / 1e6 // COVER_DEG), int(lng[u] / 1e6 // COVER_DEG)
+        # 둘레(약 300 m) 칸 하나에라도 면이 있으면 면 자료가 있는 곳(서울 안). 학교·언덕처럼 면이 없는 칸이 곁에 있어도 그렇다
+        return any((cy + dy, cx + dx) in covered for dy in (-1, 0, 1) for dx in (-1, 0, 1))
 
     for u, (angles, clones, pos) in sec.items():
         if len(clones) < 2:
@@ -284,7 +350,11 @@ def add_sides(lat: list, lng: list, edges: list, flags: dict, zebras=None,
                 other = edges[i][1] if edges[i][0] == u else edges[i][0]
                 if flags.get(other, 0) & 1 and edges[i][2] <= NEXT_ZEBRA_M:
                     continue   # 교차로 바로 옆(30 m 안) 횡단보도 점에서 건넌다: 교차로 점에서 또 만들면 건넘이 겹친다
-            w = 0.0 if zebra else (z[2] if z is not None and z[2] > 0 else _ew(edges[i]))
+            # 면의 길이는 쓰지 않는다: 상·하행이 따로 그려진 큰길은 면 하나가 두 선을 함께 건넌다 (선마다 건너는 거리는 _ew)
+            face = z is not None and len(z) > 5 and z[5]
+            w = 0.0 if zebra else (z[2] if z is not None and z[2] > 0 and not face else _ew(edges[i]))
+            if not marked and z is None and edges[i][4] >= 3 and w >= 10 and in_cover(u) and not arm_far(u, i):
+                continue   # 면 자료가 있는 곳인데 교차로 둘레 40 m 안에 이 큰길 가지를 건너는 횡단보도가 없다: 건너지 않는다
             if z is not None and z[3]:
                 for c in (clones[p - 1], clones[p]):
                     flags[c] = flags.get(c, 0) | 2   # 자료에 신호등이 있다: 기다림 어림을 신호등으로
@@ -924,13 +994,15 @@ def build(src: str, out: str, sides: bool = True, dump_plazas: str | None = None
         zebras = None
         try:
             from crosswalks import load_crosswalks
-            zebras = [(c.lat, c.lng, c.length_m, c.has_signal) for c in
+            zebras = [(c.lat, c.lng, c.length_m, c.has_signal, c.axis_deg) for c in
                       load_crosswalks(str(Path(__file__).resolve().parent.parent / "deploy-data" / "crosswalks.csv"))
                       if _inside(c.lat, c.lng)]
             print(f"횡단보도 자료 {len(zebras)}곳", flush=True)
         except (OSError, ImportError, ValueError) as e:
             print(f"횡단보도 자료 없음 ({type(e).__name__}) — OSM 표시만 쓴다", flush=True)
-        lat, lng, edges, flag_i = add_sides(lat, lng, edges, flag_i, zebras, mouths)
+        faces = load_faces(str(Path(__file__).resolve().parent.parent / "deploy-data" / "crosswalk_faces.csv"))
+        print(f"횡단보도 면 {len(faces)}개", flush=True)
+        lat, lng, edges, flag_i = add_sides(lat, lng, edges, flag_i, zebras, mouths, faces)
         print(f"양쪽 보도: 점 {len(lat)}개, 선 {len(edges)}개, 골목 어귀 횡단보도 {len(mouths)}개 ({time.time() - t1:.0f}초)", flush=True)
     t1 = time.time()   # 잇다 만 끝: 보도를 나눈 뒤 (계단 끝이 보도 몇 m 앞에서 끊긴 곳)
     almost = almost_junctions(lat, lng, edges, layered | under, _Blocks(buildings, barriers), sided=sides)

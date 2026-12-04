@@ -561,3 +561,16 @@ def test_walk_from_does_not_skip_the_crosswalk_when_gps_drifts_across_the_road()
     assert crossed.crossings == () and 15 < crossed.total_m < 25
     at_curb = parse_tmap_route(walk_from(data, at(100, -3)))   # 횡단보도 앞 연석, 맞은편으로 3 m
     assert len(at_curb.crossings) == 1
+
+
+def test_crosswalk_facing_another_way_is_not_this_crossing():
+    # 큰길을 남북으로 건너는 길에, 바로 옆 골목 어귀를 동서로 건너는 "신호등 없음" 횡단보도를 붙이지 않는다 (2026-12-04 상도로62길)
+    from walkroute import Crossing, match_crossing, unsignalized
+    north_south = Crossing(0.0, 20.0, ((37.5, 127.0), (37.50018, 127.0)))
+    side = CrosswalkInfo("06-1", "옆 골목", 37.50009, 127.00005, 6.0, False, None, None, axis_deg=95.0)
+    assert unsignalized(north_south, [side]) is False                    # 모르는 횡단보도 (기다림 어림)
+    assert unsignalized(north_south, [side._replace(axis_deg=5.0)]) is True   # 같은 쪽으로 건너면 그 줄을 쓴다
+    assert unsignalized(north_south, [side._replace(axis_deg=None)]) is True  # 방향을 모르면 예전처럼
+    signal = side._replace(has_signal=True, green_sec=20.0, red_sec=60.0)
+    assert match_crossing(north_south, [signal]) is None
+    assert match_crossing(north_south, [signal._replace(axis_deg=175.0)]) is not None

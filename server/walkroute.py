@@ -18,7 +18,7 @@ import math
 from typing import NamedTuple
 
 import runornot
-from crosswalks import CrosswalkInfo, place_key, to_crosswalk
+from crosswalks import CrosswalkInfo, crosses_along, place_key, to_crosswalk
 from geometry import distance_m
 from runornot import Crosswalk, Signal
 import signal_taps
@@ -386,6 +386,24 @@ def side_is_better(side_data, data, station: tuple[float, float]) -> bool:
             and a.flat_m <= b.flat_m + SIDE_EXTRA_M)
 
 
+def crossing_bearing(crossing: Crossing) -> float | None:
+    """건너는 길의 방향 (첫 점 → 끝 점, 북쪽에서 시계 방향 0~180도). 2 m보다 짧으면 None."""
+    if not crossing.path or len(crossing.path) < 2:
+        return None
+    (a, b), (c, d) = crossing.path[0], crossing.path[-1]
+    dy, dx = (c - a) * 111_320.0, (d - b) * 111_320.0 * math.cos(math.radians(a))
+    if math.hypot(dx, dy) < 2.0:
+        return None
+    return math.degrees(math.atan2(dx, dy)) % 180.0
+
+
+def _aligned(crossing: Crossing, infos: list[CrosswalkInfo]) -> list[CrosswalkInfo]:
+    """infos 가운데 이 길과 같은 쪽으로 건너는 횡단보도만 (방향을 모르는 줄은 그대로 둔다). 점은 가까워도 방향이
+    다르면 다른 횡단보도다 — 큰길을 건너는 길에 옆 골목 어귀의 횡단보도를 붙이지 않는다 (2026-12-04 상도로62길)."""
+    bearing = crossing_bearing(crossing)
+    return infos if bearing is None else [i for i in infos if crosses_along(i, bearing)]
+
+
 def match_crossing(
     crossing: Crossing, infos: list[CrosswalkInfo], max_m: float = 30.0, signal_only: bool = True,
     timed_first: bool = True,
@@ -400,6 +418,7 @@ def match_crossing(
     """
     if not crossing.path:
         return None
+    infos = _aligned(crossing, infos)
     first, last = crossing.path[0], crossing.path[-1]
     spots = [first, last, ((first[0] + last[0]) / 2, (first[1] + last[1]) / 2)]
 
@@ -427,6 +446,7 @@ def unsignalized(crossing: Crossing, infos: list[CrosswalkInfo], max_m: float = 
     "보행등 없음"이라도 면 양 끝에 보행등이 있는 줄(pole_ends)이 가까이 있으면 False (2026-12-04)."""
     if not crossing.path:
         return False
+    infos = _aligned(crossing, infos)
     first, last = crossing.path[0], crossing.path[-1]
     spots = [first, last, ((first[0] + last[0]) / 2, (first[1] + last[1]) / 2)]
     near = [i for i in infos if min(distance_m(a, b, i.lat, i.lng) for a, b in spots) <= max_m]
@@ -437,6 +457,7 @@ def pole_ends_near(crossing: Crossing, infos: list[CrosswalkInfo], max_m: float 
     """건너는 길의 양 끝·가운데에서 max_m 안에 보행등추정 줄이 있나 (2026-12-04)."""
     if not crossing.path:
         return False
+    infos = _aligned(crossing, infos)
     first, last = crossing.path[0], crossing.path[-1]
     spots = [first, last, ((first[0] + last[0]) / 2, (first[1] + last[1]) / 2)]
     return any(i.pole_ends and min(distance_m(a, b, i.lat, i.lng) for a, b in spots) <= max_m for i in infos)
@@ -716,6 +737,7 @@ def push_button_near(crossing: Crossing, infos: list[CrosswalkInfo], max_m: floa
     """건너는 길의 양 끝·가운데에서 max_m 안에 버튼식(보행자작동신호기) 횡단보도 줄이 있나 (2026-12-04)."""
     if not crossing.path:
         return False
+    infos = _aligned(crossing, infos)
     first, last = crossing.path[0], crossing.path[-1]
     spots = [first, last, ((first[0] + last[0]) / 2, (first[1] + last[1]) / 2)]
     return any(i.push_button and min(distance_m(a, b, i.lat, i.lng) for a, b in spots) <= max_m for i in infos)

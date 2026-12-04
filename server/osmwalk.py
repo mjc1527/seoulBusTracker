@@ -142,6 +142,22 @@ class Graph:
                     best = (area, k)
         return None if best is None else best[1]
 
+    def pocket_of(self, lat: float, lng: float) -> int | None:
+        """(lat, lng)가 큰 건물의 오목한 안쪽(ㄷ·ㅁ자 안뜰)에 있으면 그 건물 번호 (겹치면 작은 것). 없으면 None.
+        건물 테두리 밖이지만 볼록 껍질 안인 곳이다. 건물 곁에서는 위치가 건물 안 대신 안뜰로 잡히기 쉽다
+        (2026-12-04 숭실대 레지던스홀: 안뜰로 잡혀 북쪽 안뜰 길로 240 m 돌아 나옴, 정류소는 건물 바로 앞)."""
+        best = None
+        for k in self.b_cells.get((math.floor(lat / CELL_DEG) << 32) + math.floor(lng / CELL_DEG), ()):
+            poly = self.outline(k)
+            if _in_poly(lng, lat, [(x, y) for y, x in poly]):
+                continue
+            hull = _hull(poly)
+            if len(hull) >= 3 and _in_poly(lng, lat, [(x, y) for y, x in hull]):
+                area = _area(poly)
+                if best is None or area < best[0]:
+                    best = (area, k)
+        return None if best is None else best[1]
+
     def near(self, lat: float, lng: float) -> tuple[int, float] | None:
         """가장 가까운 점과 거리(m)."""
         cy, cx = math.floor(lat / CELL_DEG), math.floor(lng / CELL_DEG)
@@ -710,6 +726,27 @@ def _in_poly(x: float, y: float, poly: list) -> bool:
     return inside
 
 
+def _hull(poly) -> list:
+    """[(위도, 경도), ...]의 볼록 껍질 (Andrew monotone chain)."""
+    pts = sorted(set(poly))
+    if len(pts) < 3:
+        return pts
+
+    def turn(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    lower: list = []
+    for p in pts:
+        while len(lower) >= 2 and turn(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    upper: list = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and turn(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
 def _area(poly) -> float:
     return abs(sum(x1 * y2 - x2 * y1 for (y1, x1), (y2, x2) in zip(poly, poly[1:] + poly[:1]))) / 2
 
@@ -832,6 +869,12 @@ def walk(start: tuple[float, float], end: tuple[float, float], depart: float | N
         for c in g.snap_many(*p, sn[0] + CAND_SLACK_M, CAND_MAX):
             if {c[1], c[2]} != {sn[1], sn[2]}:
                 out.append(c)
+        k = g.pocket_of(*p) if getattr(g, "b_cells", None) else None
+        if k is not None:   # 큰 건물의 안뜰: 사실은 건물 안일 수 있어 건물 입구들도 후보로 (가까운 길도 그대로 둔다)
+            for c, e, inside, out_m in _exits(g, k, p):
+                if c not in out:
+                    via[c] = (e, inside, out_m)
+                    out.append(c)
         return out
 
     ca, cb = cands(start, a), cands(end, b)
