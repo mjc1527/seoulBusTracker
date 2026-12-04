@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { placeIcon } from "./placeIcon.js";
+import { trimWalk } from "./walkTrim.js";
 import { fetchSignal, fetchSubwayLine, lineColor } from "./trip.js";
 
 // 지도를 처음 보여 줄 위치와 확대 정도 (서울시청 부근)
@@ -466,6 +467,7 @@ export default function MapView({
   const tripRoutesRef = useRef(new Set()); // 고른 경로에 들어 있는 노선 ID들
   const overlayLayerRef = useRef(null); // 덧그린 길(버스가 정류소까지 오는 길)을 담는 묶음
   const walkLayerRef = useRef(null); // 걸어갈 길의 회색 선들
+  const walkTrimRef = useRef(null); // 첫 회색 선을 걸어온 만큼 지우기: { line(그 선), path(받은 길), atM(지나온 거리) }
   const marksLayerRef = useRef(null); // 가는 길목의 횡단보도·신호등 아이콘과 건물 아이콘을 담는 묶음
   const lastFitRef = useRef(null); // 마지막으로 경로에 맞춘 점들. 카드를 접고 펼 때 다시 맞춘다
   const fitKeyRef = useRef(""); // 마지막으로 맞춘 경로(목적지 + 구간마다 노선·탈 곳·내릴 곳). 같으면 다시 맞추지 않는다
@@ -887,12 +889,31 @@ export default function MapView({
     if (!map) return;
     walkLayerRef.current?.remove();
     walkLayerRef.current = null;
+    walkTrimRef.current = null;
     if (!walkLines.length) return;
-    const layer = L.layerGroup(walkLines.map((p) => L.polyline(p, WALK_STYLE)));
+    const lines = walkLines.map((p) => L.polyline(p, WALK_STYLE));
+    const layer = L.layerGroup(lines);
     layer.addTo(map);
     walkLayerRef.current = layer;
+    // 지금 걷고 있는 길은 맨 앞 선이다 (걸어서 가는 길, 또는 첫 정류소·갈아타러 걷는 길). 그것만 걸어온 만큼 지운다
+    walkTrimRef.current = { line: lines[0], path: walkLines[0], atM: 0 };
+    trimWalked(myPositionRef.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [linesKey]);
+
+  // 걸어가면서 지나온 회색 선을 지운다 (2026-12-04 사용자: 걸어가도 선이 그대로 남았다). walkTrim.js
+  function trimWalked(me) {
+    const w = walkTrimRef.current;
+    if (!w) return;
+    const cut = trimWalk(w.path, me, w.atM);
+    if (!cut) return;
+    w.atM = cut.atM;
+    w.line.setLatLngs(cut.path);
+  }
+  useEffect(() => {
+    trimWalked(myPosition);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [myPosition]);
 
   // 휴대폰에서 카드를 끝까지 내려 접으면 내 위치로 확대하고(지금 어디 있는지가 가장 궁금할 때다),
   // 다시 펴면 경로 전체를 카드가 가리지 않는 자리에 맞춘다

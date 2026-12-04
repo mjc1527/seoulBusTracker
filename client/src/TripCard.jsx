@@ -328,7 +328,8 @@ export default function TripCard({ onPosition, onTripChange }) {
   //   첫 길은 달릴지 말지 답(서버 build_answer)의 crossings, 나머지는 경로 계산(trip.plan)이 미리 구해 둔 것이다.
   const walkMarks = (() => {
     if (walking && plan?.walk) return plan.walk.crossings ?? [];
-    if (!ride || ride.done || !guide) return [];
+    if (!ride || !guide) return [];
+    if (ride.done) return guide.endCrossings ?? []; // 내릴 때가 됐으면 남은 것은 목적지까지 걷는 길이다
     const out = [];
     if (ride.legIndex === 0) out.push(...(ride.answer?.crossings ?? guide.first?.crossings ?? []));
     guide.legs.forEach((l, j) => {
@@ -344,7 +345,9 @@ export default function TripCard({ onPosition, onTripChange }) {
   // 첫 길은 달릴지 말지 답의 walkPath(지금 위치에서 다시 구한 것), 나머지는 경로 계산이 미리 구해 둔 것이다.
   const walkLines = (() => {
     if (walking && plan?.walk) return (plan.walk.path?.length ?? 0) >= 2 ? [plan.walk.path] : [];
-    if (!ride || ride.done || !guide) return [];
+    if (!ride || !guide) return [];
+    // 내릴 때가 됐으면 목적지까지 걷는 길만 남긴다 (2026-12-04 사용자: "곧 내려요"에서 노선 선만 남았다)
+    if (ride.done) return (guide.endPath?.length ?? 0) >= 2 ? [guide.endPath] : [];
     const out = [];
     if (ride.legIndex === 0) out.push(ride.answer?.walkPath ?? guide.first?.walkPath);
     guide.legs.forEach((l, j) => {
@@ -928,7 +931,6 @@ export default function TripCard({ onPosition, onTripChange }) {
     }
   }
 
-  // "다른 경로"에서 하나를 누르면 그 경로로 바꿔 안내한다. 프런티어는 쓰지 않는다.
   // "다른 경로"에서 걸어서를 골랐다. 버스 안내를 끝내고 걷는 길을 보여 준다
   function startWalk() {
     if (busy || !plan?.walk) return;
@@ -936,6 +938,7 @@ export default function TripCard({ onPosition, onTripChange }) {
     setWalking(true);
   }
 
+  // "다른 경로"에서 하나를 누르면 그 경로로 바꿔 안내한다. 그 경로의 버스들로만 프런티어를 만들고, 못 만들면 그 경로로 바로 시작한다
   async function switchTo(i) {
     if (busy) return;
     prepareToTell();
@@ -1042,7 +1045,9 @@ export default function TripCard({ onPosition, onTripChange }) {
       else if (nearStopRef.current && toStop > (sub ? SUBWAY_BOARDED_M : BOARDED_M)) boardNow(i, toStop);
     }
     const away = distanceTo(position, leg.alight);
-    if (away > ALIGHT_NOTICE_M) return;
+    // 짧은 구간은 탈 정류소에서 이미 ALIGHT_NOTICE_M 안이라, 타기도 전에 "곧 내리세요"가 됐다 (2026-12-04 501번 숭실대입구역 → 상도역).
+    // 그래서 탈 곳과 내릴 곳 사이 곧은 거리의 절반보다 가까워져야 알린다
+    if (away > Math.min(ALIGHT_NOTICE_M, distanceTo(leg.board, leg.alight) / 2)) return;
     // 남은 시간을 "건물 나오는 시간" 자리에 넣는다. 지하철에서 내려 버스로 갈아타면 승강장에서 올라오는 시간도 더한다
     noticeAlight(i, away / (isSubway(leg) ? SUBWAY_MPS : BUS_MPS));
   }
@@ -1135,7 +1140,7 @@ export default function TripCard({ onPosition, onTripChange }) {
   const plannedAt = front?.at ?? plan?.plannedAt ?? Date.now();
   const routeKey = (c) => c.legs.map((l) => l.routeName).join(">");
   const others = sameWay(candidates.map((c, i) => ({ c, i })).filter(({ c }) => !guide || routeKey(c) !== routeKey(guide)));
-  const backups = front && ride?.legIndex === 0 && !riding ? front.options.slice(1, 3) : []; // 탄 뒤에는 보이지 않는다
+  const backups = front && ride?.legIndex === 0 && !riding && !ride.done ? front.options.slice(1, 3) : []; // 탄 뒤·내릴 때는 보이지 않는다
   // 다른 경로 사이에 걸어서를 도착 순서대로 끼운다 (버스로 안내 중일 때만. 걸어서 안내 중이면 위에 있다)
   const walkAt = ride && plan?.walk
     ? (() => {
