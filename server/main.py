@@ -612,9 +612,43 @@ def latlng(x: float, y: float) -> list[float]:
     return [round(lat, 6), round(lng, 6)]
 
 
-def band_latlngs(line: LineString, center: float, back: float, front: float) -> list[list[float]]:
-    """예측 구간(띠)을 [[위도, 경도], ...]로. 화면이 노선 위에 옅은 띠로 그린다 (predict.band_m)."""
-    return [latlng(x, y) for x, y in predict.band_points(line, center, back, front)]
+def band_latlngs(line: LineString, center: float, back: float, front: float, start: float = 0.0) -> list[list[float]]:
+    """예측 구간(띠)을 [[위도, 경도], ...]로. 화면이 노선 위에 옅은 띠로 그린다 (predict.band_m). start보다 뒤는 자른다."""
+    return [latlng(x, y) for x, y in predict.band_points(line, center, back, front, start)]
+
+
+NEXT_STOP_MIN_M = 30.0  # 다음 정류소가 이보다 가까우면 그쪽 방향을 믿지 않는다(정류소 좌표 오차로 방향이 흔들린다)
+
+
+async def stops_by_seq(route_id: str) -> dict:
+    """노선의 정류소 {순번: runornot.Stop}. 서울시 노선정보조회는 runornot_api가 하루 동안 기억한다. 못 받으면 {}."""
+    import runornot_api  # 이 파일 맨 아래에서 라우터를 붙이므로 여기서 부른다
+    try:
+        items = await runornot_api.fetch_stops(client, route_id)
+    except Exception:
+        log.exception("stops for first-report band failed route=%s", route_id)
+        return {}
+    return {s.seq: s for s in runornot.parse_stops(items or [])}
+
+
+def next_stop_bearing(bus: dict, stops: dict) -> float | None:
+    """첫 보고라 방위각이 없는 버스의 진행 방향 어림: 받은 좌표 → 다음 정류소 쪽 방위각 (북쪽 0도, 시계 방향).
+
+    다음 정류소는 구간 순번(sectOrd)의 다음 순번이다. 그 정류소가 NEXT_STOP_MIN_M보다 가까우면 그다음 정류소를 쓴다.
+    둘 다 없으면 None (2026-12-04: 첫 응답부터 띠를 그리려고).
+    응답의 nextStId는 바로 다음 정류소가 아니라 몇 정거장 뒤의 정류소이고 지나온 정류소일 때도 있어 쓰지 않는다
+    (배포 사이트 4개 노선 63대: nextStId로는 방향이 맞는 버스 52%, sectOrd로는 98%)."""
+    if bus.get("rawLat") is None or bus.get("sectOrd") is None:
+        return None
+    x0, y0 = to_m(bus["rawLng"], bus["rawLat"])
+    for seq in (bus["sectOrd"] + 1, bus["sectOrd"] + 2):
+        stop = stops.get(seq)
+        if stop is None:
+            return None
+        x1, y1 = to_m(stop.lng, stop.lat)
+        if math.hypot(x1 - x0, y1 - y0) >= NEXT_STOP_MIN_M:
+            return (math.degrees(math.atan2(x1 - x0, y1 - y0)) + 360) % 360
+    return None
 
 
 @app.get("/api/buses/{route_id}", dependencies=[Depends(rate_limit)])
@@ -637,6 +671,9 @@ async def buses(route_id: str, response: Response):
     hit = path_cache.get(route_id)
     line = hit[1] if hit else None  # 노선 선은 이미 받아 둔 것만 쓴다(여기서 API를 부르지 않는다)
     speed = route_speed.get(route_id)
+    # 첫 보고라 방향을 모르는 버스가 있으면 다음 정류소로 방향을 어림한다. 그래야 좌표를 두 번 받을 때까지(20~30초) 띠가 비지 않는다
+    first_seen = [b for b in entry.buses if b.get("bearing") is None and b.get("sectOrd") is not None]
+    stops = await stops_by_seq(route_id) if line is not None and first_seen else {}
     out = []
     for b in entry.buses:
         ts = b["dataTs"]
@@ -652,11 +689,17 @@ async def buses(route_id: str, response: Response):
             lng, lat = to_ll(x, y)
             bus.update(lat=lat, lng=lng, estimated=True)
             bus["ahead"] = [[s, *latlng(px, py)] for s, px, py in later]
-            bus["band"] = [[s, band_latlngs(line, m + predict.ahead_m(speed, age + s), *predict.band_m(False, age + s))]
+            # 띠는 받은 좌표의 자리(m)보다 뒤로는 그리지 않는다 — 버스는 마지막으로 받은 자리에서 뒤로 가지 않는다
+            bus["band"] = [[s, band_latlngs(line, m + predict.ahead_m(speed, age + s), *predict.band_m(False, age + s), start=m)]
                            for s in predict.BAND_SEC]
         elif on_line and b.get("stopped") is True:
             # 서 있는 버스: 받은 자리에서 앞쪽으로만 (곧 떠날 수 있다. 뒤로 가는 일은 거의 없다)
             bus["band"] = [[s, band_latlngs(line, m, *predict.band_m(True, now - ts + s))] for s in predict.BAND_SEC]
+        elif line is not None and m is not None and ts is not None and b.get("bearing") is None:
+            # 첫 보고(방향 모름): 다음 정류소 쪽이 노선 방향과 맞으면, 달리는지 모르니 앞당기지 않고 받은 자리에서 앞쪽으로만 띠를 그린다
+            guess = next_stop_bearing(b, stops)
+            if guess is not None and predict.same_way(line, m, guess):
+                bus["band"] = [[s, band_latlngs(line, m, *predict.band_m(True, now - ts + s))] for s in predict.BAND_SEC]
         out.append(bus)
 
     # 응답의 지금 자리(estimated·ahead)와 dataAgeSec은 요청한 순간 기준으로 새로 계산한다. 브라우저가 옛 응답을 다시 쓰면

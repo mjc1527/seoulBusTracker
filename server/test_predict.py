@@ -58,3 +58,16 @@ def test_band_points_follow_the_line_and_are_cut_at_its_ends():
     assert (0, 1000) in [tuple(map(round, p)) for p in pts]
     assert predict.band_points(LINE, 10, 50, 20)[0] == pytest.approx((0, 0))   # 시작점 밖으로 안 나간다
     assert predict.band_points(LINE, 2000, 0, 100) == []                      # 끝에서 앞으로는 없다
+
+
+def test_band_points_do_not_go_behind_the_start():
+    """달리는 버스의 띠는 받은 좌표의 자리(start)보다 뒤로 가지 않는다 (2026-12-04)."""
+    pts = predict.band_points(LINE, 500, 100, 50, start=450)                 # 400 대신 450부터
+    assert pts[0] == pytest.approx((0, 450)) and pts[-1] == pytest.approx((0, 550))
+    assert predict.band_points(LINE, 500, 30, 50, start=450)[0] == pytest.approx((0, 470))   # 이미 앞이면 그대로
+
+
+def test_band_near_the_line_end_is_not_lost():
+    """앞당긴 자리가 노선 끝(2000 m)을 넘어도 받은 자리 ~ 끝의 띠는 남는다 (2026-12-04 디버깅: 끝 11 m 앞 버스의 띠가 비었다)."""
+    pts = predict.band_points(LINE, 2270, 190, 250, start=1990)
+    assert pts and pts[0] == pytest.approx((990, 1000)) and pts[-1] == pytest.approx((1000, 1000))

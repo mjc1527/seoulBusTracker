@@ -82,11 +82,15 @@ def band_m(stopped: bool, age_sec: float) -> tuple[float, float]:
     return BAND_MOVING[-1][1:]  # 닿지 않는다(마지막 상한이 무한대)
 
 
-def band_points(line, center: float, back: float, front: float) -> list[tuple[float, float]]:
-    """노선 선 위 center − back ~ center + front 구간의 점들 (x, y). 선 끝에서 잘린다."""
+def band_points(line, center: float, back: float, front: float, start: float = 0.0) -> list[tuple[float, float]]:
+    """노선 선 위 center − back ~ center + front 구간의 점들 (x, y). 선 끝에서 잘린다.
+
+    start보다 뒤로는 그리지 않는다. 달리는 버스는 start에 받은 좌표의 자리를 준다 —
+    버스는 마지막으로 받은 자리에서 뒤로 가지 않으니, 띠도 거기서 시작한다 (2026-12-04)."""
     from shapely.ops import substring
 
-    a = max(0.0, center - back)
+    center = min(max(0.0, center), line.length)   # 앞당긴 자리가 노선 끝을 넘으면 끝에 둔다(넘은 채로 재면 띠가 통째로 사라진다)
+    a = max(0.0, start, center - back)
     b = min(line.length, center + front)
     if b - a < 1:
         return []
