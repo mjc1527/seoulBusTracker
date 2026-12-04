@@ -37,7 +37,8 @@ export function Answer({ result, goTo = null }) {
           {a.answer === "miss" && a.mode === "subway" ? "🚇" : look.icon}
         </span>
         <span className="ron-say">{a.headline ?? a.message /* 예전 서버는 headline을 주지 않는다 */}</span>
-        {goTo && a.answer !== "far" && <span className="ron-goto">→ {goTo}</span>}
+        {/* 갈 곳 이름만. 앞의 화살표는 뺐다 (2026-12-04 사용자) */}
+        {goTo && a.answer !== "far" && <span className="ron-goto">{goTo}</span>}
       </p>
       {/* 신호를 맞춰 고른 길(서버 runornot_api.greener)이면 덧붙인다. 지도의 걷는 길이 TMAP 길과 다를 수 있어서 */}
       {(a.detail?.length > 0 || a.greenRoute) && (
