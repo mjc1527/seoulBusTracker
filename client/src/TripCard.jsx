@@ -246,6 +246,13 @@ export default function TripCard({ onPosition, onTripChange }) {
   const sessionRef = useRef(0);
   const stale = (s) => s !== sessionRef.current;
   const frontReqRef = useRef(0); // 프런티어 다시 구하기(updateFront) 요청 번호. 마지막 요청의 답만 쓴다
+  const lastFrontAtRef = useRef(0); // 마지막으로 프런티어를 다시 구한 시각(ms)
+  // 갈아타려고 경로를 새로 찾은 뒤, 아직 앞 차에 타고 있는 동안 { position: 내릴 곳, until: 내릴 시각(ms), alightName }.
+  // 그동안 다시 구할 때는 버스 안의 GPS 대신 내릴 곳 + 남은 시간으로 묻는다 (transferNow)
+  const transferRef = useRef(null);
+  const lastTransferRef = useRef(null); // 마지막으로 갈아타려고 새로 찾은 곳 { key: 내린 곳, at }. 같은 곳에서 거듭 찾지 않게
+  // 아슬아슬한 차가 떠 있는 동안 정류장 쪽으로 다가가는지 { vehId, dist: 마지막으로 다시 구한 때 정류장까지(m), movedAt: 마지막으로 다가간 시각 }
+  const closerRef = useRef(null);
   function setBusy(value) {
     busyRef.current = value;
     setBusyState(value);
@@ -305,6 +312,8 @@ export default function TripCard({ onPosition, onTripChange }) {
     return box;
   })();
   const topBox = boxed ?? nearMiss;
+  const topBoxRef = useRef(null); // 위치를 받는 함수(approach)가 지금 값을 보도록
+  topBoxRef.current = topBox;
   const missedVehIds = missed.map((m) => m.vehId);
   const missedKey = missedVehIds.join(",");
   const targetRef = useRef(targetVehId); // 탔다고 알아챈 순간, 그때 타라고 한 버스를 탄 버스로 본다
@@ -750,49 +759,70 @@ export default function TripCard({ onPosition, onTripChange }) {
   }
 
   // lead: 안내를 시작할 때 소리 맨 앞에 붙일 말 (저절로 새로 찾을 때 "750A번 버스는 놓쳤습니다.")
-  async function replan(target = dest, lead = "") {
-    if (!target || busyRef.current) return;
+  // at: 갈아탈 때(noticeAlight) { position: 내릴 곳, exitSec: 아직 타고 갈 시간, alightName }. 지금 위치 대신 그 자리에서 찾는다.
+  // 안내를 시작했으면(또는 걸어서 가는 길을 띄웠으면) true
+  async function replan(target = dest, lead = "", at = null) {
+    if (!target || busyRef.current) return false;
     setBusy("경로를 찾는 중…");
     setError(null);
     endRide();
+    transferRef.current = at ? { position: at.position, until: Date.now() + at.exitSec * 1000, alightName: at.alightName } : null;
     const s = sessionRef.current;
     try {
-      const position = await getPosition();
-      if (stale(s)) return;
-      lastPosRef.current = position;
-      onPosition?.(position);
-      const exitSec = exitFor(position);
+      let position = at?.position;
+      if (!position) {
+        position = await getPosition();
+        if (stale(s)) return false;
+        lastPosRef.current = position;
+        onPosition?.(position);
+      }
+      const exitSec = at ? at.exitSec : exitFor(position);
       const data = await planTrip(position, target, exitSec);
-      if (stale(s)) return;
+      if (stale(s)) return false;
       setPlan({ candidates: data.candidates, walk: data.walk ?? null, plannedAt: Date.now() });
       // 걸어서 가는 게 가장 빠른 버스·지하철보다 늦지 않으면(또는 목적지가 가까워 버스를 찾지 않았으면) 걷는 길을 안내한다.
       // 걷는 시간에는 실제 걷는 길과 횡단보도 신호 대기가 들어 있다. 버스는 "다른 경로"에 남는다
       const bestBus = data.candidates.find((c) => c.totalSec != null);
       if (data.walk && (!bestBus || data.walk.totalSec <= bestBus.totalSec)) {
         setWalking(true);
-        return;
+        return true;
       }
       if (data.candidates.length === 0) {
-        setError("버스로 가는 경로를 찾지 못했어요.");
-        return;
+        if (!at) setError("버스로 가는 경로를 찾지 못했어요.");
+        return false;
       }
       if (data.frontier?.options?.length > 0) {
         // 1등 경로의 정류소에서, 목적지에 가장 빨리 닿는 버스부터 안내한다.
         const f = { ...data.frontier, at: Date.now() }; // { stop, options, missed, at }
         setFront(f);
         startFront(f, position, exitSec, null, lead);
+        return true;
       } else {
         // 프런티어가 없다(1등 경로의 정류소에 지금 탈 수 있는 버스가 없다). 1등 후보 하나로 프런티어를 다시 구해 본다.
         const best = Math.max(0, data.candidates.findIndex((c) => c.totalSec != null));
         setChosen(best);
         const ok = await startFrontFor(data.candidates[best], position, lead, target);
         if (!ok && !stale(s)) await startRide(data.candidates[best], position);
+        return !stale(s);
       }
     } catch (e) {
-      if (!stale(s)) setError(e.message);
+      if (!stale(s) && !at) setError(e.message); // 갈아탈 때는 부른 쪽이 원래 안내로 돌아간다
+      return false;
     } finally {
       if (!stale(s)) setBusy(null);
     }
+  }
+
+  // 갈아타려고 새로 찾은 경로의 앞 차에 아직 타고 있으면 { position: 내릴 곳, exitSec: 남은 시간(초) }, 아니면 null
+  function transferNow() {
+    const t = transferRef.current;
+    if (!t) return null;
+    const left = (t.until - Date.now()) / 1000;
+    if (left <= 0) {
+      transferRef.current = null;
+      return null;
+    }
+    return { position: t.position, exitSec: Math.min(900, left), alightName: t.alightName };
   }
 
   function reset() {
@@ -818,6 +848,7 @@ export default function TripCard({ onPosition, onTripChange }) {
     clearBox();
     endMeter();
     setRide(null);
+    transferRef.current = null;
     setWalking(false);
     setGuide(null);
     setFront(null);
@@ -869,20 +900,26 @@ export default function TripCard({ onPosition, onTripChange }) {
     if (!before) {
       guideStartRef.current = Date.now();
       setPaused(false);
-      say = startSay(answer, place, vehicleWord(head.legs[0]), lead);
+      const t = transferNow();
+      // 갈아탈 때: "곧 ○○에서 내리세요. (다음 차 답)"으로 말한다. 아직 타고 있으니 걸음 속도·건물 나오는 시간은 재지 않는다
+      say = t ? alightSay(t.alightName, { answer, place, word: vehicleWord(head.legs[0]) })
+        : startSay(answer, place, vehicleWord(head.legs[0]), lead);
       judgeRef.current = openJudge(answer, head.vehId, head.mode);
-      meterRef.current = paceMeter(distanceTo, answer?.ticket);
-      // 건물 나오는 시간은 처음 안내할 때만 잰다.
+      meterRef.current = t ? null : paceMeter(distanceTo, answer?.ticket);
       stopMeasureRef.current();
-      const askedAt = Date.now();
-      stopMeasureRef.current = measureExit(position, askedAt, (sec) => {
-        report("exit", { sec, accuracyM: position.accuracy }, answer?.ticket); // 익명, 위치는 보내지 않는다
-        savePlace(position, sec);
-        setNote(`건물 나오는 시간 ${Math.round(sec)}초를 이 장소에 저장했습니다.`);
-        setBuilding(null);
-        setRide((r) => (r ? { ...r, exitSec: 0 } : r)); // 밖으로 나왔다. 다시 구할 때 나오는 시간을 더하지 않는다
-      });
-      startBuilding(position);
+      stopMeasureRef.current = () => {};
+      if (!t) {
+        // 건물 나오는 시간은 처음 안내할 때만 잰다.
+        const askedAt = Date.now();
+        stopMeasureRef.current = measureExit(position, askedAt, (sec) => {
+          report("exit", { sec, accuracyM: position.accuracy }, answer?.ticket); // 익명, 위치는 보내지 않는다
+          savePlace(position, sec);
+          setNote(`건물 나오는 시간 ${Math.round(sec)}초를 이 장소에 저장했습니다.`);
+          setBuilding(null);
+          setRide((r) => (r ? { ...r, exitSec: 0 } : r)); // 밖으로 나왔다. 다시 구할 때 나오는 시간을 더하지 않는다
+        });
+        startBuilding(position);
+      }
     } else if (!f.options.some((o) => o.vehId === before.vehId)) {
       say = missedSay(answer, place, vehicleWord(head.legs[0]));
       judgeRef.current = openJudge(answer, head.vehId, head.mode); // 놓친 기록은 updateFront가 남겼다
@@ -910,6 +947,7 @@ export default function TripCard({ onPosition, onTripChange }) {
     const s = sessionRef.current;
     // 요청 번호. 같은 안내 안에서 두 번 겹쳐 물었을 때, 늦게 돌아온 옛 답이 새 답을 덮지 않게 마지막 것만 쓴다
     const req = ++frontReqRef.current;
+    lastFrontAtRef.current = Date.now();
     try {
       let position = lastPosRef.current;
       if (fresh || !position) {
@@ -918,6 +956,10 @@ export default function TripCard({ onPosition, onTripChange }) {
         lastPosRef.current = position;
         onPosition?.(position);
       }
+      // 갈아타려고 새로 찾은 경로의 앞 차에 아직 타고 있으면 버스 안의 GPS 대신 내릴 곳 + 남은 시간으로 묻는다
+      const t = transferNow();
+      if (t) position = t.position;
+      const askExit = t ? t.exitSec : r.exitSec ?? 0;
       // 맨 앞과 다음 버스 두 대가 쓰는 후보만 돌려보낸다(많아야 FRONTIER_ROUTES개). 묻는 노선이 적을수록 도착 예측 호출이 준다.
       // 그 밖의 노선은 다시 구할 때 보지 않는다. 맨 앞을 놓치면 경로를 새로 찾으므로 그때 다시 들어온다.
       const sent = [];
@@ -926,11 +968,11 @@ export default function TripCard({ onPosition, onTripChange }) {
         if (c.legs[0].board.id !== f.stop.id || sent.some((s) => key(s.legs) === key(c.legs))) continue;
         sent.push({ legs: c.legs, apiMinutes: c.apiMinutes ?? 0, distanceM: c.distanceM ?? 0 });
       }
-      const data = await refreshFrontier(position, dest, f.stop.id, sent.slice(0, FRONTIER_ROUTES), r.exitSec ?? 0);
+      const data = await refreshFrontier(position, dest, f.stop.id, sent.slice(0, FRONTIER_ROUTES), askExit);
       if (stale(s) || rideRef.current?.legIndex !== 0) return null; // 그사이 끝냈거나 바꿨거나 갈아탔다
       if (req !== frontReqRef.current) return null; // 더 나중에 보낸 요청이 있다
       const nf = { stop: data.stop ?? f.stop, options: data.options ?? [], missed: data.missed ?? [], at: Date.now(), only: f.only };
-      const exitSec = r.exitSec ?? 0;
+      const exitSec = askExit;
       const has = (id) => nf.options.some((o) => o.vehId === id);
       const coming = (id) => nf.missed.find((m) => m.vehId === id);
       // 완충 박스. 맨 앞 차가 빠졌는데 아직 오고 있으면(못 탐 목록에 있다) 바로 "놓쳤어요"라고 하지 않는다.
@@ -946,7 +988,8 @@ export default function TripCard({ onPosition, onTripChange }) {
           clearBox();
           before = box.head;
           lost = null;
-        } else if (coming(box.vehId) && Date.now() - box.at < BOX_MIN_MS) {
+        } else if (coming(box.vehId) && (Date.now() - box.at < BOX_MIN_MS || stillCloser(box.vehId))) {
+          // 정류장 쪽으로 다가가는 중이면(closerCheck) 20초가 지나도 놓쳤다고 하지 않고 계속 다시 본다 (2026-12-04)
           keepBox(coming(box.vehId)); // 아직 다시 보지 않았다 (같은 예측에서 나온 답)
           if (nf.options.length) {
             setFront(nf);
@@ -1003,6 +1046,38 @@ export default function TripCard({ onPosition, onTripChange }) {
   }
 
   // 완충 박스 (updateFront). m은 못 탐 목록의 그 차 { vehId, busEtaSec }
+  // 아슬아슬한 차(완충 박스 또는 처음부터 아슬아슬한 놓친 버스)가 떠 있는 동안, 정류장 쪽으로 CLOSER_M 다가갈 때마다
+  // 30초를 기다리지 않고 바로 다시 구한다 (2026-12-04 사용자 요청). 그 차를 탈 수 있게 되면 그 차가 다시 맨 앞으로 온다.
+  // 다시 구하기는 CLOSER_MIN_MS에 한 번까지. 위치 오차가 크면(CLOSER_ACCURACY_M 넘게) 흔들림일 수 있어 보지 않는다
+  function closerCheck(position, leg) {
+    const box = topBoxRef.current;
+    if (!box || !frontRef.current) {
+      closerRef.current = null;
+      return;
+    }
+    if ((position.accuracy ?? Infinity) > CLOSER_ACCURACY_M) return;
+    const dist = distanceTo(position, leg.board);
+    const c = closerRef.current;
+    if (!c || c.vehId !== box.vehId) {
+      closerRef.current = { vehId: box.vehId, dist, movedAt: 0 };
+      return;
+    }
+    if (c.dist - dist < CLOSER_M) {
+      if (dist > c.dist + CLOSER_M) closerRef.current = { ...c, dist }; // 멀어졌으면 기준을 지금 자리로
+      return;
+    }
+    if (Date.now() - lastFrontAtRef.current < CLOSER_MIN_MS || busyRef.current) return;
+    closerRef.current = { ...c, dist, movedAt: Date.now() };
+    updateFront(false).then((lead) => {
+      if (lead) replan(destRef.current, lead);
+    });
+  }
+  // 그 차를 보는 동안 최근(BOX_MIN_MS 안)에 정류장 쪽으로 다가갔는가
+  function stillCloser(vehId) {
+    const c = closerRef.current;
+    return c != null && c.vehId === vehId && Date.now() - c.movedAt < BOX_MIN_MS;
+  }
+
   function openBox(head, m) {
     const b = { vehId: head.vehId, head, at: Date.now(), etaSec: m.busEtaSec, seenAt: Date.now() };
     boxRef.current = b;
@@ -1186,6 +1261,7 @@ export default function TripCard({ onPosition, onTripChange }) {
     }
     const i = now.legIndex;
     const leg = g.legs[i];
+    if (i === 0 && !boardedRef.current && !nearStopRef.current) closerCheck(position, leg);
     // 내 걸음 속도: 첫 정류장(역)에 닿기 전, 걸어가는 동안만 잰다 (탄 뒤·정류장에서 기다리는 동안은 재지 않는다)
     if (i === 0 && !boardedRef.current && !nearStopRef.current) meterRef.current?.(position);
     // 탔는지: 탈 정류소에 닿았다가(STOP_REACHED_M 안) 멀어지면(BOARDED_M 밖) 탔다고 본다. 구간마다 따로 본다.
@@ -1271,6 +1347,8 @@ export default function TripCard({ onPosition, onTripChange }) {
     const now = rideRef.current;
     const g = guideRef.current;
     if (!now || now.done || !g || now.legIndex !== i || noticedRef.current.has(i)) return;
+    // 갈아타려고 새로 찾은 경로의 앞 차에 아직 타고 있다. 새 경로의 첫 구간은 아직 타지도 않았으니 "곧 내리세요"가 아니다
+    if (transferNow()) return;
     const leg = g.legs[i];
     noticedRef.current.add(i);
     boardedRef.current = true; // 내릴 곳 가까이 왔으면 탄 것이다
@@ -1293,6 +1371,26 @@ export default function TripCard({ onPosition, onTripChange }) {
     // 지하철 → 지하철: 서버가 같은 역이면 역 안 환승 거리로, 다른 역이면 올라오는 시간까지 센다 (askLeg가 앞 구간을 넘긴다)
     const up = isSubway(leg) && !isSubway(next) ? leg.exitSec ?? 0 : 0;
     const exitSec = Math.min(900, leftSec + up);
+    // 갈아탈 때는 내릴 곳에서 목적지까지 경로를 새로 찾는다 (2026-12-04 사용자 요청). 갈아타는 구간이 첫 구간이 되어
+    // 걷기·뛰기·전속력으로 따로 계산된다(뛰면 한 대 앞 차), 30초마다·다가가면 다시 구하고, 더 빠른 길이 있으면 바꾼다.
+    // 같은 역 안에서 지하철끼리 갈아탈 때는 그대로 둔다 (역 안 환승 거리로 따로 계산한다. 땅속이라 위치도 안 잡힌다).
+    // 새로 찾지 못하면 아래 원래 방법(다음 구간만 묻기)으로 간다
+    const sameStation = isSubway(leg) && isSubway(next) && leg.alight.name === next.board.name;
+    const placeKey = `${leg.alight.lat.toFixed(4)},${leg.alight.lng.toFixed(4)}`;
+    const again = lastTransferRef.current?.key === placeKey && Date.now() - lastTransferRef.current.at < TRANSFER_AGAIN_MS;
+    if (!sameStation && !again && destRef.current) {
+      lastTransferRef.current = { key: placeKey, at: Date.now() };
+      const started = await replan(destRef.current, "", { position: from, exitSec, alightName: voiceStop(leg, leg.alight.name) });
+      if (started) return;
+      const cur = rideRef.current;
+      if (cur && cur !== now) return; // 그사이 다른 안내가 시작됐다
+      if (!cur) {
+        // 새로 찾다가 실패했다. 원래 안내로 돌아간다 (endRide가 지웠다). 다른 일이 돌고 있어 찾지 않았으면(cur === now) 그대로다
+        boardedRef.current = true;
+        noticedRef.current = new Set([...Array(i + 1).keys()]);
+        setGuide(g);
+      }
+    }
     // 갈아탄다: 다음 구간은 다시 원래처럼(탈 버스, 다음 버스, 지도의 버스). 다음 정류소에 닿는 것부터 새로 본다.
     // 같은 역 안에서 지하철끼리 갈아타면 이미 역 안에 있다 (땅속이라 위치로는 "역에 닿았다"를 알 수 없다)
     nearStopRef.current = isSubway(leg) && isSubway(next) && leg.alight.name === next.board.name;
@@ -2021,6 +2119,13 @@ function goToLabel(leg) {
 
 // 놓친 버스라도 전속력으로 이 시간(초) 안쪽 차이로 못 타면 "아슬아슬해요"로 위에 띄운다 (nearMiss)
 const NEAR_MISS_SEC = 60;
+// 같은 곳에서 내려 갈아타려고 경로를 새로 찾는 것은 이 시간에 한 번만 (noticeAlight). 새 경로가 다시 같은 곳을 가리켜도 되풀이하지 않는다
+const TRANSFER_AGAIN_MS = 3 * 60_000;
+// 아슬아슬한 차가 떠 있는 동안 정류장 쪽으로 이만큼(m) 다가가면 바로 다시 구한다 (closerCheck).
+// 다시 구하기는 CLOSER_MIN_MS에 한 번까지, 위치 오차가 CLOSER_ACCURACY_M보다 크면 보지 않는다
+const CLOSER_M = 30;
+const CLOSER_MIN_MS = 10_000;
+const CLOSER_ACCURACY_M = 60;
 
 // 정류장에서 기다릴 때 탈 차가 이 시간(초) 안에 오면 "N64번 곧 와요"라고 알린다
 const ARRIVING_SEC = 60;
