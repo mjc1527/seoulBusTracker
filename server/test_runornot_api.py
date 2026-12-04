@@ -511,6 +511,10 @@ def test_fetch_walk_reuses_route_while_i_walk_along_it(monkeypatch):
         calls.append(kw["json"]["startX"])
         return data
 
+    async def no_osm(start, end):   # 우리 도로망이 못 찾아 TMAP으로 받는 때
+        return None
+
+    monkeypatch.setattr(runornot_api, "osm_walk", no_osm)
     monkeypatch.setenv("TMAP_APP_KEY", "test")
     monkeypatch.setattr(runornot_api, "_json", fake_json)
     monkeypatch.setattr(runornot_api, "_walks", {})
@@ -551,8 +555,47 @@ def test_signals_are_fetched_per_district_and_shared(monkeypatch):
     assert calls == ["11210", "9999"]      # 같은 구의 두 교차로는 한 번에
 
 
-def test_fetch_walk_falls_back_to_osm_when_tmap_fails(monkeypatch):
-    # TMAP 하루 한도·실패·키 없음이면 OSM 도로망으로 직접 계산한 길을 쓴다 (osm_walk)
+def test_fetch_walk_uses_osm_first_and_tmap_only_when_osm_finds_nothing(monkeypatch):
+    # 2026-12-04부터 걷는 길은 우리 도로망(osm_walk) 먼저. 못 찾을 때(None)만 TMAP을 부른다
+    import asyncio
+    found = {"type": "FeatureCollection", "features": [], "properties": {"source": "osm"}}
+    tmap_data = {"type": "FeatureCollection", "features": [{"type": "Feature"}]}
+    osm_answers, tmap_calls = [found, None], []
+
+    async def osm(start, end):
+        return osm_answers.pop(0)
+
+    async def tmap(client, kind, method, url, **kw):
+        tmap_calls.append(1)
+        return tmap_data
+
+    monkeypatch.setattr(runornot_api, "WALK_FIRST", "osm")
+    monkeypatch.setattr(runornot_api, "osm_walk", osm)
+    monkeypatch.setattr(runornot_api, "_json", tmap)
+    monkeypatch.setattr(runornot_api, "trim_start_loop", lambda d, s: d)
+    monkeypatch.setattr(runornot_api, "_walks", {})
+    monkeypatch.setattr(runornot_api, "_tmap_down_until", 0.0)
+    monkeypatch.setenv("TMAP_APP_KEY", "test")
+    got = asyncio.run(runornot_api.fetch_walk(None, (37.5, 127.0), (37.501, 127.0)))
+    assert got is found and tmap_calls == []              # 우리 길을 찾으면 TMAP을 부르지 않는다
+    got = asyncio.run(runornot_api.fetch_walk(None, (37.5, 127.0), (37.501, 127.0)))
+    assert got is tmap_data and tmap_calls == [1]        # 못 찾으면 TMAP
+
+
+def test_fetch_walk_without_tmap_key_gives_none_when_osm_finds_nothing(monkeypatch):
+    import asyncio
+
+    async def none(start, end):
+        return None
+
+    monkeypatch.setattr(runornot_api, "WALK_FIRST", "osm")
+    monkeypatch.setattr(runornot_api, "osm_walk", none)
+    monkeypatch.delenv("TMAP_APP_KEY", raising=False)
+    assert asyncio.run(runornot_api.fetch_walk(None, (37.5, 127.0), (37.501, 127.0))) is None
+
+
+def test_fetch_walk_tmap_first_setting_falls_back_to_osm_when_tmap_fails(monkeypatch):
+    # WALK_FIRST=tmap(예전 방식): TMAP 하루 한도·실패·키 없음이면 OSM 도로망으로 직접 계산한 길을 쓴다
     import asyncio
     asked = []
 
@@ -563,6 +606,7 @@ def test_fetch_walk_falls_back_to_osm_when_tmap_fails(monkeypatch):
     async def quota(client, kind, method, url, **kw):
         return {"error": {"code": "QUOTA_EXCEEDED"}}
 
+    monkeypatch.setattr(runornot_api, "WALK_FIRST", "tmap")
     monkeypatch.setattr(runornot_api, "osm_walk", osm)
     monkeypatch.setattr(runornot_api, "_json", quota)
     monkeypatch.setattr(runornot_api, "_walks", {})

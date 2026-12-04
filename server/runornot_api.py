@@ -12,7 +12,7 @@
 이 파일이 하는 일은 값을 받아 오고, 이미 있는 계산 함수에 넣고, 답을 정리하는 것뿐이다.
     서울시 노선정보조회       정류소의 좌표 (하루에 한 번 받아 둔다)
     서울시 버스도착정보조회   이번 버스와 다음 버스가 오는 시간 (노선마다 20초 동안 기억한다)
-    TMAP 보행자 경로 안내     걷는 길과 가는 길의 횡단보도
+    TMAP 보행자 경로 안내     걷는 길과 가는 길의 횡단보도 — 우리 도로망(osmwalk)이 길을 못 찾을 때만
     서울 T Data               그 횡단보도 곁 신호 교차로의 실시간 보행 신호
 계산은 runornot.py, arrivals.py, walkroute.py, crosswalks.py, signals.py, signalstore.py가 한다.
 
@@ -21,7 +21,8 @@ main.py에는 이 파일의 router를 붙이는 줄을 넣었고, 브라우저�
 
 지키는 것:
     내 위치는 계산에만 쓰고 기록하지 않는다. 주소(URL)에 넣지 않으려고 GET이 아니라 POST로 받는다.
-    걷는 길을 구할 때 출발 위치가 TMAP(SK)으로 전달된다. TMAP에서 받은 길은 저장하지 않는다.
+    걷는 길은 서버 안의 도로망(osmwalk)으로 먼저 구한다. 그걸로 못 찾을 때만 출발 위치가 TMAP(SK)으로 전달된다.
+    TMAP에서 받은 길은 저장하지 않는다.
     인증키와 키가 들어간 주소는 로그에 남기지 않는다. 실패하면 오류의 종류만 남긴다.
     바깥 API가 실패하거나 이상한 모양으로 답해도 죽지 않는다.
         걷는 길이 없으면       남북 거리 + 동서 거리로 대신한다. 이때는 횡단보도에서 기다리는 시간이 빠진다
@@ -35,7 +36,8 @@ main.py에는 이 파일의 router를 붙이는 줄을 넣었고, 브라우저�
 
 설정 (.env):
     SEOUL_BUS_KEY        공공데이터포털 키 (main.py와 같은 것)
-    TMAP_APP_KEY         TMAP 앱키. 없으면 걷는 길 없이 계산한다
+    TMAP_APP_KEY         TMAP 앱키. 없으면 우리 도로망 길만 쓰고, 그것도 못 찾으면 걷는 길 없이 계산한다
+    WALK_FIRST           osm(기본): 우리 도로망 먼저, 못 찾으면 TMAP. tmap: TMAP 먼저, 실패하면 도로망
     TDATA_API_KEY        T Data 키. 없으면 실시간 신호 없이 계산한다
     CROSSWALK_CSV        전국횡단보도표준데이터 파일의 경로. 없으면 횡단보도 자료 없이 계산한다
     SIGNAL_INTERSECTIONS_CSV   신호 교차로 목록(itstId, itstNm, lat, lon)의 경로 (fetch_intersections.py가 만든다)
@@ -251,15 +253,28 @@ _tmap_down_until = 0.0   # TMAP이 실패하면 이 시각(monotonic)까지는 �
 _walks: dict[tuple, list[tuple[float, dict]]] = {}   # 도착점 -> [(기억이 끝나는 시각, 응답), ...] 서버 메모리에만, 로그에 남기지 않는다
 
 
+WALK_FIRST = os.getenv("WALK_FIRST", "osm")   # osm: 우리 도로망 먼저, 못 찾으면 TMAP (2026-12-04~). tmap: 예전처럼 TMAP 먼저
+
+
 async def fetch_walk(client: httpx.AsyncClient, start: tuple[float, float], end: tuple[float, float]) -> dict | None:
-    """TMAP의 걷는 길. 같은 도착점으로 받은 길을 WALK_KEEP_SEC 동안 서버 메모리에 두고, 지금 위치가 그 길 위
-    (walkroute.WALK_REUSE_M 안)면 TMAP을 부르지 않고 그 길을 지금 위치부터 잘라 쓴다 (walkroute.walk_from).
-    걷는 길에는 출발 위치가 들어 있어서 파일·로그에는 남기지 않고, 10분 뒤에 지운다.
+    """걷는 길. 우리 OSM 도로망(osmwalk)으로 먼저 구하고, 못 찾을 때만 TMAP을 부른다 (2026-12-04).
+    우리 길이 TMAP과 견줘 길이 중앙값 1.03배·37쌍 중 11쌍은 더 짧았고, 신호를 넣어 고른다 (_길찾기검증 "TMAP과 비교").
+    못 찾는 때: 출발·도착 150 m 안에 길이 없거나(osmwalk.SNAP_MAX_M) 길이 이어지지 않거나 도로망 파일이 없을 때.
+    WALK_FIRST=tmap이면 예전처럼 TMAP 먼저, 실패하면 우리 길."""
+    if WALK_FIRST == "tmap":
+        return await tmap_walk(client, start, end) or await osm_walk(start, end)
+    return await osm_walk(start, end) or await tmap_walk(client, start, end)
+
+
+async def tmap_walk(client: httpx.AsyncClient, start: tuple[float, float], end: tuple[float, float]) -> dict | None:
+    """TMAP의 걷는 길. 키가 없거나 하루 한도·실패면 None. 같은 도착점으로 받은 길을 WALK_KEEP_SEC 동안 서버 메모리에
+    두고, 지금 위치가 그 길 위(walkroute.WALK_REUSE_M 안)면 TMAP을 부르지 않고 그 길을 지금 위치부터 잘라 쓴다
+    (walkroute.walk_from). 걷는 길에는 출발 위치가 들어 있어서 파일·로그에는 남기지 않고, 10분 뒤에 지운다.
     TMAP이 실패하면 FAILED_TTL_SEC 동안은 TMAP을 건너뛴다 (다른 API들과 같다)."""
     global _tmap_down_until
     key = os.getenv("TMAP_APP_KEY")
     if not key:
-        return await osm_walk(start, end)
+        return None
     end_key = (round(end[0], 5), round(end[1], 5))
     now = time.monotonic()
     kept = [(until, d) for until, d in _walks.get(end_key, []) if until > now]
@@ -268,14 +283,14 @@ async def fetch_walk(client: httpx.AsyncClient, start: tuple[float, float], end:
         if reused is not None:
             return reused
     if now < _tmap_down_until:
-        return await osm_walk(start, end)
+        return None
     body = {"startX": start[1], "startY": start[0], "endX": end[1], "endY": end[0], "startName": "start",
             "endName": "end", "reqCoordType": "WGS84GEO", "resCoordType": "WGS84GEO", "searchOption": "0"}
     data = await _json(client, "tmap", "POST", TMAP_URL, params={"version": "1"},
                        headers={"appKey": key, "Accept": "application/json"}, json=body)
     if not isinstance(data, dict) or not data.get("features"):
         _tmap_down_until = now + FAILED_TTL_SEC
-        return await osm_walk(start, end)   # 하루 한도·실패: TMAP 없이 직접 계산한다
+        return None
     data = trim_start_loop(data, start)   # 출발점이 건물 뒤 길에 붙어 한 바퀴 도는 것을 걷어 낸다
     if len(_walks) > 300:   # 너무 커지지 않게, 기억이 끝난 도착점을 치운다
         for k in [k for k, v in _walks.items() if all(until <= now for until, _ in v)]:
@@ -305,7 +320,7 @@ def _osm_wait(crossing_wait, intersections):
 
 
 async def osm_walk(start: tuple[float, float], end: tuple[float, float]) -> dict | None:
-    """TMAP을 쓸 수 없을 때(키 없음·하루 한도·실패) OpenStreetMap 도로망으로 직접 계산한 걷는 길 (osmwalk.py).
+    """OpenStreetMap 도로망으로 직접 계산한 걷는 길 (osmwalk.py). 걷는 길은 이것을 먼저 쓴다 (fetch_walk).
     답은 TMAP과 같은 모양이다. 횡단보도마다 닿는 시각의 신호를 신호 시계로 물어 길을 고른다 (signal_clock.crossing_wait).
     numpy나 도로망 파일(WALK_GRAPH, 기본 deploy-data/walk_graph.npz)이 없으면 None."""
     try:
