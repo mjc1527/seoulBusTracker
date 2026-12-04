@@ -251,22 +251,40 @@ def test_crosswalks_with_signals_picks_the_direction_when_they_differ():
     assert crosswalks[0].signal == Signal(-3, True, 18.0)
 
 
-def test_crosswalks_with_signals_falls_back_to_the_data_file():
+def test_crosswalks_with_signals_uses_the_live_signal_with_borrowed_lengths():
+    # 2026-12-04: 이 시간대에 재 둔 모양이 없거나 어긋나도, 받은 실시간 신호는 쓴다 (예전에는 횡단보도 자료로만 계산했다).
+    # 지금 빨강이 끝날 때까지는 실시간 값 그대로, 그 뒤의 초록·빨강 길이만 빌린다 (walkroute.live_lengths).
     route = parse_tmap_route(ROUTE)
-    row = tdata_row(DEPARTED - 4, nt=("stop-And-Remain", 500), st=("stop-And-Remain", 500))
+    row = tdata_row(DEPARTED - 4, nt=("stop-And-Remain", 500), st=("stop-And-Remain", 500))   # 빨강, 50초 남음
     received = {"2589": (DEPARTED - 1, row)}
-    expected = crosswalks_on_route(route, [SIGNAL, NO_SIGNAL])   # 횡단보도 자료만으로 만든 것 (실시간 신호 없음)
 
-    # 재 둔 모양이 없다 / 다른 시간대에 잰 모양뿐이다 → 횡단보도 자료의 값으로 계산한다.
+    def first(store, got):
+        crosswalks, unknown = crosswalks_with_signals(route, [SIGNAL, NO_SIGNAL], [GATE], store, got, DEPARTED)
+        assert unknown == 0
+        return crosswalks[0]
+
+    # 재 둔 모양이 없다 → 길이는 횡단보도 자료(초록 22, 빨강 34). 남은 50초가 자료의 빨강보다 길어 빨강을 50초로 늘린다
+    c = first({}, received)
+    assert (c.signal.is_green, c.signal.remain_sec, c.signal.t) == (False, 50.0, -4.0)
+    assert c.pattern == ((22.0, 50.0),)
+
+    # 다른 시간대(토요일 밤)에 잰 모양뿐이다 → 그 모양의 길이를 빌린다
     night = {}
-    put_pattern(night, "2589", "st", TWO_REDS, DEPARTED - 13 * 3600)   # 토요일 밤에 잰 것
+    put_pattern(night, "2589", "st", TWO_REDS, DEPARTED - 13 * 3600)
     put_pattern(night, "2589", "nt", TWO_REDS, DEPARTED - 13 * 3600)
-    for store in ({}, night):
-        assert crosswalks_with_signals(route, [SIGNAL, NO_SIGNAL], [GATE], store, received, DEPARTED) == expected
+    c = first(night, received)
+    assert c.signal.remain_sec == 50.0 and c.pattern == TWO_REDS
 
-    # 받은 값이 재 둔 모양으로는 있을 수 없다("빨강, 80초 남음"인데 빨강은 62초까지) → 모양이 바뀐 것이다. 쓰지 않는다.
+    # 받은 값이 재 둔 모양으로는 있을 수 없다("빨강, 80초 남음"인데 빨강은 62초까지) → 실시간 값은 쓰고 빨강을 80초로 늘린다
     changed = {"2589": (DEPARTED - 1, tdata_row(DEPARTED - 4, nt=("stop-And-Remain", 800), st=("stop-And-Remain", 800)))}
-    assert crosswalks_with_signals(route, [SIGNAL, NO_SIGNAL], [GATE], measured(), changed, DEPARTED) == expected
+    c = first(measured(), changed)
+    assert c.signal.remain_sec == 80.0 and c.pattern == ((22.0, 80.0), (22.0, 80.0))
+
+
+def test_crosswalks_with_signals_falls_back_to_the_data_file_without_a_live_signal():
+    route = parse_tmap_route(ROUTE)
+    expected = crosswalks_on_route(route, [SIGNAL, NO_SIGNAL])   # 횡단보도 자료만으로 만든 것 (실시간 신호 없음)
+    assert crosswalks_with_signals(route, [SIGNAL, NO_SIGNAL], [GATE], {}, {}, DEPARTED) == expected
 
 
 def test_crosswalks_with_signals_counts_what_it_cannot_know():
@@ -476,3 +494,44 @@ def test_match_crossing_prefers_a_row_with_signal_times():
     near_untimed = SIGNAL._replace(lat=SIGNAL.lat + 0.0001)          # 시간이 적힌 줄이 조금 더 멀다
     assert match_crossing(crossing, [untimed, near_untimed]) == near_untimed
     assert match_crossing(crossing, [untimed]) == untimed
+
+
+def _loop_route(kind_mid="11"):
+    """출발점(37.5, 127.0)에서 남쪽 40 m → 동쪽 20 m → 북쪽 80 m(출발점 동쪽 20 m를 지난다) → 북쪽 40 m."""
+    import math
+    ky, kx = 110540.0, 111320.0 * math.cos(math.radians(37.5))
+    pt = lambda y, x: [127.0 + x / kx, 37.5 + y / ky]   # noqa: E731
+    line = lambda i, kind, m, *ps: {"type": "Feature", "geometry": {"type": "LineString", "coordinates": [pt(*p) for p in ps]},  # noqa: E731
+                                    "properties": {"index": i, "distance": m, "facilityType": kind}}
+    return {"type": "FeatureCollection", "features": [
+        line(0, "11", 60, (0, 0), (-40, 0), (-40, 20)),
+        line(1, kind_mid, 80, (-40, 20), (40, 20)),
+        line(2, "11", 40, (40, 20), (80, 20))]}
+
+
+def test_trim_start_loop_walks_straight_out_instead_of_around():
+    from walkroute import trim_start_loop
+    data = _loop_route()
+    trimmed = trim_start_loop(data, (37.5, 127.0))
+    assert parse_tmap_route(data).total_m == pytest.approx(180)
+    assert parse_tmap_route(trimmed).total_m == pytest.approx(100, abs=1)   # 곧게 20 m + 남은 80 m
+
+
+def test_trim_start_loop_keeps_a_loop_that_crosses_a_road():
+    from walkroute import trim_start_loop
+    data = _loop_route(kind_mid="15")    # 돌아오는 길에 횡단보도: 곧게 이으면 무단횡단이다
+    assert trim_start_loop(data, (37.5, 127.0)) is data
+    data = _loop_route()
+    assert trim_start_loop(data, (37.5 - 100 / 110540.0, 127.0)) is data   # 돌아오지 않는 길은 그대로
+
+
+def test_intersection_for_uses_the_crosswalk_data_point_when_the_path_is_drawn_aside():
+    # 2026-12-04 사당로 숭실대후문(2590): OSM 길은 같은 횡단보도를 교차로에서 56 m에 그렸다. 자료 줄(서울시 19356)은 28 m
+    from walkroute import intersection_for
+    back = Intersection("2590", "숭실대후문", 37.4950192, 126.9589124)
+    row = CrosswalkInfo("서울06-0000019356", "사당로", 37.4949627, 126.9592172, 0.0, True, None, None)
+    osm = Crossing(at_m=50, length_m=7, path=((37.494950, 126.959545), (37.494886, 126.959545)))
+    assert intersection_for(osm, [back]) is None                       # 가운데 한 점만 보면 못 붙는다
+    assert intersection_for(osm, [back], [row]) == back                # 자료 줄의 점으로 붙는다
+    far_row = row._replace(lat=37.4946, lng=126.9600)                  # 자료 줄도 교차로에서 멀면 붙이지 않는다
+    assert intersection_for(osm, [back], [far_row]) is None

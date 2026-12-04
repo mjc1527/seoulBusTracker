@@ -72,10 +72,13 @@ from geometry import distance_m
 import runornot
 from runornot import decide, detail_parts, find_stop, headline, manhattan_m, message, parse_stops, times_by_speed
 import signal_clock
+import signal_taps
+import crossing_log
 from signal_clock import clock_row
 from signals import Intersection, any_dropped, load_intersections, pedestrian_readings, pick_for_crossing
 from signalstore import get_pattern, load_store
-from walkroute import crosswalks_with_signals, intersections_on_route, parse_tmap_route, walk_from, walk_line
+from walkroute import (crosswalks_with_signals, intersections_on_route, parse_tmap_route, trim_start_loop, walk_from,
+                       walk_line)
 
 log = logging.getLogger("run-or-not")
 router = APIRouter()
@@ -273,6 +276,7 @@ async def fetch_walk(client: httpx.AsyncClient, start: tuple[float, float], end:
     if not isinstance(data, dict) or not data.get("features"):
         _tmap_down_until = now + FAILED_TTL_SEC
         return await osm_walk(start, end)   # 하루 한도·실패: TMAP 없이 직접 계산한다
+    data = trim_start_loop(data, start)   # 출발점이 건물 뒤 길에 붙어 한 바퀴 도는 것을 걷어 낸다
     if len(_walks) > 300:   # 너무 커지지 않게, 기억이 끝난 도착점을 치운다
         for k in [k for k, v in _walks.items() if all(until <= now for until, _ in v)]:
             del _walks[k]
@@ -336,6 +340,12 @@ def is_osm(walk_json) -> bool:
     return isinstance(walk_json, dict) and (walk_json.get("properties") or {}).get("source") == "osm"
 
 
+def _weak_signals(answer: dict) -> int:
+    """답의 걷는 길에서 지금 신호를 모르고 자료 숫자로만 셈한 신호등(data)과 신호를 모르는 횡단보도(unknown)의 수."""
+    return sum(1 for m in answer.get("crossings") or ()
+               if m.get("kind") == "unknown" or (m.get("kind") == "signal" and m.get("source") == "data"))
+
+
 def greener(base: dict, alt: dict | None) -> bool:
     """신호를 넣어 고른 길의 답(alt)이 TMAP 길의 답(base)보다 나은가."""
     if not alt:
@@ -344,6 +354,10 @@ def greener(base: dict, alt: dict | None) -> bool:
     if a not in _ANSWER_RANK or b not in _ANSWER_RANK:
         return False
     if (alt.get("walkM") or 0) < (base.get("walkM") or 0) * GREEN_MIN_LENGTH:
+        return False
+    # 신호를 덜 아는 길은 고르지 않는다: 자료 숫자(data)·모르는 신호는 실제보다 짧게 잡힐 수 있어 거짓으로 이긴다
+    # (2026-12-04 사당로: TMAP 길은 실시간 빨강 67초, OSM 길은 같은 횡단보도를 자료 빨강 34초로 계산해 3번 중 2번 이겼다)
+    if _weak_signals(alt) > _weak_signals(base):
         return False
     if _ANSWER_RANK[a] != _ANSWER_RANK[b]:
         return _ANSWER_RANK[a] < _ANSWER_RANK[b]
@@ -743,12 +757,14 @@ async def run_or_not(ask: Ask) -> dict:
         walk_json = await fetch_walk(client, start, (stop.lat, stop.lng))
 
         intersections = signal_intersections()
+        await crossing_log.refresh()   # 사용자들이 걸으며 잡은 기록으로 배운 신호 (10분마다 읽는다)
         received: dict[str, tuple[float, dict]] = {}
         route = parse_tmap_route(walk_json) if walk_json else None
-        asked = intersections_on_route(route, intersections)[:MAX_SIGNAL_INTERSECTIONS] if route is not None else []
+        infos = await asyncio.to_thread(crosswalks_near, stop.stop_id, stop.lat, stop.lng)  # 처음에는 큰 파일을 읽는다
+        asked = (intersections_on_route(route, intersections, infos=infos)[:MAX_SIGNAL_INTERSECTIONS]
+                 if route is not None else [])
         await _gather_signals(client, asked, received, now)
 
-        infos = await asyncio.to_thread(crosswalks_near, stop.stop_id, stop.lat, stop.lng)  # 처음에는 큰 파일을 읽는다
         store = signal_store()
         answer = build_answer(stop, start, arrival_items, walk_json, infos, intersections, store, received,
                               now, ask.exitSec)
@@ -756,7 +772,7 @@ async def run_or_not(ask: Ask) -> dict:
         alt_json = await green_walk(start, (stop.lat, stop.lng), walk_json) if answer["answer"] != "walk" else None
         alt_route = parse_tmap_route(alt_json) if alt_json else None
         if alt_route is not None:
-            more = [i for i in intersections_on_route(alt_route, intersections)[:MAX_SIGNAL_INTERSECTIONS]
+            more = [i for i in intersections_on_route(alt_route, intersections, infos=infos)[:MAX_SIGNAL_INTERSECTIONS]
                     if i.itst_id not in received]
             await _gather_signals(client, more, received, now)
             asked = asked + more
@@ -783,6 +799,24 @@ def light_now(row: dict, got: float, center: tuple[float, float], ends: tuple, n
     code, signal = picked
     remain = signal.remain_sec - (now - signal.t)
     return {"green": signal.is_green, "remainSec": round(max(0.0, remain), 1), "code": code}
+
+
+@router.get("/api/signal-learned")
+async def signal_learned(key: str = Query(pattern=r"^[0-9A-Za-z-]{1,40}$")) -> dict:
+    """지도에서 누른, 직접 재서 배운 신호등(실시간이 없는 곳)의 지금 신호 (signal_taps, 2026-12-04).
+
+    받는 것   key(배운 신호등 번호). 지도의 횡단보도 표시(walkroute.crossing_mark)의 learnedKey다
+    돌려주는 것 {"live": true, "green": false, "remainSec": 18.0, "pattern": null, "source": "learned"}
+                지금 시간대에 배운 결과가 없으면 {"live": false, "reason": "no-countdown"}
+    계산만 하고 T Data를 부르지 않는다. 모르는 번호면 404.
+    """
+    await crossing_log.refresh()
+    if not signal_taps.known(key):
+        raise HTTPException(404, "Unknown signal")
+    got = signal_taps.light(key, time.time())
+    if got is None:
+        return {"live": False, "reason": "no-countdown"}
+    return {"live": True, "green": got["green"], "remainSec": got["remainSec"], "pattern": None, "source": "learned"}
 
 
 @router.get("/api/signal")

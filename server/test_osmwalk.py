@@ -229,7 +229,114 @@ def test_graph_builder_blocks_closed_gates_only():
     assert not b._blocks({"highway": "crossing"})
 
 
-def _sided(tmp_path, monkeypatch):
+def _plaza(points):
+    """(북쪽 m, 동쪽 m) 점들 → 백만분의 1도 lat·lng 목록."""
+    import build_walk_graph as b
+    lat = [round((37.5 + y / b.M_LAT) * 1e6) for y, _ in points]
+    lng = [round((127.0 + x / b.M_LNG) * 1e6) for _, x in points]
+    return lat, lng
+
+
+def test_plaza_doors_are_linked_straight_across():
+    import build_walk_graph as b
+    # 40 m 네모 광장 0-1-2-3, 드나드는 곳은 0(남서)과 2(북동)
+    lat, lng = _plaza([(0, 0), (0, 40), (40, 40), (40, 0)])
+    links = b.plaza_links(lat, lng, [[0, 1, 2, 3, 0]], {0: 2, 2: 2, 1: 1, 3: 1})
+    assert [(a, b_) for a, b_, *_ in links] == [(0, 2)]
+    assert links[0][2] == pytest.approx(40 * math.sqrt(2), rel=0.01)
+    assert links[0][3] == 11 and links[0][4] == 0
+
+
+def test_plaza_link_stays_inside_a_concave_plaza():
+    import build_walk_graph as b
+    # ㄴ자 광장 (남쪽 띠 + 동쪽 기둥): 0(남서)과 2(북동 끝)를 곧게 잇는 선은 파인 곳(광장 밖)으로 나간다
+    lat, lng = _plaza([(0, 0), (0, 40), (40, 40), (40, 30), (10, 30), (10, 0)])
+    ring = [0, 1, 2, 3, 4, 5, 0]
+    assert b.plaza_links(lat, lng, [ring], {0: 2, 2: 2}) == []
+    assert b.plaza_links(lat, lng, [ring], {5: 2, 3: 2}) == []
+    assert len(b.plaza_links(lat, lng, [ring], {1: 2, 4: 2})) == 1      # 1(남동)→4(안쪽 모서리): 광장 안
+
+
+def test_plaza_link_does_not_go_through_a_building():
+    import build_walk_graph as b
+    lat, lng = _plaza([(0, 0), (0, 40), (40, 40), (40, 0)])
+    uses = {0: 2, 2: 2}
+    house = [(37.5 + y / b.M_LAT, 127.0 + x / b.M_LNG) for y, x in [(15, 15), (15, 25), (25, 25), (25, 15)]]
+    assert b.plaza_links(lat, lng, [[0, 1, 2, 3, 0]], uses, [house]) == []
+    far = [(la + 0.01, ln) for la, ln in house]
+    assert len(b.plaza_links(lat, lng, [[0, 1, 2, 3, 0]], uses, [far])) == 1
+
+
+def test_plaza_stitches_a_road_drawn_just_beside_it():
+    import build_walk_graph as b
+    # 40 m 네모 광장 0-1-2-3 (드나드는 곳 0), 동쪽 6 m 밖에 남북 길 4─5 (광장과 점을 같이 쓰지 않는다), 30 m 밖에 6
+    lat, lng = _plaza([(0, 0), (0, 40), (40, 40), (40, 0), (15, 46), (25, 46), (20, 70)])
+    rings = [[0, 1, 2, 3, 0]]
+    uses = {0: 2, 4: 1, 5: 1, 6: 1}
+    stitch, inner = b.plaza_stitch(lat, lng, rings, uses)
+    joined = {e[0] for e in stitch if e[0] in (4, 5, 6)}
+    assert joined == {4, 5}                                   # 6은 멀다
+    assert len(lat) == 9 and len(rings[0]) == 7               # 동쪽 변 1-2에 새 점 둘을 끼웠다
+    assert all(e[2] == pytest.approx(6, abs=0.2) for e in stitch if e[0] in (4, 5))
+    links = b.plaza_links(lat, lng, rings, uses, inner=inner)
+    assert any({a, b_} == {0, 7} or {a, b_} == {0, 8} for a, b_, *_ in links)   # 서남쪽 0에서 새 점으로 곧게
+    # 사이에 담이 있으면 잇지 않는다
+    lat, lng = _plaza([(0, 0), (0, 40), (40, 40), (40, 0), (15, 46), (25, 46)])
+    wall = [(37.5 + y / b.M_LAT, 127.0 + 43 / b.M_LNG) for y in (0, 40)]
+    stitch, _ = b.plaza_stitch(lat, lng, [[0, 1, 2, 3, 0]], {0: 2}, b._Blocks(None, [wall]))
+    assert stitch == []
+
+
+def test_plaza_counts_a_path_inside_it_as_a_door():
+    import build_walk_graph as b
+    lat, lng = _plaza([(0, 0), (0, 40), (40, 40), (40, 0), (20, 20)])
+    stitch, inner = b.plaza_stitch(lat, lng, [[0, 1, 2, 3, 0]], {0: 2, 4: 1})
+    assert stitch == [] and inner == [[4]]
+    assert [(a, b_) for a, b_, *_ in b.plaza_links(lat, lng, [[0, 1, 2, 3, 0]], {0: 2}, inner=inner)] == [(0, 4)]
+
+
+def test_plaza_is_a_closed_area():
+    import build_walk_graph as b
+    assert b._is_plaza({"highway": "pedestrian", "area": "yes"}, True)
+    assert not b._is_plaza({"highway": "pedestrian"}, True)               # 닫힌 보행로만으로는 고리 길
+    assert not b._is_plaza({"highway": "pedestrian", "area": "yes"}, False)
+    assert not b._is_plaza({"highway": "residential", "area": "yes"}, True)
+    assert b._is_plaza({"highway": "pedestrian", "type": "multipolygon"}, True, relation=True)
+    assert not b._is_plaza({"highway": "pedestrian", "area": "yes", "layer": "1"}, True)   # 다른 층
+    assert not b._is_plaza({"highway": "pedestrian", "area": "yes", "location": "roof"}, True)
+
+
+def test_plaza_on_a_roof_is_left_out_but_a_courtyard_is_not():
+    import build_walk_graph as b
+    ll = lambda y, x: (37.5 + y * M, 127.0 + x * M / 0.7934)  # noqa: E731
+    xy = lambda la, ln: ((ln - 127.0) * b.M_LNG, (la - 37.5) * b.M_LAT)  # noqa: E731
+    house = [ll(0, 0), ll(0, 60), ll(40, 60), ll(40, 0)]
+    garden = [ll(10, 10), ll(10, 50), ll(30, 50), ll(30, 10)]                      # 건물 위에 그린 광장
+    assert b._on_a_roof(garden, b._Blocks([house]), xy)
+    assert not b._on_a_roof(garden, b._Blocks([house]), xy, b._Blocks([garden]))   # 그 자리가 건물 안뜰이면 땅
+    assert not b._on_a_roof([ll(50, 0), ll(50, 40), ll(80, 40), ll(80, 0)], b._Blocks([house]), xy)   # 건물 옆 광장
+    assert not b._on_a_roof([ll(0, 0), ll(0, 60), ll(-30, 60), ll(-30, 0)], b._Blocks([house]), xy)  # 벽을 같이 쓰는 광장
+
+
+def test_plaza_doors_are_ring_points_with_a_line_that_is_not_the_ring():
+    import build_walk_graph as b
+    ring = [0, 1, 2, 3, 0]
+    edges = [(0, 1, 1, 11, 0, 0), (1, 2, 1, 11, 0, 0), (2, 3, 1, 11, 0, 0), (3, 0, 1, 11, 0, 0),
+             (2, 9, 5, 11, 0, 0), (8, 0, 5, 11, 0, 0)]
+    assert b.plaza_doors([ring], edges) == {0: 2, 2: 2}
+
+
+def test_plaza_link_avoids_a_hole():
+    import build_walk_graph as b
+    lat, lng = _plaza([(0, 0), (0, 40), (40, 40), (40, 0)])
+    pond = [(37.5 + y * M, 127.0 + x * M / 0.7934) for y, x in [(15, 15), (15, 25), (25, 25), (25, 15)]]
+    uses = {0: 2, 2: 2, 1: 2}
+    pairs = lambda links: {(a, b_) for a, b_, *_ in links}  # noqa: E731
+    assert (0, 2) in pairs(b.plaza_links(lat, lng, [[0, 1, 2, 3, 0]], uses))
+    assert (0, 2) not in pairs(b.plaza_links(lat, lng, [[0, 1, 2, 3, 0]], uses, blocks=b._Blocks([pond])))  # 연못을 지난다
+
+
+def _sided(tmp_path, monkeypatch, zebras=None):
     """큰길 W─C─E─F(급 4, 동서), C에서 북쪽 골목 N(급 1), E에서 남쪽 보행로 S, E에서 북쪽 보행로 Q. 양쪽 보도를 만든다.
     (큰길이 끝나는 점에서는 양쪽 보도가 만나 그냥 돌아갈 수 있어서, 큰길을 F까지 늘인다)"""
     import build_walk_graph as b
@@ -241,9 +348,10 @@ def _sided(tmp_path, monkeypatch):
     edges = [(ix("W"), ix("C"), 100.0, 11, 4, 0), (ix("C"), ix("E"), 100.0, 11, 4, 0), (ix("E"), ix("F"), 100.0, 11, 4, 0),
              (ix("C"), ix("N"), 60.0, 11, 1, 0),
              (ix("E"), ix("S"), 44.7, 11, 0, 0), (ix("E"), ix("Q"), 44.7, 11, 0, 0)]
-    lat2, lng2, edges2, flags = b.add_sides(lat, lng, edges, {})
+    mouths: list = []
+    lat2, lng2, edges2, flags = b.add_sides(lat, lng, edges, {}, zebras, mouths)
     path = tmp_path / "sided.npz"
-    b.save(str(path), lat2, lng2, edges2, flags, "t", True)
+    b.save(str(path), lat2, lng2, edges2, flags, "t", True, mouths)
     monkeypatch.setenv("WALK_GRAPH", str(path))
     monkeypatch.setattr(osmwalk, "_g", None)
     monkeypatch.setattr(osmwalk, "_failed_at", None)
@@ -257,6 +365,116 @@ def test_sided_graph_crosses_only_at_the_junction(tmp_path, monkeypatch):
     assert w.total_m == pytest.approx(60 + 25 + 100 + 44.7, abs=2)
     w = parse_tmap_route(osmwalk.walk(p["N"], p["Q"]))   # 같은 북쪽이면 건너지 않는다
     assert w.crossings == () and w.total_m == pytest.approx(60 + 100 + 44.7, abs=2)
+
+
+
+def test_walking_past_a_side_street_crosswalk_counts_it(tmp_path, monkeypatch):
+    # 큰길 북쪽 보도로 C를 지나 Q로: 북쪽 골목 N 어귀에 횡단보도 자료가 있으면 그 어귀를 건넌다 (TMAP처럼), 거리는 그대로
+    here = lambda p: (p["C"][0] + 8 * M, p["C"][1] - 50 * M / 0.7934)   # noqa: E731
+    p = _sided(tmp_path, monkeypatch)
+    plain = parse_tmap_route(osmwalk.walk(here(p), p["Q"]))
+    assert plain.crossings == ()
+    p = _sided(tmp_path, monkeypatch, zebras=[(37.5 + 10 * M, 127.0, 0.0, False)])
+    w = parse_tmap_route(osmwalk.walk(here(p), p["Q"]))
+    assert len(w.crossings) == 1 and w.crossings[0].length_m == pytest.approx(8)
+    assert w.total_m == pytest.approx(plain.total_m, abs=0.5)
+    w = parse_tmap_route(osmwalk.walk(p["N"], p["Q"]))   # 골목에서 나와 꺾으면 그 골목은 건너지 않는다
+    assert w.crossings == ()
+
+
+def _building_graph(tmp_path, monkeypatch, doors=(), front=12, others=()):
+    """건물(동서 60 m × 남북 40 m, 남서 모서리 (0, 0)). 뒤(북쪽 5 m)에 길 B1─B2, 앞(남쪽 12 m)에 길 F1─F2,
+    두 길은 서쪽 끝(x -100)에서만 이어진다. doors: 입구 (북쪽 m, 동쪽 m)."""
+    import build_walk_graph as b
+    pts = {"B1": (45, -100), "B2": (45, 160), "F1": (-front, -100), "F2": (-front, 160)}
+    names = list(pts)
+    ll = lambda y, x: (37.5 + y * M, 127.0 + x * M / 0.7934)  # noqa: E731
+    lat = [round(ll(*v)[0] * 1e6) for v in pts.values()]
+    lng = [round(ll(*v)[1] * 1e6) for v in pts.values()]
+    ix = names.index
+    edges = [(ix("B1"), ix("B2"), 260.0, 11, 0, 0), (ix("F1"), ix("F2"), 260.0, 11, 0, 0), (ix("B1"), ix("F1"), 57.0, 11, 0, 0)]
+    house = [ll(0, 0), ll(0, 60), ll(40, 60), ll(40, 0)]
+    path = tmp_path / "bld.npz"
+    b.save(str(path), lat, lng, edges, {}, "t", False, [],
+           [(house, [ll(*d) for d in doors])] + [([ll(*p) for p in o], []) for o in others])
+    monkeypatch.setenv("WALK_GRAPH", str(path))
+    monkeypatch.setattr(osmwalk, "_g", None)
+    monkeypatch.setattr(osmwalk, "_failed_at", None)
+    return ll
+
+
+def test_inside_a_building_leaves_by_the_side_facing_where_i_go(tmp_path, monkeypatch):
+    ll = _building_graph(tmp_path, monkeypatch)
+    # 건물 안 북쪽(뒤 길까지 15 m, 앞 길까지 42 m)에서 앞 길의 정류장으로: 가장 가까운 뒤 길로 나가면 서쪽으로 빙 돌아 300 m 넘게
+    w = osmwalk.walk(ll(30, 30), ll(-12, 30))
+    assert parse_tmap_route(w).total_m == pytest.approx(30 + 12, abs=2)     # 남쪽 벽까지 30 m + 앞 길까지 12 m
+    coords = [c for f in w["features"] for c in f["geometry"]["coordinates"]]
+    assert any(abs(c[1] - ll(0, 0)[0]) < 2e-6 for c in coords)              # 남쪽 벽(입구)을 지난다
+    # 뒤 길에 있는 곳으로 가면 뒤로 나간다
+    assert parse_tmap_route(osmwalk.walk(ll(30, 30), ll(45, 30))).total_m == pytest.approx(10 + 5, abs=2)
+    # 건물 밖에서는 그대로 가장 가까운 길
+    assert parse_tmap_route(osmwalk.walk(ll(50, 30), ll(45, 80))).total_m == pytest.approx(5 + 50, abs=2)
+
+
+def test_inside_a_building_a_farther_front_road_still_counts(tmp_path, monkeypatch):
+    # 앞 길이 남쪽 벽에서 30 m (예전 20 m 한도 밖)여도 그쪽으로 나간다
+    ll = _building_graph(tmp_path, monkeypatch, front=30)
+    assert parse_tmap_route(osmwalk.walk(ll(30, 30), ll(-30, 30))).total_m == pytest.approx(30 + 30, abs=2)
+
+
+def test_inside_a_building_does_not_exit_through_the_next_building(tmp_path, monkeypatch):
+    # 남쪽 벽과 앞 길 사이(남쪽 2~28 m)를 다른 건물이 막으면 남쪽으로는 못 나간다
+    ll = _building_graph(tmp_path, monkeypatch, front=30, others=[[(-2, -10), (-2, 70), (-28, 70), (-28, -10)]])
+    assert parse_tmap_route(osmwalk.walk(ll(30, 30), ll(-30, 30))).total_m > 200
+
+
+def test_a_mapped_entrance_is_the_only_way_out(tmp_path, monkeypatch):
+    # 입구 표시가 북쪽 벽에만 있으면 앞 길의 정류장으로 가도 북쪽 입구로 나간다
+    ll = _building_graph(tmp_path, monkeypatch, doors=[(40, 30)])
+    assert parse_tmap_route(osmwalk.walk(ll(30, 30), ll(-12, 30))).total_m > 300
+
+
+def _alley_cross(tmp_path, monkeypatch, flags=None):
+    """보행로 P─X─R(동서, 급 0)이 골목 Y1─X─Y2(남북, 급 1)를 X에서 가로지른다. 양쪽 보도를 만든 도로망으로 저장."""
+    import build_walk_graph as b
+    pts = {"P": (0, -50), "X": (0, 0), "R": (0, 50), "Y1": (50, 0), "Y2": (-50, 0)}
+    names = list(pts)
+    lat = [round((37.5 + y * M) * 1e6) for y, _ in pts.values()]
+    lng = [round((127.0 + x * M / 0.7934) * 1e6) for _, x in pts.values()]
+    ix = names.index
+    edges = [(ix("P"), ix("X"), 50.0, 11, 0, 0), (ix("X"), ix("R"), 50.0, 11, 0, 0),
+             (ix("Y1"), ix("X"), 50.0, 11, 1, 0), (ix("X"), ix("Y2"), 50.0, 11, 1, 0)]
+    fl = {ix(k): v for k, v in (flags or {}).items()}
+    lat2, lng2, edges2, fl2 = b.add_sides(lat, lng, edges, fl, None, [])
+    path = tmp_path / "alley.npz"
+    b.save(str(path), lat2, lng2, edges2, fl2, "t", True, [])
+    monkeypatch.setenv("WALK_GRAPH", str(path))
+    monkeypatch.setattr(osmwalk, "_g", None)
+    monkeypatch.setattr(osmwalk, "_failed_at", None)
+    return {n: ((37.5 + y * M), (127.0 + x * M / 0.7934)) for n, (y, x) in pts.items()}
+
+
+def test_crossing_an_alley_counts_only_with_a_crosswalk_there(tmp_path, monkeypatch):
+    # 근거가 없으면 골목을 가로질러도 횡단보도로 세지 않는다
+    p = _alley_cross(tmp_path, monkeypatch)
+    plain = parse_tmap_route(osmwalk.walk(p["P"], p["R"]))
+    assert plain.crossings == () and plain.total_m == pytest.approx(100, abs=1)
+    # 횡단보도 자료가 골목 가지 옆(X 북쪽 6 m, 동쪽 3 m)에 있으면 센다: 길이는 자료의 길이, 거리 합은 그대로
+    zebra = SimpleNamespace(lat=37.5 + 6 * M, lng=127.0 + 3 * M / 0.7934, length_m=6.0)
+    w = parse_tmap_route(osmwalk.walk(p["P"], p["R"], crosswalks=[zebra]))
+    assert len(w.crossings) == 1 and w.crossings[0].length_m == pytest.approx(6)
+    assert w.total_m == pytest.approx(100, abs=1)
+    # 멀리(40 m) 있는 자료는 이 골목의 것이 아니다
+    far = SimpleNamespace(lat=37.5 + 40 * M, lng=127.0 + 30 * M / 0.7934, length_m=6.0)
+    assert parse_tmap_route(osmwalk.walk(p["P"], p["R"], crosswalks=[far])).crossings == ()
+    # 골목으로 꺾어 들어가면 어느 길가로 걷느냐에 달려 세지 않는다
+    assert parse_tmap_route(osmwalk.walk(p["P"], p["Y1"], crosswalks=[zebra])).crossings == ()
+
+
+def test_crossing_an_alley_at_an_osm_crossing_node_counts(tmp_path, monkeypatch):
+    p = _alley_cross(tmp_path, monkeypatch, flags={"X": 1})   # X가 highway=crossing
+    w = parse_tmap_route(osmwalk.walk(p["P"], p["R"]))
+    assert len(w.crossings) == 1 and w.crossings[0].length_m == pytest.approx(osmwalk.NODE_CROSS_W_M)
 
 
 def test_sided_graph_snaps_to_my_side_of_the_road(tmp_path, monkeypatch):

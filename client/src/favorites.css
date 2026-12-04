@@ -266,3 +266,15 @@
   width: 32px;
   height: 32px;
 }
+/* 빈 칸 하나(+): 누르면 목적지 입력창으로 (TripCard.jsx의 FavoriteCards) */
+.fav-add {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}

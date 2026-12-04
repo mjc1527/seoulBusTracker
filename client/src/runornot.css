@@ -534,3 +534,11 @@
 .trip-flash.score { background: #047857; color: #fff; font-weight: 700; }
 /* 완충 박스: 방금 "못 탐"으로 빠진 차 (TripCard.jsx). 직접 판단하라는 알림이라 눈에 띄게 */
 .trip-box { margin: 8px 0 0; padding: 8px 12px; border-radius: 10px; background: #fff7ed; color: #9a3412; border: 1px solid #fdba74; font-size: 14px; line-height: 1.45; }
+.trip-box-tag { display: inline-block; margin: 0 2px; padding: 1px 9px; border-radius: 999px; background: #fed7aa; color: #9a3412; font-weight: 700; }
+
+/* 걸어서 가는 길: 횡단보도 수와 신호 대기 (TripCard.jsx의 WalkGuide, 2026-12-04) */
+.trip-walk-facts {
+  margin: 0 0 4px;
+  font-size: 14px;
+  color: var(--ron-sub);
+}

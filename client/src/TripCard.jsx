@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { Answer, Facts, LOOK } from "./RunOrNot.jsx";
 import { placeIcon } from "./placeIcon.js";
 import {
@@ -20,6 +20,7 @@ import { alightSay, arrivingSay, BUZZ, buzzFor, missedSay, paceSay, startSay } f
 import { closeJudge, judgeStats, openJudge, updateJudge } from "./judge.js";
 import { paceMeter } from "./mypace.js";
 import { report } from "./report.js";
+import { crossingWatch } from "./crossingWatch.js";
 import {
   ALIGHT_NOTICE_M,
   BOARDED_M,
@@ -93,6 +94,7 @@ const FLASH_MS = 5000; // "경로가 바뀌었어요"를 띄워 두는 시간
 
 export default function TripCard({ onPosition, onTripChange }) {
   const [word, setWord] = useState("");
+  const searchRef = useRef(null); // 목적지 입력창. 즐겨찾기 빈 칸(+)을 누르면 여기로 간다
   const [places, setPlaces] = useState(null); // 찾은 장소들. 아직 안 찾았으면 null
   const [dest, setDest] = useState(null); // 고른 목적지 { name, lat, lng }
   const [plan, setPlan] = useState(null); // { candidates, plannedAt(ms) }
@@ -100,6 +102,8 @@ export default function TripCard({ onPosition, onTripChange }) {
   const [guide, setGuide] = useState(null); // 지금 안내하는 경로 (후보 또는 프런티어의 버스 하나. 모양은 같다)
   const [front, setFront] = useState(null); // { stop, options, at(ms) } 1등 경로의 정류소의 프런티어. 없으면 null
   const [ride, setRide] = useState(null); // 안내 중 { legIndex, answer, position, exitSec, askedAt, done }
+  // 걸어서만 가는 길을 안내 중인가 (2026-12-04). 길은 plan.walk (서버 trip_api._walk_only: 실제 걷는 길 + 횡단보도 신호 대기)
+  const [walking, setWalking] = useState(false);
   const [busy, setBusyState] = useState(null); // 하는 중인 일의 이름. "찾는 중…" 등
   const [error, setError] = useState(null);
   const [note, setNote] = useState(null); // 건물 나오는 시간 저장 같은 안내
@@ -288,6 +292,7 @@ export default function TripCard({ onPosition, onTripChange }) {
 
   // 지도에 버스를 띄울 노선 (호출을 아끼려고 꼭 필요한 것만): 지금 타라고 한 노선, 갈아탈 다음 노선, 다음 버스의 노선
   const mapRouteIds = (() => {
+    if (walking) return []; // 걸어서 갈 때는 버스를 띄우지 않는다 (탈 버스가 없다. 호출도 아낀다)
     if (!ride || ride.done || !guide) return null;
     if (riding) return []; // 탄 뒤에는 버스를 띄우지 않는다 (호출을 아낀다). 갈아탈 때 다시 띄운다
     const ids = [guide.legs[ride.legIndex]?.routeId, guide.legs[ride.legIndex + 1]?.routeId];
@@ -322,6 +327,7 @@ export default function TripCard({ onPosition, onTripChange }) {
   //   첫 정류소까지(첫 구간을 타기 전), 갈아타러 걷는 길(지금 구간부터), 마지막 정류소 → 목적지.
   //   첫 길은 달릴지 말지 답(서버 build_answer)의 crossings, 나머지는 경로 계산(trip.plan)이 미리 구해 둔 것이다.
   const walkMarks = (() => {
+    if (walking && plan?.walk) return plan.walk.crossings ?? [];
     if (!ride || ride.done || !guide) return [];
     const out = [];
     if (ride.legIndex === 0) out.push(...(ride.answer?.crossings ?? guide.first?.crossings ?? []));
@@ -337,6 +343,7 @@ export default function TripCard({ onPosition, onTripChange }) {
   // 걸어갈 길의 선들 (지도의 회색 선). 횡단보도 표시와 같은 구간들: 첫 정류소까지, 갈아타러 걷는 길, 마지막 → 목적지.
   // 첫 길은 달릴지 말지 답의 walkPath(지금 위치에서 다시 구한 것), 나머지는 경로 계산이 미리 구해 둔 것이다.
   const walkLines = (() => {
+    if (walking && plan?.walk) return (plan.walk.path?.length ?? 0) >= 2 ? [plan.walk.path] : [];
     if (!ride || ride.done || !guide) return [];
     const out = [];
     if (ride.legIndex === 0) out.push(ride.answer?.walkPath ?? guide.first?.walkPath);
@@ -405,12 +412,17 @@ export default function TripCard({ onPosition, onTripChange }) {
   const frontRef = useRef(front);
   frontRef.current = front;
   const active = ride != null && !ride.done;
+  // 걸으며 건넌 횡단보도의 출발·건넘 순간을 저절로 잡아 보낸다 (crossingWatch.js, 3단계). 화면에는 아무것도 띄우지 않는다
+  const walkMarksRef = useRef([]);
+  walkMarksRef.current = walkMarks;
   useEffect(() => {
     if (!active) return;
+    const crossed = crossingWatch(() => walkMarksRef.current, () => rideRef.current?.answer?.ticket ?? null);
     return watchPosition((p) => {
       lastPosRef.current = p;
       onPosition?.(p);
       approach(p);
+      crossed(p);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active]);
@@ -613,10 +625,12 @@ export default function TripCard({ onPosition, onTripChange }) {
       const exitSec = exitFor(position);
       const data = await planTrip(position, target, exitSec);
       if (stale(s)) return;
-      setPlan({ candidates: data.candidates, plannedAt: Date.now() });
-      if (data.walkSec != null) {
-        // 목적지가 가깝다. 버스를 찾지 않는다. 누른 직후라 화면을 보고 있으니 소리로는 말하지 않는다 (voice.js)
-        setNote(`목적지가 가까워요. 걸어서 약 ${minutes(data.walkSec)} 걸려요.`);
+      setPlan({ candidates: data.candidates, walk: data.walk ?? null, plannedAt: Date.now() });
+      // 걸어서 가는 게 가장 빠른 버스·지하철보다 늦지 않으면(또는 목적지가 가까워 버스를 찾지 않았으면) 걷는 길을 안내한다.
+      // 걷는 시간에는 실제 걷는 길과 횡단보도 신호 대기가 들어 있다. 버스는 "다른 경로"에 남는다
+      const bestBus = data.candidates.find((c) => c.totalSec != null);
+      if (data.walk && (!bestBus || data.walk.totalSec <= bestBus.totalSec)) {
+        setWalking(true);
         return;
       }
       if (data.candidates.length === 0) {
@@ -662,6 +676,7 @@ export default function TripCard({ onPosition, onTripChange }) {
     clearBox();
     endMeter();
     setRide(null);
+    setWalking(false);
     setGuide(null);
     setFront(null);
     setChosen(null);
@@ -914,6 +929,13 @@ export default function TripCard({ onPosition, onTripChange }) {
   }
 
   // "다른 경로"에서 하나를 누르면 그 경로로 바꿔 안내한다. 프런티어는 쓰지 않는다.
+  // "다른 경로"에서 걸어서를 골랐다. 버스 안내를 끝내고 걷는 길을 보여 준다
+  function startWalk() {
+    if (busy || !plan?.walk) return;
+    endRide();
+    setWalking(true);
+  }
+
   async function switchTo(i) {
     if (busy) return;
     prepareToTell();
@@ -1114,6 +1136,14 @@ export default function TripCard({ onPosition, onTripChange }) {
   const routeKey = (c) => c.legs.map((l) => l.routeName).join(">");
   const others = sameWay(candidates.map((c, i) => ({ c, i })).filter(({ c }) => !guide || routeKey(c) !== routeKey(guide)));
   const backups = front && ride?.legIndex === 0 && !riding ? front.options.slice(1, 3) : []; // 탄 뒤에는 보이지 않는다
+  // 다른 경로 사이에 걸어서를 도착 순서대로 끼운다 (버스로 안내 중일 때만. 걸어서 안내 중이면 위에 있다)
+  const walkAt = ride && plan?.walk
+    ? (() => {
+        const k = others.findIndex(({ c }) => c.totalSec == null || c.totalSec > plan.walk.totalSec);
+        return k < 0 ? others.length : k;
+      })()
+    : -1;
+  const otherCount = others.length + (walkAt >= 0 ? 1 : 0);
   return (
     <section
       className={`ron trip${mini && ride ? " mini" : ""}${dest ? "" : " searching"}${!dest && places ? " has-results" : ""}${dragY ? " dragging" : ""}`}
@@ -1157,6 +1187,7 @@ export default function TripCard({ onPosition, onTripChange }) {
           }}
         >
           <input
+            ref={searchRef}
             type="search"
             enterKeyHint="search"
             className="trip-input"
@@ -1205,6 +1236,7 @@ export default function TripCard({ onPosition, onTripChange }) {
           onEdit={() => setEditFavs(!editFavs)}
           onRemove={(i) => changeFavs(removeFavorite(favs, i))}
           onLock={toggleLock}
+          onAdd={() => searchRef.current?.focus()}
         />
       )}
 
@@ -1276,7 +1308,9 @@ export default function TripCard({ onPosition, onTripChange }) {
       {ride && boxed && (
         // 완충 박스: 방금 "못 탐"으로 빠진 차. 정말 놓쳤는지는 곧 다시 본다. 그 사이 쫓아갈지는 사용자가 정한다
         <p className="trip-box" role="status">
-          <b>⚠️ {boxName(boxed.head)} 아슬아슬해요</b>
+          <b>
+            ⚠️ <BoxTag box={boxed} /> 아슬아슬해요
+          </b>
         </p>
       )}
       {busy && <p className="ron-note">{busy}</p>}
@@ -1286,11 +1320,15 @@ export default function TripCard({ onPosition, onTripChange }) {
       {/* 안내 중: 추천 경로, 구간 목록, 지금 구간의 답, 놓치면 탈 버스 */}
       {ride && guide && (
         <>
+          {/* 다른 경로 줄과 같은 꼴: 추천 · 도착 시각(왼쪽) · 걸리는 시간(오른쪽 끝) (2026-12-04) */}
           <p className="trip-pick">
-            <span className="ron-route">추천</span>{" "}
-            {guide.totalSec != null
-              ? `${clockAfter(plannedAt, guide.totalSec)} 도착`
-              : `서울시 예상 ${guide.apiMinutes}분`}
+            <span className="ron-route">추천</span>
+            <span className="oth-time">{guide.totalSec != null ? clockAfter(plannedAt, guide.totalSec) : "—"}</span>
+            <span className="oth-dur">
+              {guide.totalSec != null
+                ? `${minutes(Math.max(0, (plannedAt + guide.totalSec * 1000 - Date.now()) / 1000))} 예상`
+                : `약 ${guide.apiMinutes}분 예상`}
+            </span>
           </p>
           <TimeBar c={guide} />
           <ol className="trip-legs">
@@ -1351,8 +1389,11 @@ export default function TripCard({ onPosition, onTripChange }) {
         </>
       )}
 
+      {/* 걸어서 가는 길 (2026-12-04): 추천 줄 · 걷는 길 한 줄 · 횡단보도와 신호 대기. 길과 횡단보도 신호는 지도에 */}
+      {walking && plan?.walk && <WalkGuide walk={plan.walk} at={plan.plannedAt} dest={dest} />}
+
       {/* 안내를 시작하지 못했을 때(위치를 못 받았거나 서버 오류): 후보를 눌러 다시 시작할 수 있다 */}
-      {plan && !ride && !busy && candidates.length > 0 && (
+      {plan && !ride && !walking && !busy && candidates.length > 0 && (
         <ul className="trip-list" aria-label="경로 후보">
           {candidates.map((c, i) => (
             <li key={i}>
@@ -1373,18 +1414,30 @@ export default function TripCard({ onPosition, onTripChange }) {
       {/* 다른 경로: 지금 안내하는 경로와 노선이 같은 것은 뺀다(같은 경로가 두 번 보이지 않게).
           걸으세요/뛰세요와 도착 시각은 처음 찾을 때의 값이라 시간이 지나면 맞지 않는다. 그래서 노선·타는 곳·걸리는 시간만 보여 주고,
           누르면 그때 다시 계산해서 안내한다. */}
-      {ride && others.length > 0 && (
+      {(ride || walking) && otherCount > 0 && (
         <div className="trip-others">
           <button type="button" className="trip-link" onClick={() => setShowOthers(!showOthers)} aria-expanded={showOthers}>
-            {showOthers ? "다른 경로 접기" : `다른 경로 ${others.length}개`}
+            {showOthers ? "다른 경로 접기" : `다른 경로 ${otherCount}개`}
           </button>
           {showOthers && (
             <ul className="trip-list" aria-label="다른 경로">
-              {others.map(({ c, i, names }) => (
-                <li key={i}>
-                  <OtherRoute c={c} names={names} at={plan.plannedAt} onPick={() => switchTo(i)} />
-                </li>
+              {others.map(({ c, i, names }, k) => (
+                <Fragment key={i}>
+                  {k === walkAt && (
+                    <li>
+                      <WalkRoute walk={plan.walk} at={plan.plannedAt} onPick={startWalk} />
+                    </li>
+                  )}
+                  <li>
+                    <OtherRoute c={c} names={names} at={plan.plannedAt} onPick={() => switchTo(i)} />
+                  </li>
+                </Fragment>
               ))}
+              {walkAt === others.length && (
+                <li>
+                  <WalkRoute walk={plan.walk} at={plan.plannedAt} onPick={startWalk} />
+                </li>
+              )}
             </ul>
           )}
         </div>
@@ -1410,9 +1463,10 @@ const BUILDING_FOLLOW_M = 5; // 건물 안에서 위치가 이만큼 바뀌면 �
 // 편집을 누르면 칸마다 ✕가 나온다. 아래 줄은 잠금화면 알림 켜기·끄기 (안드로이드 크롬에서만 보인다).
 const FAV_TONES = ["indigo", "emerald", "amber", "rose", "sky"];
 
-function FavoriteCards({ favs, editing, busy, lockOn, onGo, onEdit, onRemove, onLock }) {
+function FavoriteCards({ favs, editing, busy, lockOn, onGo, onEdit, onRemove, onLock, onAdd }) {
   const score = judgeStats().right;
-  const slots = Array.from({ length: MAX_FAVORITES }, (_, i) => favs[i] ?? null);
+  // 채운 칸 뒤에 빈 칸은 하나만 둔다(다 차면 없다). 빈 칸을 누르면 목적지 입력창으로 간다 (2026-12-04 사용자 요청: 빈 별 다섯 개 대신)
+  const slots = favs.length < MAX_FAVORITES ? [...favs, null] : favs;
   // 한 줄: 즐겨찾기 아이콘 세 칸, 오른쪽 끝에 편집(연필)과 잠금화면 알림(종) 작은 아이콘. 제목 글자는 두지 않는다 (빈 칸의 ☆가 알려 준다)
   return (
     <div className="fav fav-row">
@@ -1440,11 +1494,13 @@ function FavoriteCards({ favs, editing, busy, lockOn, onGo, onEdit, onRemove, on
               )}
             </li>
           ) : (
-            // 빈 칸은 별 하나만. 목적지를 고른 뒤 도착 줄의 ☆를 누르면 여기에 들어온다
-            <li key={`empty${i}`} className="fav-card empty" title="목적지에서 ☆를 누르면 여기에 들어와요">
-              <span className="fav-plus" aria-hidden="true">
-                ☆
-              </span>
+            // 빈 칸 하나: 누르면 목적지 입력창으로. 목적지를 고른 뒤 도착 줄의 ☆를 누르면 여기에 들어온다
+            <li key={`empty${i}`} className="fav-card empty">
+              <button type="button" className="fav-add" onClick={onAdd} aria-label="즐겨찾기 넣을 목적지 찾기">
+                <span className="fav-plus" aria-hidden="true">
+                  +
+                </span>
+              </button>
             </li>
           )
         )}
@@ -1582,6 +1638,60 @@ function unsureNote(c) {
   return `탈 ${legs.map((l) => `${l.routeName}번`).join("·")} 버스가 아직 차고지에 있어요. 제시간에 올지 몰라요`;
 }
 
+// 걷는 거리 "650m" / "1.2km"
+function meters(m) {
+  return m < 1000 ? `${Math.round(m / 10) * 10}m` : `${(m / 1000).toFixed(1)}km`;
+}
+
+// 걷는 시간이 지나가는 것을 보이게, 걸어서 안내 중에는 15초마다 다시 그린다
+function useTick(ms) {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => setTick((n) => n + 1), ms);
+    return () => clearInterval(timer);
+  }, [ms]);
+}
+
+// 걸어서 가는 길 안내. 추천 줄은 버스 안내와 같은 꼴(추천 · 도착 시각 · 걸리는 시간)이다.
+// 걸리는 시간에는 실제 걷는 길(TMAP)과 횡단보도 신호 대기가 들어 있다. 신호 대기만 따로 한 줄로 알린다
+function WalkGuide({ walk, at, dest }) {
+  useTick(15_000);
+  const left = Math.max(0, (at + walk.totalSec * 1000 - Date.now()) / 1000);
+  const waitMin = Math.round(walk.waitSec / 60);
+  return (
+    <>
+      <p className="trip-pick">
+        <span className="ron-route">추천</span>
+        <span className="oth-time">{clockAfter(at, walk.totalSec)}</span>
+        <span className="oth-dur">{minutes(left)} 예상</span>
+      </p>
+      <ol className="trip-legs">
+        <li className="now">
+          🚶 <b>걸어서</b> {dest?.name ?? "목적지"}까지 {meters(walk.walkM)}
+        </li>
+      </ol>
+      <p className="trip-walk-facts">
+        {walk.crosswalkCount > 0
+          ? `횡단보도 ${walk.crosswalkCount}곳${waitMin > 0 ? ` · 신호 대기 약 ${waitMin}분 포함` : " · 신호 대기 거의 없음"}`
+          : "건너는 횡단보도 없음"}
+      </p>
+      {walk.source === "straight" && <p className="ron-warn">걷는 길을 받지 못해 곧은 거리로 어림했어요.</p>}
+    </>
+  );
+}
+
+// 다른 경로 사이의 걸어서 한 줄: "17:40  🚶 걸어서 1.2km  25분". 누르면 걷는 길로 안내한다
+function WalkRoute({ walk, at, onPick }) {
+  const left = Math.max(0, (at + walk.totalSec * 1000 - Date.now()) / 1000);
+  return (
+    <button type="button" className="trip-row trip-other" onClick={onPick}>
+      <span className="oth-time">{clockAfter(at, walk.totalSec)}</span>
+      <span className="oth-legs">🚶 걸어서 {meters(walk.walkM)}</span>
+      <span className="oth-dur">{minutes(left)}</span>
+    </button>
+  );
+}
+
 function OtherRoute({ c, names, at, onPick }) {
   const known = c.totalSec != null;
   const left = known ? Math.max(0, (at + c.totalSec * 1000 - Date.now()) / 1000) : null;
@@ -1709,6 +1819,16 @@ const ARRIVING_SEC = 60;
 // 완충 박스 (TripCard의 updateFront)
 function boxLeftSec(b) {
   return b.etaSec - (Date.now() - b.seenAt) / 1000;
+}
+// "아슬아슬해요" 앞의 바탕색 딱지 [4분 뒤 506번]. 그 차가 정류소에 닿을 때까지 남은 시간을 10초마다 다시 센다 (2026-12-04 사용자 요청)
+function BoxTag({ box }) {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => setTick((n) => n + 1), 10_000);
+    return () => clearInterval(timer);
+  }, []);
+  const name = boxName(box.head);
+  return <span className="trip-box-tag">{box.etaSec == null ? name : `${when(boxLeftSec(box))} ${name}`}</span>;
 }
 function boxName(head) {
   const leg = head?.legs?.[0];

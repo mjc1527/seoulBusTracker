@@ -302,7 +302,7 @@ def test_trip_with_no_route_returns_no_candidates(client, monkeypatch):
 
     monkeypatch.setattr(trip_api, "_seoul", fake_seoul)
     got = client.post("/api/trip", json={"lat": 37.4960, "lng": 126.9537, "destLat": 37.5553, "destLng": 126.9729})
-    assert got.status_code == 200 and got.json() == {"candidates": []}
+    assert got.status_code == 200 and got.json() == {"candidates": [], "walk": None}   # 멀어서 걷는 길도 없다
 
 
 def test_plan_does_not_guess_when_the_transfer_route_has_no_buses():
@@ -812,3 +812,52 @@ def test_best_alight_picks_the_station_nearest_in_time_on_the_same_direction():
     bus = Candidate((Leg("100100117", "752", "1", "a", 37.5, 127.0, "2", "b", 37.5, 127.01),), 20, 0)
     assert best_alight(bus, ctx, near_da) == bus
     assert best_alight(same, None, near_da) == same
+
+
+# ---------------------------------------------------------------- 걸어서만 가는 길 (2026-12-04)
+def test_trip_to_a_near_place_gives_the_walking_route_with_its_crossings(client, monkeypatch):
+    import runornot_api as ron
+    from test_walkroute import ROUTE
+
+    async def tmap_walk(client, start, end):
+        return ROUTE
+    monkeypatch.setattr(ron, "fetch_walk", tmap_walk)
+    got = client.post("/api/trip", json={"lat": 37.49620, "lng": 126.95750, "destLat": 37.49519, "destLng": 126.95710}).json()
+    walk = got["walk"]
+    assert got["candidates"] == [] and walk["source"] == "tmap"
+    assert walk["walkM"] == 190 and walk["crosswalkCount"] == 1
+    assert len(walk["path"]) >= 2 and walk["path"][0] == [37.4962, 126.9575]
+    assert walk["totalSec"] >= walk["waitSec"] >= 0 and got["walkSec"] == walk["totalSec"]
+
+
+def test_trip_to_a_near_place_without_a_walking_route_guesses_from_the_distance(client):
+    got = client.post("/api/trip", json={"lat": 37.4963, "lng": 126.9575, "destLat": 37.4965, "destLng": 126.9577}).json()
+    assert got["walk"]["source"] == "straight" and got["walk"]["path"] == [] and got["walk"]["waitSec"] == 0
+
+
+def test_trip_in_walking_range_gives_both_routes_and_the_walk(client):
+    # 곧은 거리 약 1.1 km: 버스 후보도 찾고 걸어서 가는 길도 준다 (화면이 견준다)
+    got = client.post("/api/trip", json={"lat": 37.4960, "lng": 126.9537, "destLat": 37.5059, "destLng": 126.9537}).json()
+    assert len(got["candidates"]) == 1 and got["walk"] is not None and got["walk"]["totalSec"] > 0
+    assert "walkSec" not in got
+
+
+def test_trip_far_away_does_not_ask_for_a_walk(client, monkeypatch):
+    import runornot_api as ron
+
+    async def no_walk(client, start, end):
+        assert end != (37.5553, 126.9729), "멀면 목적지까지 걷는 길을 받지 않는다"
+        return None
+    monkeypatch.setattr(ron, "fetch_walk", no_walk)
+    got = client.post("/api/trip", json={"lat": 37.4960, "lng": 126.9537, "destLat": 37.5553, "destLng": 126.9729}).json()
+    assert got["walk"] is None
+
+
+def test_trip_still_gives_the_walk_when_route_search_is_down(client, monkeypatch):
+    import trip_api
+
+    async def down(*a, **k):
+        return None
+    monkeypatch.setattr(trip_api, "_seoul", down)
+    got = client.post("/api/trip", json={"lat": 37.4960, "lng": 126.9537, "destLat": 37.5059, "destLng": 126.9537})
+    assert got.status_code == 200 and got.json()["candidates"] == [] and got.json()["walk"] is not None
