@@ -802,7 +802,7 @@ def light_now(row: dict, got: float, center: tuple[float, float], ends: tuple, n
 
 
 @router.get("/api/signal-learned")
-async def signal_learned(key: str = Query(pattern=r"^[0-9A-Za-z-]{1,40}$")) -> dict:
+async def signal_learned(key: str = Query(pattern=r"^[0-9A-Za-z가-힣@.,-]{1,60}$")) -> dict:   # "관리번호@위도,경도"도
     """지도에서 누른, 직접 재서 배운 신호등(실시간이 없는 곳)의 지금 신호 (signal_taps, 2026-12-04).
 
     받는 것   key(배운 신호등 번호). 지도의 횡단보도 표시(walkroute.crossing_mark)의 learnedKey다

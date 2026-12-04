@@ -32,6 +32,13 @@ class CrosswalkInfo(NamedTuple):
     pole_ends: bool = False    # "보행등 없음"인데 횡단보도 면 양 끝에 보행등이 있나 (build_crosswalks.mark_pole_ends, 2026-12-04)
 
 
+def place_key(crosswalk_id: str, lat: float, lng: float) -> str:
+    """횡단보도 하나를 가리키는 이름: "관리번호@위도,경도"(소수 넷째 자리, 약 10 m). 관리번호만으로는 안 된다 —
+    전국 자료에서 같은 번호가 200 m 넘게 떨어진 여러 곳에 있다(신호등 번호 1,796개, 2026-12-04 디버깅 세션).
+    걸으며 잡은 기록(crossing_log)과 길 답의 cwKey가 이 이름을 쓴다."""
+    return f"{str(crosswalk_id).strip()}@{lat:.4f},{lng:.4f}"
+
+
 def _number(text) -> float | None:
     """글자를 수로 바꾼다. 비어 있거나 수가 아니면 None."""
     try:

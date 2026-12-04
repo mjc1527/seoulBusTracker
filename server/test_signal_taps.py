@@ -93,3 +93,8 @@ def test_endpoint_answers_learned_signals_without_calling(client, tmp_path, monk
     assert got == {"live": True, "green": False, "remainSec": CYCLE - 30, "pattern": None, "source": "learned"}
     assert client.get("/api/signal-learned", params={"key": "06-9"}).status_code == 404
     assert client.get("/api/signal-learned", params={"key": "a b"}).status_code == 422
+
+
+def test_endpoint_accepts_place_named_keys(client):  # noqa: F811
+    """걸으며 배운 신호의 이름은 "관리번호@위도,경도"다: 주소가 그 모양을 받는다 (모르는 이름이면 404)."""
+    assert client.get("/api/signal-learned", params={"key": "1161@37.3960,126.7220"}).status_code == 404

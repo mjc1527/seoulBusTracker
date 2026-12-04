@@ -79,17 +79,25 @@ def _sign_key() -> bytes | None:
     return hashlib.sha256(b"run-or-not ticket\0" + store[1].encode()).digest() if store else None
 
 
-def sign_crossing(key: str, now: float | None = None) -> str | None:
+def sign_crossing(key: str, now: float | None = None, length_m: float | None = 0) -> str | None:
     """길 답에 실어 보내는 횡단보도 번호의 서명 "<만든 시각>.<서명>". 걸으며 잡은 기록(crossing_log)은 이 서명이 맞는
     번호만 받는다 — 서버가 실제로 길 안내에 넣어 준 횡단보도만. 저장소가 없으면 None."""
     sk = _sign_key()
     if sk is None or not key:
         return None
     made = int(time.time() if now is None else now)
-    return f"{made}.{hmac.new(sk, f'cw|{key}|{made}'.encode(), hashlib.sha256).hexdigest()[:20]}"
+    # 길 안내가 잰 횡단보도 길이(m, 반올림)도 같이 서명한다: 자료에 길이가 없는 곳은 이 값이 초록 길이를 정한다 (5차 검토 R2)
+    return f"{made}.{hmac.new(sk, f'cw|{key}|{_len_text(length_m)}|{made}'.encode(), hashlib.sha256).hexdigest()[:20]}"
 
 
-def read_crossing_sig(key: str, sig: str | None, now: float | None = None) -> float | None:
+def _len_text(length_m) -> str:
+    try:
+        return str(int(round(float(length_m or 0))))
+    except (TypeError, ValueError):
+        return "0"
+
+
+def read_crossing_sig(key: str, sig: str | None, now: float | None = None, length_m: float | None = 0) -> float | None:
     """서명이 맞고 TICKET_SEC 안에 만든 것이면 만든 시각, 아니면 None."""
     sk = _sign_key()
     if sk is None or not sig or "." not in sig:
@@ -99,7 +107,7 @@ def read_crossing_sig(key: str, sig: str | None, now: float | None = None) -> fl
         made = int(made_text)
     except ValueError:
         return None
-    want = hmac.new(sk, f"cw|{key}|{made}".encode(), hashlib.sha256).hexdigest()[:20]
+    want = hmac.new(sk, f"cw|{key}|{_len_text(length_m)}|{made}".encode(), hashlib.sha256).hexdigest()[:20]
     now = time.time() if now is None else now
     if not hmac.compare_digest(want, mac) or not (now - TICKET_SEC <= made <= now + 60):
         return None

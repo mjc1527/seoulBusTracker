@@ -149,7 +149,8 @@ export function crossingWatch(getMarks, getTicket) {
         fetch("/api/crossings", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ticket, events: [{ ...rest, ageSec, sig: mark.cwSig ?? null }] }),
+          // lengthM: 길 안내가 잰 횡단보도 길이. 자료에 길이가 없는 곳(서울 신호등 횡단보도의 84%)의 초록 길이 어림에 쓴다
+          body: JSON.stringify({ ticket, events: [{ ...rest, ageSec, sig: mark.cwSig ?? null, lengthM: mark.lengthM ?? null }] }),
           keepalive: true,
         }).catch(() => {});
       } catch {
