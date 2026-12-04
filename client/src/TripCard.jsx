@@ -287,6 +287,24 @@ export default function TripCard({ onPosition, onTripChange }) {
             busEtaSec: ride.answer.busEtaSec,
           }]
         : [];
+  // 처음 띄울 때·다시 구할 때도 "아슬아슬해요" (2026-12-04 사용자 요청: 전속력 2분 29초인데 놓친 버스가 2분 뒤).
+  // 놓친 버스 가운데 전속력으로 NEAR_MISS_SEC 안쪽 차이로 못 타는 차가 있으면 완충 박스와 같은 꼴로 위에 띄운다.
+  // 완충 박스(boxed)가 있으면 그것이 먼저다. 화면에만 띄우고 말·진동은 하지 않는다
+  const nearMiss = (() => {
+    if (boxed || !ride || ride.done || riding || !missed.length) return null;
+    const sprint = ride.answer?.mySec?.sprint;
+    if (sprint == null) return null;
+    const seenAt = front && ride.legIndex === 0 ? front.at : ride.askedAt;
+    const close = missed
+      .filter((m) => m.busEtaSec != null && m.busEtaSec > 0 && sprint - m.busEtaSec <= NEAR_MISS_SEC)
+      .sort((a, b) => b.busEtaSec - a.busEtaSec)[0]; // 가장 늦게 오는 차가 가장 아슬아슬하다
+    if (!close) return null;
+    // still: 딱지의 "N분 뒤"를 아래 "놓친 버스" 줄과 같은 값으로 둔다 (둘 다 다시 구할 때 바뀐다. 따로 세면 1분씩 어긋났다)
+    const box = { vehId: close.vehId, head: { routeName: close.routeName, legs: [{ mode: close.mode }] },
+                  etaSec: close.busEtaSec, seenAt: seenAt ?? Date.now(), still: true };
+    return box;
+  })();
+  const topBox = boxed ?? nearMiss;
   const missedVehIds = missed.map((m) => m.vehId);
   const missedKey = missedVehIds.join(",");
   const targetRef = useRef(targetVehId); // 탔다고 알아챈 순간, 그때 타라고 한 버스를 탄 버스로 본다
@@ -1468,11 +1486,11 @@ export default function TripCard({ onPosition, onTripChange }) {
           {flash.text}
         </p>
       )}
-      {ride && boxed && (
+      {ride && topBox && (
         // 완충 박스: 방금 "못 탐"으로 빠진 차. 정말 놓쳤는지는 곧 다시 본다. 그 사이 쫓아갈지는 사용자가 정한다
         <p className="trip-box" role="status">
           <b>
-            ⚠️ <BoxTag box={boxed} /> 아슬아슬해요
+            ⚠️ <BoxTag box={topBox} /> 아슬아슬해요
           </b>
         </p>
       )}
@@ -2001,6 +2019,9 @@ function goToLabel(leg) {
   return isSubway(leg) ? `${stopLabel(leg, leg.board.name)}역` : `${stopLabel(leg, leg.board.name)} 정류장`;
 }
 
+// 놓친 버스라도 전속력으로 이 시간(초) 안쪽 차이로 못 타면 "아슬아슬해요"로 위에 띄운다 (nearMiss)
+const NEAR_MISS_SEC = 60;
+
 // 정류장에서 기다릴 때 탈 차가 이 시간(초) 안에 오면 "N64번 곧 와요"라고 알린다
 const ARRIVING_SEC = 60;
 
@@ -2016,7 +2037,8 @@ function BoxTag({ box }) {
     return () => clearInterval(timer);
   }, []);
   const name = boxName(box.head);
-  return <span className="trip-box-tag">{box.etaSec == null ? name : `${when(boxLeftSec(box))} ${name}`}</span>;
+  const left = box.still ? box.etaSec : boxLeftSec(box);
+  return <span className="trip-box-tag">{box.etaSec == null ? name : `${when(left)} ${name}`}</span>;
 }
 function boxName(head) {
   const leg = head?.legs?.[0];
