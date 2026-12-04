@@ -535,3 +535,29 @@ def test_intersection_for_uses_the_crosswalk_data_point_when_the_path_is_drawn_a
     assert intersection_for(osm, [back], [row]) == back                # 자료 줄의 점으로 붙는다
     far_row = row._replace(lat=37.4946, lng=126.9600)                  # 자료 줄도 교차로에서 멀면 붙이지 않는다
     assert intersection_for(osm, [back], [far_row]) is None
+
+
+def _u_turn_walk():
+    """동쪽 인도(y=0)를 x 0→100 m로 걷다가 횡단보도(20 m)로 길을 건너, 서쪽 인도(y=−20 m)를 x 100→40 m로 되돌아오는 길."""
+    import math
+    lat0, lng0 = 37.5, 127.0
+    kx = 111320.0 * math.cos(math.radians(lat0))
+    pt = lambda x, y: [lng0 + x / kx, lat0 + y / 110540.0]
+    feat = lambda i, a, b, kind, d: {"type": "Feature", "geometry": {"type": "LineString", "coordinates": [pt(*a), pt(*b)]},
+                                     "properties": {"index": i, "distance": d, "facilityType": kind}}
+    data = {"type": "FeatureCollection", "features": [
+        feat(1, (0, 0), (100, 0), "11", 100), feat(3, (100, 0), (100, -20), "15", 20), feat(5, (100, -20), (40, -20), "11", 60)]}
+    return data, (lambda x, y: (pt(x, y)[1], pt(x, y)[0]))
+
+
+def test_walk_from_does_not_skip_the_crosswalk_when_gps_drifts_across_the_road():
+    # 2026-12-04 상도로: 건너기 전인데 GPS가 맞은편으로 흔들려 맞은편 인도가 더 가까우면, 가장 가까운 점으로 자르면
+    # 횡단보도가 빠졌다. 처음 가까이 든 구간(건너기 전 인도)에서 자른다
+    from walkroute import walk_from
+    data, at = _u_turn_walk()
+    drift = parse_tmap_route(walk_from(data, at(60, -12)))     # 동쪽 인도에서 12 m, 서쪽 인도에서 8 m
+    assert len(drift.crossings) == 1 and 115 < drift.total_m < 125   # 40 + 20 + 60 m
+    crossed = parse_tmap_route(walk_from(data, at(60, -20)))   # 정말 건너 서쪽 인도에 있다 (동쪽 인도에서 20 m)
+    assert crossed.crossings == () and 15 < crossed.total_m < 25
+    at_curb = parse_tmap_route(walk_from(data, at(100, -3)))   # 횡단보도 앞 연석, 맞은편으로 3 m
+    assert len(at_curb.crossings) == 1

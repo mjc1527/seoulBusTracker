@@ -18,7 +18,7 @@ import math
 from typing import NamedTuple
 
 import runornot
-from crosswalks import CrosswalkInfo, to_crosswalk
+from crosswalks import CrosswalkInfo, place_key, to_crosswalk
 from geometry import distance_m
 from runornot import Crosswalk, Signal
 import signal_taps
@@ -211,7 +211,11 @@ WALK_REUSE_M = 15.0
 
 
 def walk_from(data, start: tuple[float, float], radius_m: float = WALK_REUSE_M):
-    """받아 둔 걷는 길(TMAP 응답)을 start에서 가장 가까운 점부터 남긴 응답. start가 길에서 radius_m보다 멀면 None.
+    """받아 둔 걷는 길(TMAP 응답)을 start에서 가까운 점부터 남긴 응답. start가 길에서 radius_m보다 멀면 None.
+
+    자를 자리는 길 전체에서 가장 가까운 점이 아니라, 길을 따라가며 처음으로 radius_m 안에 든 구간(이어진 선분들)에서
+    가장 가까운 점이다. 좁은 길을 건너는 횡단보도 앞에서는 건넌 뒤의 맞은편 인도도 radius_m 안이라, GPS가 몇 m
+    맞은편으로 흔들리면 횡단보도 뒤부터 남아 횡단보도가 안내에서 빠졌다 (2026-12-04 상도로, 떴다 안 떴다 했다).
 
     TMAP 경로안내는 하루 1,000번이다(2026-12-03 오후 2시 반에 80%를 넘겼다). 안내 중 30초마다 지금 위치에서 다시 받고
     있었는데, 그사이 사람은 그 길을 따라 걸을 뿐이라 같은 길의 남은 부분이면 된다. 길에서 벗어났으면 새로 받는다.
@@ -220,7 +224,10 @@ def walk_from(data, start: tuple[float, float], radius_m: float = WALK_REUSE_M):
     kx = 111320.0 * math.cos(math.radians(start[0]))   # 경도 1도의 m (이 근처에서)
     ky = 110540.0
     best, best_m = None, radius_m
+    run_over = False   # 처음 radius_m 안에 든 구간이 끝났는가. 끝난 뒤의 선분은 보지 않는다
     for i, f in enumerate(lines):
+        if run_over:
+            break
         coords = f["geometry"]["coordinates"]
         for k in range(len(coords) - 1):
             try:
@@ -233,8 +240,15 @@ def walk_from(data, start: tuple[float, float], radius_m: float = WALK_REUSE_M):
             t = 0.0 if dx == dy == 0 else max(0.0, min(1.0, -(ax * dx + ay * dy) / (dx * dx + dy * dy)))
             px, py = ax + t * dx, ay + t * dy
             d = math.hypot(px, py)
-            if d <= best_m:
-                best, best_m = (i, k, [start[1] + px / kx, start[0] + py / ky]), d
+            if d <= radius_m:
+                if d <= best_m:
+                    best, best_m = (i, k, [start[1] + px / kx, start[0] + py / ky]), d
+            elif best is not None:
+                run_over = True
+                break
+        # 횡단보도는 넘겨 보지 않는다: 건너기 전(이나 횡단보도 위)에서 자리를 찾았으면 그 뒤 맞은편 인도는 보지 않는다
+        if best is not None and str((f.get("properties") or {}).get("facilityType")) == FACILITY_CROSSWALK:
+            break
     if best is None:
         return None
     i, k, spot = best
@@ -472,12 +486,12 @@ def _middle(crossing: Crossing) -> tuple[float, float] | None:
     return (first[0] + last[0]) / 2, (first[1] + last[1]) / 2
 
 
-def _crossing_sig(cw_key: str | None) -> str | None:
+def _crossing_sig(cw_key: str | None, length_m=0) -> str | None:
     """cwKey의 서명 (usage_log.sign_crossing). 걸으며 잡은 기록을 보낼 때 같이 보낸다."""
     if not cw_key:
         return None
     from usage_log import sign_crossing
-    return sign_crossing(cw_key)
+    return sign_crossing(cw_key, length_m=length_m)
 
 
 def fresh_signs(marks: list | None) -> list | None:
@@ -485,13 +499,14 @@ def fresh_signs(marks: list | None) -> list | None:
     걷는 구간은 6시간 기억한다(trip_api._walk_segment) — 내보낼 때마다 다시 서명한다 (3차 검토)."""
     if not marks:
         return marks
-    return [{**m, "cwSig": _crossing_sig(m.get("cwKey"))} if isinstance(m, dict) and m.get("cwKey") else m for m in marks]
+    return [{**m, "cwSig": _crossing_sig(m.get("cwKey"), m.get("lengthM"))} if isinstance(m, dict) and m.get("cwKey") else m
+            for m in marks]
 
 
 def crosswalk_key(crossing: Crossing, infos: list[CrosswalkInfo]) -> str | None:
-    """그 횡단보도에 맞는 신호등 자료 줄의 관리번호. 서울시 자료의 "서울" 머리는 뗀다(전국 자료와 같은 번호가 된다)."""
+    """그 횡단보도에 맞는 신호등 자료 줄의 이름 "관리번호@위도,경도" (crosswalks.place_key — 번호만으로는 전국에서 겹친다)."""
     info = match_crossing(crossing, infos, timed_first=False)
-    return None if info is None else info.crosswalk_id.removeprefix("서울")
+    return None if info is None or not info.crosswalk_id else place_key(info.crosswalk_id, info.lat, info.lng)
 
 
 def intersection_for(crossing: Crossing, intersections: list[Intersection], infos: list[CrosswalkInfo] | None = None,
@@ -715,7 +730,7 @@ def crossing_mark(crossing: Crossing, kind: str, made: Crosswalk | None = None, 
         source   signal일 때 그 값을 어디서 얻었나. live(실시간+재 둔 모양), pattern(재 둔 모양),
                  learned(직접 재서 배운 신호, signal_taps), data(횡단보도 자료)
         learnedKey  learned일 때 배운 신호등 번호. 화면이 아이콘을 누르면 이 번호로 지금 신호를 묻는다 (/api/signal-learned)
-        cwKey    신호등 횡단보도 자료의 관리번호("서울" 뺀 것). 화면이 걸으며 잡은 출발·건넘 기록을 이 번호로 보낸다
+        cwKey    신호등 횡단보도 자료 줄의 이름 "관리번호@위도,경도". 화면이 걸으며 잡은 출발·건넘 기록을 이 이름으로 보낸다
                  (crossing_log.py). 신호등 있는 자료 줄이 30 m 안에 없으면 None
         cwSig    cwKey의 서명. 서버가 길 안내에 실제로 넣어 준 횡단보도의 기록만 받으려고 같이 보낸다
         lightAt  live일 때 받은 순간의 신호 {"green", "remainSec"}
@@ -731,7 +746,8 @@ def crossing_mark(crossing: Crossing, kind: str, made: Crosswalk | None = None, 
             "greenSec": None, "redSec": None, "pattern": None, "lightAt": None,
             "itstId": itst.itst_id if itst is not None else None,
             "ends": [[round(p[0], 6), round(p[1], 6)] for p in (crossing.path[0], crossing.path[-1])],
-            "button": button, "learnedKey": learned, "cwKey": cw_key, "cwSig": _crossing_sig(cw_key)}
+            "button": button, "learnedKey": learned, "cwKey": cw_key,
+            "cwSig": _crossing_sig(cw_key, round(crossing.length_m))}   # 길이도 같이 서명 (lengthM과 같은 값)
     if made is not None:
         mark["greenSec"], mark["redSec"] = round(made.green_sec), round(made.red_sec)
         if made.pattern:

@@ -848,16 +848,16 @@ export default function MapView({
     return () => clearInterval(timer); // 새 데이터가 오면 타이머를 새로 건다
   }, [receivedAt]);
 
-  // 가는 길목의 횡단보도·신호등 아이콘과, 처음에 건물 안일 때 내 자리의 건물 아이콘. 누르면 계산에 쓴 값이 나온다.
-  const marksKey =
-    crossings.map((c) => `${c.lat},${c.lng},${c.kind},${c.source}`).join("|") +
-    (building ? `|b${building.lat},${building.lng},${building.exitSec}` : "");
+  // 가는 길목의 횡단보도·신호등 아이콘. 누르면 계산에 쓴 값이 나온다.
+  // 건물 아이콘은 아래에서 따로 그린다. 건물 안에서 GPS가 흔들려 아이콘이 옮겨질 때마다 이 묶음을 다시 만들면
+  // 신호등마다 신호를 새로 물어 요청 제한(분당 30번)에 걸렸다 (2026-12-04 점검)
+  const marksKey = crossings.map((c) => `${c.lat},${c.lng},${c.kind},${c.source}`).join("|");
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
     marksLayerRef.current?.remove();
     marksLayerRef.current = null;
-    if (!crossings.length && !building) return;
+    if (!crossings.length) return;
     const layer = L.layerGroup();
     const stops = [];
     for (const c of crossings) {
@@ -871,16 +871,33 @@ export default function MapView({
       if (c.kind !== "free" && (c.itstId || c.learnedKey)) stops.push(liveSignal(marker, c));
       marker.addTo(layer);
     }
-    if (building) {
-      L.marker([building.lat, building.lng], { icon: MARK_ICONS.building, zIndexOffset: 400 })
-        .bindPopup(buildingText(building))
-        .addTo(layer);
-    }
     layer.addTo(map);
     marksLayerRef.current = layer;
     return () => stops.forEach((stop) => stop()); // 다음 길이 오거나 지도가 닫히면 신호 받기를 멈춘다
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [marksKey]);
+
+  // 처음에 건물 안일 때 내 자리의 건물 아이콘. 옮겨지면 자리와 글만 바꾼다
+  const buildingRef = useRef(null);
+  const buildingKey = building ? `${building.lat},${building.lng},${building.exitSec}` : "";
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    if (!building) {
+      buildingRef.current?.remove();
+      buildingRef.current = null;
+      return;
+    }
+    if (!buildingRef.current) {
+      buildingRef.current = L.marker([building.lat, building.lng], { icon: MARK_ICONS.building, zIndexOffset: 400 })
+        .bindPopup(buildingText(building))
+        .addTo(map);
+    } else {
+      buildingRef.current.setLatLng([building.lat, building.lng]).setPopupContent(buildingText(building));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [buildingKey]);
+  useEffect(() => () => buildingRef.current?.remove(), []);
 
   // 걸어갈 길의 회색 선들 (첫 정류소까지, 갈아타러 걷는 길, 마지막 → 목적지). 횡단보도 아이콘 아래에 깔린다.
   const linesKey = walkLines.map((p) => `${p.length}:${p[0]}:${p[p.length - 1]}`).join("|");

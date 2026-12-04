@@ -416,7 +416,8 @@ async def _walk_only(start: tuple[float, float], dest: tuple[float, float], now:
     """버스·지하철 없이 걸어서만 가는 길 (2026-12-04). 실제 걷는 길(TMAP, 못 받으면 OSM 도로망)과 그 길의 횡단보도 신호 대기를
     더한 시간이다. 첫 정류소까지 걷는 길과 같은 계산(ground_times)이고, 속도는 이 요청의 내 속도(X-My-Speeds)를 쓴다.
     돌려주는 것: {"totalSec", "walkM", "waitSec", "crosswalkCount", "unknownSignals", "source", "path", "crossings",
-    "exitSec", "insideGuess"}. 길을 전혀 못 받으면 곧은 거리로 어림하고 source가 "straight"다."""
+    "exitSec", "insideGuess", "ticket"}. 길을 전혀 못 받으면 곧은 거리로 어림하고 source가 "straight"다.
+    ticket: 걸으며 건넌 횡단보도 기록(POST /api/crossings)에 붙일 표. 버스 답의 표와 달리 판정이 없어 said는 "walkonly"다."""
     async with httpx.AsyncClient(timeout=ron.TIMEOUT_SEC, follow_redirects=False) as client:
         walk_json = await ron.fetch_walk(client, start, dest)
     # 횡단보도 자료는 길 가운데에서 CROSSWALK_RADIUS_M(1.5 km) 안을 본다. WALK_ONLY_MAX_M(곧은 거리 2 km) 안의 길은 다 들어온다.
@@ -440,6 +441,8 @@ async def _walk_only(start: tuple[float, float], dest: tuple[float, float], now:
         "crossings": g["crossings"],
         "exitSec": g["exitSec"],
         "insideGuess": g["insideGuess"],
+        # 걸어서만 가는 동안에도 횡단보도를 건넌 기록을 모은다 (2026-12-04). 저장소가 없으면 None
+        "ticket": usage_log.make_ticket("walkonly", None, "walk"),
     }
 
 

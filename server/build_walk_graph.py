@@ -26,6 +26,7 @@
 """
 from __future__ import annotations
 
+import heapq
 import math
 import sys
 import time
@@ -537,14 +538,14 @@ def _area_m2(pts) -> float:
     return abs(a) / 2
 
 
-def _areas(src: str) -> tuple[list, dict, list, list]:
+def _areas(src: str) -> tuple[list, dict, list, list, list]:
     """원본을 한 번 더 읽어 면(area)을 모은다 — 닫힌 길과 multipolygon 관계 모두 (osmium 면 조립).
     돌려주는 것: 건물 테두리 [(위도, 경도), ...] 목록 (바깥 고리마다 하나), 건물 번호 → 입구 [(위도, 경도), ...],
     관계로 그려진 광장 [(바깥 고리 [(OSM 점 번호, 위도, 경도), ...], 구멍 [[(위도, 경도), ...], ...]), ...],
-    건물 안뜰(건물 구멍) [[(위도, 경도), ...], ...].
+    건물 안뜰(건물 구멍) [[(위도, 경도), ...], ...], 역 건물(building=train_station) 테두리 [[(위도, 경도), ...], ...].
     광장이 관계로 그려진 곳(서울 169곳, 구멍 600개 — 서울광장·청계광장 같은 큰 광장)은 닫힌 길만 보면 빠진다."""
     ents: dict[int, tuple] = {}
-    out, doors, plazas, yards = [], {}, [], []
+    out, doors, plazas, yards, stations = [], {}, [], [], []
     fp = osmium.FileProcessor(src).with_areas().with_filter(osmium.filter.KeyFilter("building", "entrance", "highway"))
     for obj in fp:
         if obj.is_node():
@@ -568,13 +569,15 @@ def _areas(src: str) -> tuple[list, dict, list, list]:
                     if d:
                         doors[len(out)] = d
                     out.append([(a, b) for _, a, b in pts[:-1]])
+                    if obj.tags.get("building") == "train_station":
+                        stations.append(out[-1])
                     yards += [[(n.lat, n.lon) for n in h][:-1] for h in obj.inner_rings(ring)]
                 else:
                     holes = [[(n.lat, n.lon) for n in h][:-1] for h in obj.inner_rings(ring)]
                     plazas.append((pts, [h for h in holes if len(h) >= 3]))
         except osmium.InvalidLocationError:
             continue
-    return out, doors, plazas, yards
+    return out, doors, plazas, yards, stations
 
 
 def plaza_doors(rings: list, edges: list) -> dict:
@@ -591,6 +594,189 @@ def plaza_doors(rings: list, edges: list) -> dict:
     return out
 
 
+ALMOST_M = 6.0      # 끝이 막힌 보행로 끝점에서 이 안의 다른 길은 OSM에서 잇다 만 것으로 보고 잇는다
+ALMOST_FAR_M = 40.0  # 단, 그 길이 지금 도로망으로 이만큼 안에서 이미 닿는 곳이면 잇지 않는다 (막다른 골목 끝 옆 같은 길)
+
+
+def almost_junctions(lat: list, lng: list, edges: list, skip: set = frozenset(), blocks: "_Blocks | None" = None,
+                     sided: bool = False) -> list:
+    """OSM에서 잇다 만 곳(almost junction): 보행로·계단(급 0)의 끝이 막힌 점이 ALMOST_M 안의 다른 길과 점을 같이
+    쓰지 않는 곳. 구로역 육교·계단 묶음은 옆 보도 몇 m 앞에서 끊겨 도로망과 떨어진 조각이었다 (2026-12-04).
+    가장 가까운 점(없으면 선 위 자리에 새 점을 끼워)과 곧게 잇는다. 사이에 건물·담이 있거나, 그 자리가 지금 도로망으로
+    ALMOST_FAR_M 안에서 이미 닿으면 잇지 않는다. skip: 다리·굴·층이 다른 점 (공중의 끝을 아래 길과 잇지 않는다).
+    sided: 큰길을 양쪽 보도로 나눈 뒤(add_sides 다음)에 부른다 — 계단 끝은 보도에서 2~4 m인데 가운데 선에서는 10 m 넘는다.
+    나누기 전이면 큰길 가운데 선(급 2 넘음)에는 끝점에만 잇는다. 건너는 선(종류 15·16)·다리·굴 선에는 잇지 않는다.
+    lat·lng는 고친다(새 점). 돌려주는 것: 새 선 목록."""
+    from collections import defaultdict
+    adj: dict = defaultdict(list)
+    for e in edges:
+        a, b = e[0], e[1]
+        if a != b:
+            adj[a].append((b, e[2]))
+            adj[b].append((a, e[2]))
+    foot_end = set()
+    for e in edges:
+        if e[4] == 0 and e[3] in (11, 17):
+            foot_end.update((e[0], e[1]))
+    ends = [u for u in foot_end if u not in skip and len({v for v, _ in adj[u]}) == 1]
+    if not ends:
+        return []
+    cell = 0.0002
+    grid_n: dict = defaultdict(list)
+    for u in adj:
+        grid_n[(lat[u] // round(cell * 1e6), lng[u] // round(cell * 1e6))].append(u)
+    grid_e: dict = defaultdict(list)
+    for k, e in enumerate(edges):
+        a, b = e[0], e[1]
+        if a == b or a in skip or b in skip or e[3] in (12, 14, 15, 16):
+            continue
+        y0, y1 = sorted((lat[a], lat[b]))
+        x0, x1 = sorted((lng[a], lng[b]))
+        c = round(cell * 1e6)
+        if (y1 - y0) // c * ((x1 - x0) // c) > 400:
+            continue
+        for cy in range(y0 // c, y1 // c + 1):
+            for cx in range(x0 // c, x1 // c + 1):
+                grid_e[(cy, cx)].append(k)
+    c = round(cell * 1e6)
+    out = []
+    for u in ends:
+        if len({v for v, _ in adj[u]}) != 1:   # 앞에서 다른 끝과 이어졌다
+            continue
+        la0, ln0 = lat[u] / 1e6, lng[u] / 1e6
+        xy = lambda la, ln: ((ln - ln0) * M_LNG, (la - la0) * M_LAT)   # noqa: E731
+        cy, cx = lat[u] // c, lng[u] // c
+        # 지금 도로망으로 ALMOST_FAR_M 안에서 닿는 점들
+        near = {u: 0.0}
+        heap = [(0.0, u)]
+        while heap:
+            d, x = heapq.heappop(heap)
+            if d > near.get(x, math.inf):
+                continue
+            for y, L in adj[x]:
+                nd = d + L
+                if nd <= ALMOST_FAR_M and nd < near.get(y, math.inf):
+                    near[y] = nd
+                    heapq.heappush(heap, (nd, y))
+        best = None
+        for gy in (cy - 1, cy, cy + 1):
+            for gx in (cx - 1, cx, cx + 1):
+                for k in grid_e.get((gy, gx), ()):
+                    e = edges[k]
+                    a, b = e[0], e[1]
+                    if a in near and b in near:
+                        continue
+                    pa, pb = xy(lat[a] / 1e6, lng[a] / 1e6), xy(lat[b] / 1e6, lng[b] / 1e6)
+                    vx, vy = pb[0] - pa[0], pb[1] - pa[1]
+                    L2 = vx * vx + vy * vy
+                    t = 0.0 if L2 == 0 else max(0.0, min(1.0, (-pa[0] * vx - pa[1] * vy) / L2))
+                    q = (pa[0] + t * vx, pa[1] + t * vy)
+                    d = math.hypot(*q)
+                    if d <= ALMOST_M and (best is None or d < best[0]):
+                        best = (d, k, t, q)
+        if best is None:
+            continue
+        d, k, t, q = best
+        e = edges[k]
+        a, b = e[0], e[1]
+        L = e[2] or 0.1
+        if t * L <= 2.0 and a not in near:
+            tgt, q = a, xy(lat[a] / 1e6, lng[a] / 1e6)
+        elif (1 - t) * L <= 2.0 and b not in near:
+            tgt, q = b, xy(lat[b] / 1e6, lng[b] / 1e6)
+        else:
+            tgt = None
+        if blocks is not None:
+            polys, segs = blocks.near([la0, la0 + q[1] / M_LAT], [ln0, ln0 + q[0] / M_LNG], xy)
+            if _blocked((0.0, 0.0), q, polys, segs):
+                continue
+        if tgt is None and e[4] >= 2 and not sided:   # 큰길 가운데 선은 나중에 양쪽 보도로 나뉜다 (add_sides): 끝점에만
+            continue
+        if tgt is None:   # 선 위에 새 점: 원래 선은 두고 양쪽 끝과 같은 종류로 잇는다
+            tgt = len(lat)
+            lat.append(round((la0 + q[1] / M_LAT) * 1e6))
+            lng.append(round((ln0 + q[0] / M_LNG) * 1e6))
+            out.append((a, tgt, max(e[2] * t, 0.1), *e[3:]))
+            out.append((tgt, b, max(e[2] * (1 - t), 0.1), *e[3:]))
+        out.append((u, tgt, max(math.hypot(*q), 0.1), 11, 0, 0, 0.0))
+        adj[u].append((tgt, 0.1))   # 같은 끝을 두 번 잇지 않게, 짝도 끝이 아니게
+        adj[tgt].append((u, 0.1))
+    return out
+
+
+RAILS = ("rail", "subway", "light_rail", "narrow_gauge")
+STATION_DOOR_M = 12.0     # 역 건물 테두리에서 이 안의 길 점은 역 안 통로로 드나든다
+STATION_CLIMB_M = 20.0    # 역 안 통로는 철길 위로 오르내린다: 계단 두 번을 거리로 어림해 더한다
+STATION_NEAREST = 3       # 드나드는 점마다 건너편의 가까운 점 몇 개와 잇나
+
+
+def station_links(lat: list, lng: list, stations: list, rails: list, edges: list, skip: set = frozenset()) -> list:
+    """철길 위에 걸친 역 건물(building=train_station)의 자유통로: OSM에는 역 건물 면만 있고 그 안에서 철길을 건너는
+    통로가 거의 없다(송내역·구로역, 2026-12-04 자동 점검에서 4~6배 돌거나 못 찾음). 역 건물이 땅 위 철길과 겹치면
+    건물 테두리 STATION_DOOR_M 안의 길 점들을 철길 건너편의 가까운 점들과 잇는다 (가운데가 건물 안인 선만).
+    길이 = 곧은 거리 × 1.3 + STATION_CLIMB_M, 종류 12(육교처럼 위로 건넘). skip: 지하·굴 점 (역 통로와 잇지 않는다).
+    stations: [[(위도, 경도), ...], ...], rails: 땅 위 철길 [[(위도, 경도), ...], ...]."""
+    if not stations or not rails:
+        return []
+    cell = 0.001
+    rail_cells: dict = {}
+    for r in rails:
+        for p, q in zip(r, r[1:]):   # 긴 선분은 지나는 칸마다 (끝점 칸만 넣으면 역 둘레 칸에서 안 보인다)
+            n = max(1, math.ceil(max(abs(q[0] - p[0]), abs(q[1] - p[1])) / (cell / 2)))
+            for c in {(math.floor((p[0] + (q[0] - p[0]) * k / n) / cell), math.floor((p[1] + (q[1] - p[1]) * k / n) / cell))
+                      for k in range(n + 1)}:
+                rail_cells.setdefault(c, []).append((p, q))
+    used = {i for a, b, *_ in edges for i in (a, b)}
+    node_cells: dict = {}
+    for i in used:
+        if i not in skip:
+            node_cells.setdefault((math.floor(lat[i] / 1e6 / cell), math.floor(lng[i] / 1e6 / cell)), []).append(i)
+    out = []
+    for poly in stations:
+        if len(poly) < 3:
+            continue
+        la0, ln0 = poly[0]
+        xy = lambda la, ln: ((ln - ln0) * M_LNG, (la - la0) * M_LAT)   # noqa: E731
+        P = [xy(*p) for p in poly]
+        ys, xs = [p[0] for p in poly], [p[1] for p in poly]
+        pad = 0.0003
+        cy = range(math.floor((min(ys) - pad) / cell), math.floor((max(ys) + pad) / cell) + 1)
+        cx = range(math.floor((min(xs) - pad) / cell), math.floor((max(xs) + pad) / cell) + 1)
+        segs = {s for y in cy for x in cx for s in rail_cells.get((y, x), ())}
+        R = [(xy(*p), xy(*q)) for p, q in segs]
+        ring = list(zip(P, P[1:] + P[:1]))
+        if not any(_in_poly(*a, P) or _in_poly(*b, P) or any(_seg_cross(a, b, r, s) for r, s in ring) for a, b in R):
+            continue   # 철길과 겹치지 않는 역 건물 (지하역, 철길 옆 역사)
+
+        def gap(p):
+            if _in_poly(*p, P):
+                return 0.0
+            best = math.inf
+            for (x1, y1), (x2, y2) in ring:
+                dx, dy = x2 - x1, y2 - y1
+                t = max(0.0, min(1.0, ((p[0] - x1) * dx + (p[1] - y1) * dy) / (dx * dx + dy * dy or 1)))
+                best = min(best, math.hypot(p[0] - x1 - t * dx, p[1] - y1 - t * dy))
+            return best
+
+        doors = [(i, xy(lat[i] / 1e6, lng[i] / 1e6)) for y in cy for x in cx for i in node_cells.get((y, x), ())]
+        doors = [(i, p) for i, p in doors if gap(p) <= STATION_DOOR_M]
+        seen = set()
+        for i, p in doors:
+            other = []
+            for j, q in doors:
+                if j == i or not any(_seg_cross(p, q, r, s) for r, s in R):
+                    continue
+                if not _in_poly((p[0] + q[0]) / 2, (p[1] + q[1]) / 2, P):
+                    continue
+                other.append((math.hypot(p[0] - q[0], p[1] - q[1]), j))
+            for d, j in sorted(other)[:STATION_NEAREST]:
+                key = (min(i, j), max(i, j))
+                if key not in seen:
+                    seen.add(key)
+                    out.append((i, j, d * 1.3 + STATION_CLIMB_M, 12, 0, 0, 0.0))
+    return out
+
+
 def build(src: str, out: str, sides: bool = True, dump_plazas: str | None = None) -> None:
     t0 = time.time()
     ids: dict[int, int] = {}        # OSM 점 번호 → 우리 번호
@@ -604,6 +790,8 @@ def build(src: str, out: str, sides: bool = True, dump_plazas: str | None = None
     rings: list[list[int]] = []     # 광장 테두리 점 번호들
     barriers: list[list] = []       # 담·펜스 선 [(위도, 경도), ...] (광장 잇기를 막는다)
     layered: set[int] = set()       # 다리·굴·다른 층 길의 점 (광장과 잇지 않는다)
+    under: set[int] = set()         # 굴·지하 길의 점 (역 안 통로와 잇지 않는다)
+    rails: list[list] = []          # 땅 위 철길 [(위도, 경도), ...] (역 안 통로가 건너는 것)
 
     def idx(n) -> int:
         i = ids.get(n.ref)
@@ -613,7 +801,7 @@ def build(src: str, out: str, sides: bool = True, dump_plazas: str | None = None
             lng.append(round(n.lon * 1e6))
         return i
 
-    fp = osmium.FileProcessor(src).with_locations().with_filter(osmium.filter.KeyFilter("highway", "barrier"))
+    fp = osmium.FileProcessor(src).with_locations().with_filter(osmium.filter.KeyFilter("highway", "barrier", "railway"))
     ways = 0
     for obj in fp:
         if obj.is_node():
@@ -635,7 +823,15 @@ def build(src: str, out: str, sides: bool = True, dump_plazas: str | None = None
             continue
         road = _road_class(obj.tags)
         if road is None:
-            if obj.tags.get("barrier") in BARRIERS and "highway" not in obj.tags:
+            t = obj.tags
+            if t.get("railway") in RAILS and "highway" not in t and t.get("tunnel", "no") == "no"                     and t.get("bridge", "no") == "no" and t.get("layer", "0") in ("0", ""):
+                try:
+                    pts = [(n.lat, n.lon) for n in obj.nodes]
+                except osmium.InvalidLocationError:
+                    continue
+                if any(_inside(a, b) for a, b in pts):
+                    rails.append(pts)
+            elif obj.tags.get("barrier") in BARRIERS and "highway" not in obj.tags:
                 try:
                     pts = [(n.lat, n.lon) for n in obj.nodes]
                 except osmium.InvalidLocationError:
@@ -654,6 +850,8 @@ def build(src: str, out: str, sides: bool = True, dump_plazas: str | None = None
         if (obj.tags.get("bridge", "no") != "no" or obj.tags.get("tunnel", "no") != "no"
                 or obj.tags.get("layer", "0") != "0" or obj.tags.get("indoor", "no") != "no"):
             layered.update(idx(n) for n in nodes if n.ref not in blocked)
+        if _kind(obj.tags) == 14 or obj.tags.get("tunnel", "no") != "no":
+            under.update(idx(n) for n in nodes if n.ref not in blocked)
         if _is_plaza(obj.tags, len(nodes) >= 4 and nodes[0].ref == nodes[-1].ref):
             rings.append([idx(n) for n in nodes if n.ref not in blocked])
         for a, b in zip(nodes, nodes[1:]):
@@ -665,7 +863,7 @@ def build(src: str, out: str, sides: bool = True, dump_plazas: str | None = None
     print(f"길의 보도 표시 (모름·있음·따로·없음·진입로): {side_n}", flush=True)
 
     t1 = time.time()
-    buildings, doors, rel_plazas, yards = _areas(src)
+    buildings, doors, rel_plazas, yards, stations = _areas(src)
     holes: list = []
     for pts, hs in rel_plazas:   # 관계로 그려진 광장: 테두리를 걷는 선으로 넣고(테두리 길에 태그가 없는 곳이 많다) 구멍은 막힌 곳으로
         ring = []
@@ -716,6 +914,10 @@ def build(src: str, out: str, sides: bool = True, dump_plazas: str | None = None
         print(f"광장 {len(rings)}곳 (관계 {len(rel_plazas)}곳·구멍 {len(holes)}개), 근처 건물 {len(bld)}채·담 {len(barriers)}개, "
               f"옆 길과 잇는 선 {len(stitch)}개, "
               f"광장 가로지르는 선 {len(links)}개 ({time.time() - t1:.0f}초)", flush=True)
+    t1 = time.time()
+    st_links = station_links(lat, lng, stations, rails, edges, under)
+    edges += st_links
+    print(f"역 건물 {len(stations)}채·땅 위 철길 {len(rails)}개, 역 안 통로 선 {len(st_links)}개 ({time.time() - t1:.0f}초)", flush=True)
     flag_i = {ids[o]: f for o, f in flag.items() if o in ids}
     if sides:
         t1 = time.time()
@@ -730,6 +932,10 @@ def build(src: str, out: str, sides: bool = True, dump_plazas: str | None = None
             print(f"횡단보도 자료 없음 ({type(e).__name__}) — OSM 표시만 쓴다", flush=True)
         lat, lng, edges, flag_i = add_sides(lat, lng, edges, flag_i, zebras, mouths)
         print(f"양쪽 보도: 점 {len(lat)}개, 선 {len(edges)}개, 골목 어귀 횡단보도 {len(mouths)}개 ({time.time() - t1:.0f}초)", flush=True)
+    t1 = time.time()   # 잇다 만 끝: 보도를 나눈 뒤 (계단 끝이 보도 몇 m 앞에서 끊긴 곳)
+    almost = almost_junctions(lat, lng, edges, layered | under, _Blocks(buildings, barriers), sided=sides)
+    edges += almost
+    print(f"잇다 만 보행로 끝 이은 선 {len(almost)}개 ({time.time() - t1:.0f}초)", flush=True)
     save(out, lat, lng, edges, flag_i, Path(src).name, sides, mouths, [(buildings[k], doors.get(k, [])) for k in big])
     print(f"저장: {out} ({Path(out).stat().st_size / 1e6:.1f} MB, {time.time() - t0:.0f}초)")
 

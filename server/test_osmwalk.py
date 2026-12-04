@@ -295,6 +295,39 @@ def test_plaza_counts_a_path_inside_it_as_a_door():
     assert [(a, b_) for a, b_, *_ in b.plaza_links(lat, lng, [[0, 1, 2, 3, 0]], {0: 2}, inner=inner)] == [(0, 4)]
 
 
+def test_station_over_the_tracks_links_both_sides():
+    import build_walk_graph as b
+    # 동서로 지나는 땅 위 철길(y=20), 그 위에 걸친 역 건물 (x 0~40, y 10~30). 길 점: 0 북쪽(y=33), 1 남쪽(y=7), 2 남쪽 멀리(y=-20)
+    lat, lng = _plaza([(33, 20), (7, 20), (-20, 20)])
+    ll = lambda y, x: (37.5 + y / b.M_LAT, 127.0 + x / b.M_LNG)   # noqa: E731
+    station = [ll(10, 0), ll(10, 40), ll(30, 40), ll(30, 0)]
+    rail = [ll(20, -100), ll(20, 100)]
+    edges = [(0, 0, 1.0), (1, 2, 27.0)]
+    links = b.station_links(lat, lng, [station], [rail], edges)
+    assert [(a, b_) for a, b_, *_ in links] == [(0, 1)]          # 2는 역에서 멀다
+    assert links[0][2] == pytest.approx(26 * 1.3 + b.STATION_CLIMB_M, rel=0.01) and links[0][3] == 12
+    assert b.station_links(lat, lng, [station], [rail], edges, skip={0}) == []        # 지하 점과는 잇지 않는다
+    beside = [ll(25, 0), ll(25, 40), ll(45, 40), ll(45, 0)]                            # 철길 옆 역사: 건너지 않는다
+    assert b.station_links(lat, lng, [beside], [rail], edges) == []
+
+
+def test_almost_junction_joins_a_footway_end_to_the_road_beside_it():
+    import build_walk_graph as b
+    # 계단 0─1 (남북 20 m), 끝 1은 동서 길 2─3에서 4 m 앞에서 끊겼다. 4─5는 그 길과 이어진 막다른 골목 (끝 5가 길 2─3 옆 3 m)
+    lat, lng = _plaza([(0, 0), (20, 0), (24, -30), (24, 30), (60, 50), (27, 50)])
+    edges = [(0, 1, 20.0, 17, 0, 0, 0.0), (2, 3, 60.0, 11, 1, 0, 0.0), (3, 4, 40.0, 11, 1, 0, 0.0), (4, 5, 33.0, 11, 0, 0, 0.0)]
+    out = b.almost_junctions(lat, lng, [e for e in edges], set(), None)
+    joins = [e for e in out if e[0] in (1, 5)]
+    assert [(e[0]) for e in joins] == [1]                       # 5는 이미 길로 몇 m 안에서 닿는다
+    assert joins[0][2] == pytest.approx(4, abs=0.2) and len(lat) == 7    # 길 2─3 위 (24, 0)에 새 점
+    assert {(e[0], e[1]) for e in out if e[0] != 1} == {(2, 6), (6, 3)}
+    # 사이에 담이 있으면 잇지 않는다
+    lat, lng = _plaza([(0, 0), (20, 0), (24, -30), (24, 30)])
+    wall = [(37.5 + 22 / b.M_LAT, 127.0 + x / b.M_LNG) for x in (-10, 10)]
+    assert b.almost_junctions(lat, lng, edges[:2], set(), b._Blocks(None, [wall])) == []
+    assert b.almost_junctions(lat, lng, edges[:2], {1}) == []     # 공중(다리) 끝은 잇지 않는다
+
+
 def test_plaza_is_a_closed_area():
     import build_walk_graph as b
     assert b._is_plaza({"highway": "pedestrian", "area": "yes"}, True)

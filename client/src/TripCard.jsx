@@ -91,6 +91,7 @@ import "./favorites.css";
 //   backupVehIds는 놓치면 탈 버스들의 차량 ID다(덜 눈에 띄게 한다).
 const SWIPE_PX = 50; // 이만큼 넘게 아래(위)로 쓸면 카드를 접는다(편다)
 const FLASH_MS = 5000; // "경로가 바뀌었어요"를 띄워 두는 시간
+const LOST_AT_STOP_MS = 40_000; // 정류장에서 맨 앞 버스가 목록에서 빠져도 이만큼은 "놓쳤어요"라고 하지 않는다 (30초 확인 두 번째에 판단)
 
 export default function TripCard({ onPosition, onTripChange }) {
   const [word, setWord] = useState("");
@@ -114,6 +115,7 @@ export default function TripCard({ onPosition, onTripChange }) {
   const lastPosRef = useRef(null); // 마지막으로 받은 내 위치
   const nearStopRef = useRef(false); // 첫 정류소에 닿았는가
   const boardedRef = useRef(false); // 첫 정류소에 닿은 뒤 멀어졌는가 (= 버스를 탔다)
+  const lostAtStopRef = useRef(null); // 정류장에서 맨 앞 버스가 목록에서 빠진 때 { vehId, at } (탔을 수 있어 잠깐 기다린다)
   const arrivedRef = useRef(new Set()); // "곧 와요"를 이미 알린 차 (차마다 한 번)
   const judgeRef = useRef(null); // 첫 차에 대한 판정 (judge.js). 탔거나 놓치면 기록한다
   // 완충 박스: 방금 프런티어 맨 앞에서 빠졌지만 아직 오고 있는 차 { vehId, head, at, etaSec, seenAt } (updateFront)
@@ -294,7 +296,8 @@ export default function TripCard({ onPosition, onTripChange }) {
   // 지도에 버스를 띄울 노선 (호출을 아끼려고 꼭 필요한 것만): 지금 타라고 한 노선, 갈아탈 다음 노선, 다음 버스의 노선
   const mapRouteIds = (() => {
     if (walking) return []; // 걸어서 갈 때는 버스를 띄우지 않는다 (탈 버스가 없다. 호출도 아낀다)
-    if (!ride || ride.done || !guide) return null;
+    if (ride?.done) return []; // 내릴 때가 됐다. 버스를 더 받지 않는다 (null이면 지도가 후보 노선을 다 받는다)
+    if (!ride || !guide) return null;
     if (riding) return []; // 탄 뒤에는 버스를 띄우지 않는다 (호출을 아낀다). 갈아탈 때 다시 띄운다
     const ids = [guide.legs[ride.legIndex]?.routeId, guide.legs[ride.legIndex + 1]?.routeId];
     if (front && ride.legIndex === 0) {
@@ -670,7 +673,7 @@ export default function TripCard({ onPosition, onTripChange }) {
         // 프런티어가 없다(1등 경로의 정류소에 지금 탈 수 있는 버스가 없다). 1등 후보 하나로 프런티어를 다시 구해 본다.
         const best = Math.max(0, data.candidates.findIndex((c) => c.totalSec != null));
         setChosen(best);
-        const ok = await startFrontFor(data.candidates[best], position, lead);
+        const ok = await startFrontFor(data.candidates[best], position, lead, target);
         if (!ok && !stale(s)) await startRide(data.candidates[best], position);
       }
     } catch (e) {
@@ -695,6 +698,7 @@ export default function TripCard({ onPosition, onTripChange }) {
     noticedRef.current = new Set();
     nearStopRef.current = false;
     boardedRef.current = false;
+    lostAtStopRef.current = null;
     arrivedRef.current = new Set();
     judgeRef.current = null; // 도중에 끝냈으면 탔는지 모른다. 기록하지 않는다
     clearBox();
@@ -788,7 +792,7 @@ export default function TripCard({ onPosition, onTripChange }) {
   async function updateFront(fresh) {
     const f = frontRef.current;
     const r = rideRef.current;
-    if (!f || !r || r.legIndex !== 0 || !dest) return;
+    if (!f || !r || r.legIndex !== 0 || !dest || boardedRef.current) return; // 탄 뒤에는 정류소 버스를 다시 구하지 않는다
     const s = sessionRef.current;
     // 요청 번호. 같은 안내 안에서 두 번 겹쳐 물었을 때, 늦게 돌아온 옛 답이 새 답을 덮지 않게 마지막 것만 쓴다
     const req = ++frontReqRef.current;
@@ -860,6 +864,15 @@ export default function TripCard({ onPosition, onTripChange }) {
       // 맨 앞 버스를 놓쳤으면(새 프런티어에 그 버스가 없다), 이 정류소의 다음 버스로 올리기 전에 경로를 새로 찾는다.
       // 놓친 지금은 다른 정류소에서 타는 경로가 더 빠를 수 있기 때문이다. 새로 찾은 1등이 다음 안내가 된다.
       // 서울시 경로 조회는 이때(그리고 이 정류소에 탈 버스가 없을 때)만 부른다.
+      if (lost && nearStopRef.current) {
+        // 정류장에 닿은 뒤 맨 앞 버스가 목록에서 빠졌다. 탔는데 아직 BOARDED_M 안일 수 있다(막혀서 천천히 간다).
+        // 바로 "놓쳤어요"라고 하지 않고 LOST_AT_STOP_MS 동안은 그대로 둔다. 그사이 멀어지면 approach가 "탔다"로 본다
+        // (2026-12-04 점검: 탄 직후 "놓쳤어요. 길을 바꿨어요."가 나왔다)
+        const w = lostAtStopRef.current;
+        if (!w || w.vehId !== lost.vehId) lostAtStopRef.current = { vehId: lost.vehId, at: Date.now() };
+        if (!w || w.vehId !== lost.vehId || Date.now() - w.at < LOST_AT_STOP_MS) return null;
+      }
+      lostAtStopRef.current = null;
       if (lost) {
         // 정류장에 닿은 뒤 그 버스가 목록에서 빠졌으면 탔을 수도 있다(멀어지기 전). 모르니 기록하지 않는다
         if (judgeRef.current?.vehId === lost.vehId && !nearStopRef.current) scored(closeJudge(judgeRef.current, false));
@@ -980,7 +993,8 @@ export default function TripCard({ onPosition, onTripChange }) {
 
   // 경로 c 하나로 프런티어를 구해 안내를 시작한다. 탈 수 있는 버스가 없으면 false.
   // only: 다시 구할 때도 이 경로의 버스들만 본다 (사용자가 고른 경로를 같은 정류소의 다른 노선으로 바꾸지 않는다).
-  async function startFrontFor(c, position, lead = "") {
+  // target: 목적지. 목적지를 막 고른 때는 dest가 아직 옛 값이라(같은 렌더) 부르는 쪽이 넘긴다 (2026-12-04 점검)
+  async function startFrontFor(c, position, lead = "", target = dest) {
     const s = sessionRef.current;
     try {
       if (!position) {
@@ -991,7 +1005,7 @@ export default function TripCard({ onPosition, onTripChange }) {
       }
       const exitSec = exitFor(position);
       const one = [{ legs: c.legs, apiMinutes: c.apiMinutes ?? 0, distanceM: c.distanceM ?? 0 }];
-      const data = await refreshFrontier(position, dest, c.legs[0].board.id, one, exitSec);
+      const data = await refreshFrontier(position, target, c.legs[0].board.id, one, exitSec);
       if (stale(s)) return true;
       if (!data.options?.length) return false;
       const f = { stop: data.stop ?? c.legs[0].board, options: data.options, missed: data.missed ?? [], at: Date.now(), only: one };
@@ -1013,7 +1027,7 @@ export default function TripCard({ onPosition, onTripChange }) {
     let lead = null;
     const s = sessionRef.current;
     try {
-      if (front && ride.legIndex === 0) {
+      if (front && ride.legIndex === 0 && !boardedRef.current) {
         lead = await updateFront(true);
         return;
       }
@@ -1021,8 +1035,9 @@ export default function TripCard({ onPosition, onTripChange }) {
       lastPosRef.current = position;
       onPosition?.(position);
       const answer = await askLeg(guide, ride.legIndex, position, 0);
-      if (stale(s) || rideRef.current?.legIndex !== ride.legIndex) return; // 그사이 끝냈거나 갈아탔다
-      setRide({ ...ride, answer, position, exitSec: 0, askedAt: Date.now() }); // 화면에만. 누른 사람은 화면을 본다
+      if (stale(s) || rideRef.current?.legIndex !== ride.legIndex || rideRef.current?.done) return; // 그사이 끝냈거나 갈아탔거나 내릴 때가 됐다
+      // 화면에만. 누른 사람은 화면을 본다. 그사이 바뀐 값(내릴 때 등)을 옛 ride로 덮지 않게 지금 값에 더한다
+      setRide((r) => (r && !r.done && r.legIndex === ride.legIndex ? { ...r, answer, position, exitSec: 0, askedAt: Date.now() } : r));
     } catch (e) {
       if (!stale(s)) setError(e.message);
     } finally {
@@ -1046,7 +1061,9 @@ export default function TripCard({ onPosition, onTripChange }) {
     if (b && !b.byRoute && (position.accuracy ?? Infinity) <= OUTSIDE_ACCURACY_M && distanceTo(position, b) >= OUTSIDE_MOVE_M) {
       setBuilding(null);
       setRide((r) => (r ? { ...r, exitSec: 0 } : r)); // 밖으로 나왔다. 다시 구할 때 나오는 시간을 더하지 않는다
-    } else if (b && distanceTo(position, b) >= BUILDING_FOLLOW_M) {
+    } else if (b && distanceTo(position, b) >= BUILDING_FOLLOW_M
+               && (b.byRoute || (position.accuracy ?? Infinity) > OUTSIDE_ACCURACY_M)) {
+      // 오차가 작은 위치로 옮기면 걸어 나와도 아이콘이 따라와 "나왔다"(OUTSIDE_MOVE_M)가 되지 않았다 (2026-12-04 점검)
       // 아직 건물 안이면 건물 표시는 지금 위치에 둔다. 처음 받은 위치가 오차가 커서 엉뚱한 곳일 수 있다
       // (2026-12-03 화면: 처음 위치의 건물 아이콘이 사당로 쪽에 남고, 지금 위치는 250 m 떨어진 건물이었다)
       setBuilding({ ...b, lat: position.lat, lng: position.lng, accuracy: Math.round(position.accuracy ?? 0) });
