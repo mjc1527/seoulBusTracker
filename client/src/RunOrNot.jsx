@@ -20,6 +20,9 @@ export const LOOK = {
   far: { tone: "plain", icon: "🗺️" },
 };
 
+// 갈 곳 이름이 이 글자 수보다 길면 큰 한마디 옆이 좁아 글자 사이에서 끊긴다("숭실대레지/던스홀앞"). 그때는 아래 줄에 쓴다
+const GOTO_BESIDE = 11;
+
 // 위치의 오차가 이보다 크면 답 아래에 알린다(m). 답이 틀릴 수 있어서 사용자가 알아야 한다.
 const WARN_ACCURACY_M = 50;
 
@@ -37,8 +40,8 @@ export function Answer({ result, goTo = null }) {
           {a.answer === "miss" && a.mode === "subway" ? "🚇" : look.icon}
         </span>
         <span className="ron-say">{a.headline ?? a.message /* 예전 서버는 headline을 주지 않는다 */}</span>
-        {/* 갈 곳 이름만. 앞의 화살표는 뺐다 (2026-12-04 사용자) */}
-        {goTo && a.answer !== "far" && <span className="ron-goto">{goTo}</span>}
+        {/* 갈 곳 이름만. 앞의 화살표는 뺐다 (2026-12-04 사용자). 이름이 길면 옆에 끼우지 않고 한마디 아래 한 줄로 */}
+        {goTo && a.answer !== "far" && <span className={`ron-goto${goTo.length > GOTO_BESIDE ? " wide" : ""}`}>{goTo}</span>}
       </p>
       {/* 신호를 맞춰 고른 길(서버 runornot_api.greener)이면 덧붙인다. 지도의 걷는 길이 TMAP 길과 다를 수 있어서 */}
       {(a.detail?.length > 0 || a.greenRoute) && (

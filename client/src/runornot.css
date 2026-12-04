@@ -131,9 +131,24 @@
   word-break: keep-all;
 }
 
+/* 갈 곳은 큰 한마디 옆 남은 자리를 다 쓴다. 띄어쓰기에서 먼저 접고, 띄어쓰기 없는 긴 이름("숭실대레지던스홀앞")은
+   글자 사이에서라도 접어 판 밖으로 나가지 않게 한다 (2026-12-04 사용자: "정류장 이름 배치가 왜 저래") */
 .ron-head:has(.ron-goto) > .ron-goto {
-  flex: 0 1 auto;
+  flex: 1 1 0;
   min-width: 84px;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+/* 긴 갈 곳: 그림 | 큰 한마디 아래에 한 줄로, 큰 한마디와 왼쪽을 맞춘다 */
+.ron-head:has(.ron-goto.wide) {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+}
+.ron-head:has(.ron-goto.wide) > .ron-goto {
+  grid-column: 2;
+  margin: 4px 0 0;
 }
 
 .ron-rest {
