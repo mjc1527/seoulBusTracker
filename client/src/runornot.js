@@ -245,9 +245,11 @@ export function tell(message, buzz = null) {
   }
   if (!("Notification" in window) || Notification.permission !== "granted") return;
   // tag: 앞의 알림을 새것으로 바꾼다. 화면을 보고 있으면 이미 떨었으니 알림은 조용히, 아니면 진동 무늬로 다시 울린다
+  // icon이 없으면 안드로이드가 사이트 첫 글자("R")를 회색 동그라미로 그린다 (2026-12-04 사용자: "저거 R 뭐야"). 즐겨찾기 알림과 같은 그림을 쓴다
+  const look = { icon: "/brand/icon-192.png", badge: "/brand/badge-96.png" };
   const options = shown
-    ? { body: message, tag: GUIDE_NOTE_TAG, silent: true }
-    : { body: message, tag: GUIDE_NOTE_TAG, renotify: true, ...(buzz ? { vibrate: buzz } : {}) };
+    ? { body: message, tag: GUIDE_NOTE_TAG, silent: true, ...look }
+    : { body: message, tag: GUIDE_NOTE_TAG, renotify: true, ...look, ...(buzz ? { vibrate: buzz } : {}) };
   const plain = () => {
     try {
       new Notification("달릴지 말지", options);
