@@ -51,6 +51,7 @@ import {
   SUBWAY_NOTICE_SEC,
   SUBWAY_STATION_M,
   askRunOrNotSubway,
+  fetchRouteStops,
   fetchSubwayRide,
   isSubway,
   lineColor,
@@ -98,6 +99,13 @@ const RIDE_CHECK_MS = 5 * 60_000; // 탄 뒤 이만큼 동안 "정말 그 버스
 const RIDE_CHECK_EVERY_MS = 20_000;
 const RIDE_NEAR_M = 200;          // 탄 버스는 내 위치에서 이만큼 안에 있다 (버스 위치는 20초쯤 늦게 온다)
 const RIDE_GAP_M = 150;           // 다른 후보가 이만큼 더 가까우면 그 버스를 탄 것으로 바꾼다
+// 정류장을 못 거쳐도 탄 것을 알아채기 (2026-12-05 사용자: "GPS 보고 지금 무슨 버스를 타고 있는지 판단해서 탑승 모드로").
+// 탈 정류장에 닿았다가 멀어진 것으로만 탔다고 봐서, 위치가 정류장을 건너뛰면(버스 안에서 처음 잡힘·오차) 계속 걸어가는 안내였다.
+// SNIFF_EVERY_MS마다 내 위치가 버스처럼 빨리 움직이고(SNIFF_MPS 넘게) 탈 후보 버스 하나가 내 곁(RIDE_NEAR_M)에 있기를
+// SNIFF_TIMES번 잇달아 보면 그 버스를 탔다고 본다. 서서 기다리다 곁에 선 버스나 뛰어가는 나를 탄 것으로 보지 않게 빠르기를 같이 본다
+const SNIFF_EVERY_MS = 12_000;
+const SNIFF_MPS = 4.5;            // 16 km/h. 뛰는 사람보다 빠르다
+const SNIFF_TIMES = 2;
 const ARRIVED_M = 40;             // 목적지에서 이만큼 안이면 도착이다
 const ARRIVED_STAY_MS = 15_000;   // 탄 채로(아직 안 내렸다고 아는 채로) 닿았으면 이만큼 머물러야 도착 (지나가는 버스에서 끝내지 않게)
 const LOST_AT_STOP_MS = 40_000; // 정류장에서 맨 앞 버스가 목록에서 빠져도 이만큼은 "놓쳤어요"라고 하지 않는다 (30초 확인 두 번째에 판단)
@@ -622,16 +630,7 @@ export default function TripCard({ onPosition, onTripChange }) {
   const checkingBus = riding && onBoard?.legIndex === 0 && !isSubway(guide?.legs?.[0]);
   useEffect(() => {
     if (!checkingBus) return;
-    const f = boardFrontRef.current;
-    const cands = new Map(); // 차량 ID → { routeId, option(안내할 경로) }
-    for (const o of f?.options ?? []) {
-      if (o.vehId && o.legs?.[0]?.routeId && !isSubway(o.legs[0])) cands.set(o.vehId, { routeId: o.legs[0].routeId, option: o });
-    }
-    for (const m of f?.missed ?? []) {
-      // 놓친 버스는 경로가 없다. 같은 노선의 다른 버스 경로를 빌려 차량만 바꾼다 (지나는 정류소 시간은 그 차로 다시 받는다)
-      const same = (f?.options ?? []).find((o) => o.legs?.[0]?.routeId === m.routeId);
-      if (m.vehId && same && !cands.has(m.vehId)) cands.set(m.vehId, { routeId: m.routeId, option: { ...same, vehId: m.vehId } });
-    }
+    const cands = frontCands(boardFrontRef.current);
     if (cands.size < 2) return;
     let stopped = false;
     let sure = 0;
@@ -671,6 +670,64 @@ export default function TripCard({ onPosition, onTripChange }) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [checkingBus]);
+
+  // 정류장을 못 거쳐도 탄 것을 알아챈다 (SNIFF_*). 버스 구간을 기다리거나 걸어가는 동안만 본다.
+  // 첫 구간은 프런티어의 버스·놓친 버스 가운데, 그 뒤 구간은 그 노선의 아무 버스나 후보로 본다
+  const sniffLeg = active && !riding && !isSubway(guide?.legs?.[ride?.legIndex]) ? ride.legIndex : null;
+  useEffect(() => {
+    if (sniffLeg == null) return;
+    let stopped = false;
+    let last = null; // 지난번 확인 { at, lat, lng }
+    let seen = { vehId: null, times: 0 };
+    const check = async () => {
+      if (stopped || document.hidden) return;
+      const me = lastPosRef.current;
+      const i = rideRef.current?.legIndex;
+      const g = guideRef.current;
+      if (!me || !(me.accuracy <= 50) || i !== sniffLeg || !g || onBoardRef.current?.legIndex === i) return;
+      const prev = last;
+      last = { at: Date.now(), lat: me.lat, lng: me.lng };
+      const fast = prev && distanceTo(prev, me) / ((last.at - prev.at) / 1000) >= SNIFF_MPS;
+      if (!fast) {
+        seen = { vehId: null, times: 0 };
+        return;
+      }
+      const leg = g.legs[i];
+      const cands = i === 0 ? frontCands(frontRef.current) : new Map();
+      const routes = new Set([leg.routeId, ...[...cands.values()].map((c) => c.routeId)]);
+      const got = await Promise.all([...routes].map((r) => fetchBuses(r).catch(() => null)));
+      if (stopped || onBoardRef.current?.legIndex === i) return;
+      let best = null;
+      got.forEach((res, k) => {
+        const routeId = [...routes][k];
+        for (const b of res?.buses ?? []) {
+          // 첫 구간: 후보에 있는 차(또는 이 구간 노선의 차). 뒤 구간: 이 구간 노선의 차
+          if (i === 0 && !cands.has(b.vehId) && routeId !== leg.routeId) continue;
+          const d = distanceM(me, b);
+          if (d <= RIDE_NEAR_M && (!best || d < best.d)) best = { vehId: b.vehId, d, routeId };
+        }
+      });
+      if (!best) {
+        seen = { vehId: null, times: 0 };
+        return;
+      }
+      seen = seen.vehId === best.vehId ? { vehId: best.vehId, times: seen.times + 1 } : { vehId: best.vehId, times: 1 };
+      if (seen.times < SNIFF_TIMES) return;
+      stopped = true;
+      const c = cands.get(best.vehId);
+      boardNow(i, Math.round(distanceTo(me, leg.board)), { vehId: best.vehId, option: c?.option ?? null });
+      const name = c?.option?.routeName ?? c?.option?.legs?.[0]?.routeName ?? leg.routeName;
+      tell(`${name}번 버스에 탄 것 같아요. 탑승 안내로 바꿀게요.`, BUZZ.notice);
+      setFlash({ text: `${name}번에 탄 것으로 보고 탑승 안내로 바꿨어요.`, at: Date.now() });
+    };
+    const timer = setInterval(check, SNIFF_EVERY_MS);
+    check();
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sniffLeg]);
 
   // 지하철: 땅속에서는 위치가 거의 안 바뀐다. 그래서
   //   탔는지 — 역에 닿았고(SUBWAY_STATION_M 안) 탈 열차가 오기로 한 때에서 SUBWAY_BOARD_AFTER_MS가 지나면 탄 것으로 본다.
@@ -1315,17 +1372,21 @@ export default function TripCard({ onPosition, onTripChange }) {
   }
 
   // awayM: 탔다고 본 순간 정류장(역)에서 떨어진 거리. 시간으로 본 것(지하철)이면 null
-  function boardNow(i, awayM) {
+  // pick: 위치로 찾은 탄 차 { vehId, option } (SNIFF_*). option이 있으면 탄 뒤 안내를 그 차의 경로로
+  function boardNow(i, awayM, pick = null) {
     // 익명 기록: "탔다" 판정 거리가 맞는지 보려고 (usage_log.py "board")
     report("board", { mode: isSubway(guideRef.current?.legs[i]) ? "subway" : "bus", awayM, byTime: awayM == null },
       rideRef.current?.answer?.ticket);
-    let vehId = targetRef.current;
+    let vehId = pick?.vehId ?? targetRef.current;
     if (i === 0) {
       boardedRef.current = true;
       boardFrontRef.current = frontRef.current;
+      nearStopRef.current = true;
       // 완충 박스에 차가 있으면, 지금 막 오는 쪽(박스의 차와 화면 맨 앞 가운데)을 탔다고 본다
       const b = boxRef.current;
-      if (b && boxCloser(b)) {
+      if (pick) {
+        if (pick.option) setGuide(pick.option);
+      } else if (b && boxCloser(b)) {
         vehId = b.vehId;
         setGuide(b.head); // 탄 뒤 안내(경유 정류소·내릴 곳)는 그 차의 경로로
       }
@@ -1626,7 +1687,7 @@ export default function TripCard({ onPosition, onTripChange }) {
               dest={dest}
             />
           ) : riding ? (
-            <RideStops leg={guide.legs[ride.legIndex]} data={rideStops} />
+            <RideStops leg={guide.legs[ride.legIndex]} data={rideStops} later={guide.legs.slice(ride.legIndex + 1)} />
           ) : (
             ride.answer && (
               // 답 판을 누르면 자세히(걸리는 시간, 정류소까지 거리, 건물 나오는 시간)를 펼친다. 따로 단추를 두지 않는다.
@@ -2174,6 +2235,20 @@ function LegName({ leg, brief = false }) {
   );
 }
 
+// 탈 때 후보로 본 버스들: 차량 ID → { routeId, option(안내할 경로) }. 프런티어의 버스와 놓친 버스 (탄 버스 확인·위치로 탄 차 찾기)
+function frontCands(f) {
+  const cands = new Map();
+  for (const o of f?.options ?? []) {
+    if (o.vehId && o.legs?.[0]?.routeId && !isSubway(o.legs[0])) cands.set(o.vehId, { routeId: o.legs[0].routeId, option: o });
+  }
+  for (const m of f?.missed ?? []) {
+    // 놓친 버스는 경로가 없다. 같은 노선의 다른 버스 경로를 빌려 차량만 바꾼다 (지나는 정류소 시간은 그 차로 다시 받는다)
+    const same = (f?.options ?? []).find((o) => o.legs?.[0]?.routeId === m.routeId);
+    if (m.vehId && same && !cands.has(m.vehId)) cands.set(m.vehId, { routeId: m.routeId, option: { ...same, vehId: m.vehId } });
+  }
+  return cands;
+}
+
 // "752 → 7호선" (버스는 번호만, 지하철은 노선 색 띠)
 function LegChain({ legs }) {
   return legs.map((l, i) => (
@@ -2222,11 +2297,21 @@ function AlightSoon({ leg, stops, endWalkSec, endPath, dest }) {
   );
 }
 
-// 탄 뒤: 내릴 정류소까지 지나는 정류소와 정류소마다 닿기까지 남은 시간 (지도 앱의 "경유 정류소"처럼)
+// 탄 뒤: 가야 할 정류소(역)를 한 줄로, 옆으로 넘겨 본다 (2026-12-05 사용자: "숭실대중문앞 | 빈 칸 | 숭실대입구역", 빈 칸이 사이).
+// 맨 앞은 방금 지난 정류소, 그다음 이름 없는 빈 칸(지금 자리), 그 뒤로 아직 닿지 않은 정류소와 닿기까지 남은 시간,
+// 그다음 갈아탈 구간마다 "타기" 칸과 그 구간의 정류소(역)를 내릴 곳까지 둔다. 그보다 앞에 지나온 정류소는 서버가 이미 뺐다.
 // 시간은 받은 때부터 흘러간 만큼 빼서 보여 준다. 늘려 잡은 시간은 "약"을 붙인다.
-
-function RideStops({ leg, data }) {
+function RideStops({ leg, data, later = [] }) {
+  useTick(10_000);
   const passed = data ? (Date.now() - data.at) / 1000 : 0;
+  // 받은 뒤 시간이 흘러 이미 닿았을 정류소(남은 시간이 0 아래로 15초 넘게)는 지나온 것으로 보고 뺀다
+  const ahead = [];
+  let prev = data?.prev?.name ?? leg.board.name;
+  for (const s of data?.stops ?? []) {
+    if (s.etaSec != null && s.etaSec - passed < -15 && s.seq !== data.alightSeq) prev = s.name;
+    else ahead.push(s);
+  }
+  const later_ = useLaterStops(later);
   return (
     <div className="trip-ride">
       <p className="trip-ride-title">
@@ -2236,21 +2321,74 @@ function RideStops({ leg, data }) {
         <p className="ron-note">{isSubway(leg) ? "역을" : "정류소를"} 불러오는 중…</p>
       ) : (
         <ol className="trip-ride-stops">
-          {data.stops.map((s) => {
+          {ahead.length > 0 && (
+            <>
+              <li className="prev">
+                <span className="trip-ride-name">{prev}</span>
+              </li>
+              <li className="gap" aria-current="step" aria-label={`지금 ${prev}와 ${ahead[0].name} 사이`} />
+            </>
+          )}
+          {ahead.map((s) => {
             const left = s.etaSec == null ? null : Math.max(0, s.etaSec - passed);
             const off = s.seq === data.alightSeq;
             return (
               <li key={s.seq} className={off ? "off" : ""}>
                 <span className="trip-ride-name">{s.name}</span>
-                {off && <span className="trip-ride-tag">내림</span>}
+                {off && <span className="trip-ride-tag">{later.length ? "갈아타기" : "내림"}</span>}
                 <span className="trip-ride-time">
                   {left == null ? "-" : left < 60 ? "곧" : `${s.estimated ? "약 " : ""}${Math.round(left / 60)}분`}
                 </span>
               </li>
             );
           })}
+          {later.map((l, k) => (
+            <Fragment key={`leg${k}`}>
+              <li className="leg">
+                <span className="trip-ride-name">
+                  <LegName leg={l} brief /> 타기
+                </span>
+              </li>
+              {(later_[k] ?? [l.alight.name]).map((name, j, all) => (
+                <li key={`${k}-${j}`} className={j === all.length - 1 ? "off" : ""}>
+                  <span className="trip-ride-name">{name}</span>
+                  {j === all.length - 1 && <span className="trip-ride-tag">{k === later.length - 1 ? "내림" : "갈아타기"}</span>}
+                </li>
+              ))}
+            </Fragment>
+          ))}
         </ol>
       )}
     </div>
   );
+}
+
+// 아직 타지 않은 뒤 구간마다 지나는 정류소(역) 이름들 (탄 곳 다음부터 내릴 곳까지). 못 받은 구간은 undefined
+function useLaterStops(later) {
+  const [got, setGot] = useState({});
+  const key = later.map((l) => `${l.routeId}:${l.board.name}:${l.alight.name}`).join("|");
+  useEffect(() => {
+    let stopped = false;
+    later.forEach((l, k) => {
+      if (isSubway(l)) {
+        if (l.stations?.length > 1) setGot((g) => ({ ...g, [k]: l.stations.slice(1) }));
+        return;
+      }
+      fetchRouteStops(l.routeId)
+        .then((data) => {
+          if (stopped) return;
+          const names = (data.stops ?? [])
+            .filter((s) => s.seq > l.board.seq && (l.alight.seq == null || s.seq <= l.alight.seq))
+            .map((s) => s.name);
+          // 내릴 곳까지 이름이 맞게 잘렸을 때만 쓴다 (노선 정류소 번호가 어긋나면 내릴 곳만)
+          if (names.length && names[names.length - 1] === l.alight.name) setGot((g) => ({ ...g, [k]: names }));
+        })
+        .catch(() => {});
+    });
+    return () => {
+      stopped = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+  return got;
 }

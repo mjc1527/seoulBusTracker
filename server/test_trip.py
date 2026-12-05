@@ -466,12 +466,33 @@ def test_ride_stops_drops_stops_the_bus_has_passed():
     items = [row("119000073", 10), row("x11", 11), row("x12", 12, "A", 60), row("101000007", 13, "A", 160)]
     got = trip.ride_stops(items, "A", 10, "101000007", NOW)
     assert [s["seq"] for s in got["stops"]] == [12, 13]
+    assert got["prev"] == {"seq": 11, "id": "x11", "name": ""}   # 지금 11번과 12번 사이 (2026-12-05)
 
 
 def test_ride_stops_without_the_bus_gives_stops_without_times():
     items = [row("119000073", 10), row("x11", 11), row("101000007", 12)]
     got = trip.ride_stops(items, "Z", 10, "101000007", NOW)
     assert [(s["seq"], s["etaSec"]) for s in got["stops"]] == [(11, None), (12, None)]
+    assert got["prev"] is None
+
+
+def test_ride_stops_prev_is_the_board_stop_or_the_last_one_passed():
+    # 막 떠났다: 다음 정류소부터 나오면 방금 지난 것은 탄 정류소
+    items = [row("119000073", 10), row("x11", 11, "A", 30), row("x12", 12, "A", 90), row("101000007", 14)]
+    for it in items:
+        it["stNm"] = "정류소" + it["staOrd"]
+    got = trip.ride_stops(items, "A", 10, "101000007", NOW)
+    assert got["prev"]["name"] == "정류소10" and got["stops"][0]["seq"] == 11
+    # 여러 곳을 지났다: 가장 늦게 지난 것 하나만 (그 앞은 화면에 없다)
+    items = [row("119000073", 10), row("x11", 11), row("x12", 12), row("x13", 13, "A", 40), row("101000007", 14, "A", 100)]
+    for it in items:
+        it["stNm"] = "정류소" + it["staOrd"]
+    got = trip.ride_stops(items, "A", 10, "101000007", NOW)
+    assert got["prev"]["name"] == "정류소12" and [s["seq"] for s in got["stops"]] == [13, 14]
+    # 아직 탄 정류소에 있다(탄 정류소에 그 차가 나온다): 지난 곳이 없다 — 화면은 탄 정류소 이름을 쓴다
+    items = [row("119000073", 10, "A", 10), row("x11", 11, "A", 60), row("101000007", 12)]
+    got = trip.ride_stops(items, "A", 10, "101000007", NOW)
+    assert got["prev"] is None and got["stops"][0]["seq"] == 11
 
 
 def test_ride_endpoint(client):

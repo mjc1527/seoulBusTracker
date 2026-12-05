@@ -71,12 +71,43 @@ export async function refreshFrontier(position, dest, stopId, candidates, exitSe
   });
 }
 
-// 탄 버스가 내릴 정류소까지 지나는 정류소와 정류소마다 닿는 시간. { alightSeq, stops: [{ seq, id, name, etaSec, estimated }] }
+// 탄 버스가 내릴 정류소까지 지나는 정류소와 정류소마다 닿는 시간. { alightSeq, stops: [{ seq, id, name, etaSec, estimated }], prev }
+// prev: 버스가 마지막으로 지난 정류소 { seq, id, name } (모르면 null). 화면이 "지금 prev와 stops[0] 사이"를 띄운다.
 // 내 위치는 보내지 않는다 (그래서 주소에 넣어도 된다).
+let mockRideStart = null; // 목 모드: 처음 경유 정류소를 물은 때
 export async function fetchRide({ routeId, vehId, boardSeq, alightId }) {
-  if (USE_MOCK) return { alightSeq: null, stops: [] };
+  if (USE_MOCK) {
+    // 서버처럼: 처음 물은 때부터 시간이 흐르면 버스가 정류소를 지나 간다 (지난 것은 빼고 마지막으로 지난 것이 prev)
+    const names = ["숭실대중문앞", "숭실대입구역", "상도역", "장승배기", "노량진역", "한강대교남단", "용산역", "서울역버스환승센터"];
+    mockRideStart ??= Date.now();
+    const t = (Date.now() - mockRideStart) / 1000;
+    const all = names.map((name, k) => ({ seq: boardSeq + k, id: `m${k}`, name, etaSec: k === 0 ? -1 : 90 + (k - 1) * 120 - t,
+      estimated: k > 3 }));
+    const ahead = all.filter((x) => x.etaSec >= 0 || x.seq === boardSeq + names.length - 1);
+    const gone = all.filter((x) => !ahead.includes(x));
+    const last = gone[gone.length - 1];
+    return {
+      alightSeq: boardSeq + names.length - 1,
+      prev: last ? { seq: last.seq, id: last.id, name: last.name } : null,
+      stops: ahead.map((x) => ({ ...x, etaSec: Math.max(0, Math.round(x.etaSec)) })),
+    };
+  }
   const q = new URLSearchParams({ routeId, vehId, boardSeq: String(boardSeq), alightId });
   return getJson(`/api/ride?${q}`);
+}
+
+// 노선의 정류소 목록 (아직 타지 않은 뒤 구간의 정류소를 띄울 때). { routeId, routeName, stops: [{ seq, id, name, lat, lng }] }
+// 서버가 하루에 한 번만 서울시에 묻는다
+const routeStopsCache = new Map();
+export async function fetchRouteStops(routeId) {
+  if (USE_MOCK) return { routeId, stops: [] };
+  if (!routeStopsCache.has(routeId)) {
+    routeStopsCache.set(routeId, getJson(`/api/stops/${routeId}`).catch((e) => {
+      routeStopsCache.delete(routeId);
+      throw e;
+    }));
+  }
+  return routeStopsCache.get(routeId);
 }
 
 // ---------------------------------------------------------------- 지하철 (2026-12-02)
@@ -128,7 +159,8 @@ export async function fetchSubwayRide({ leg, trainNo, sinceBoardSec }) {
   if (sinceBoardSec != null) q.set("sinceBoard", String(Math.min(7200, Math.max(0, Math.round(sinceBoardSec)))));
   const data = await getJson(`/api/subway-ride?${q}`);
   const stops = (data.stops ?? []).map((s, i) => ({ ...s, seq: i + 1, id: s.name }));
-  return { alightSeq: stops.length || null, stops, trainAt: data.trainAt };
+  // 열차가 있는 역 = 마지막으로 지난(닿은) 역. 화면이 "지금 그 역과 다음 역 사이"를 띄운다
+  return { alightSeq: stops.length || null, stops, trainAt: data.trainAt, prev: data.trainAt ? { name: data.trainAt } : null };
 }
 
 // 노선 전체의 선 (열차를 누르면 점선으로 그린다). { path: [[[위도, 경도], [위도, 경도]], ...] } — 이웃한 두 역마다 한 토막

@@ -347,11 +347,6 @@ body {
   .ron-head {
     font-size: 26px;
   }
-
-  /* 탄 뒤의 경유 정류소: 휴대폰에서는 다섯 줄쯤만 보이고 나머지는 넘겨 본다. 카드가 지도를 다 가리지 않게 */
-  .ron .trip-ride-stops {
-    max-height: 150px;
-  }
 }
 
 /* 놓친 버스 (카드): 정류소에 오지만 지금 가도 늦는 버스 */
@@ -598,7 +593,8 @@ body {
   white-space: nowrap;
 }
 
-/* 탄 뒤: 경유 정류소 목록. 왼쪽 세로선에 점을 찍고, 내릴 정류소는 진하게 */
+/* 탄 뒤: 가야 할 정류소를 한 줄로, 옆으로 넘겨 본다 (2026-12-05 사용자: "숭실대중문앞 | 빈 칸 | 숭실대입구역", 빈 칸이 사이).
+   가로선 위에 정류소마다 점, 그 아래 이름과 남은 시간. 맨 앞은 방금 지난 정류소(흐리게), 그다음 빈 칸에 지금 자리 표시 */
 .trip-ride {
   margin-top: 6px;
 }
@@ -614,39 +610,57 @@ body {
 }
 
 .trip-ride-stops {
-  position: relative;
-  max-height: 240px;
+  display: flex;
   margin: 0;
-  padding: 0 0 0 18px;
-  overflow-y: auto;
+  padding: 0 0 6px;
+  overflow-x: auto;
   list-style: none;
-}
-
-.trip-ride-stops::before {
-  content: "";
-  position: absolute;
-  left: 5px;
-  top: 8px;
-  bottom: 8px;
-  width: 2px;
-  background: #cbd5e1;
+  scroll-snap-type: x proximity;
 }
 
 .trip-ride-stops li {
   position: relative;
+  flex: none;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 6px;
-  padding: 5px 0;
-  font-size: 14px;
+  gap: 2px;
+  width: 76px;
+  padding: 22px 2px 0;
+  font-size: 13px;
+  text-align: center;
+  scroll-snap-align: start;
 }
 
+/* 가로선 (처음과 끝은 점에서 끊는다) */
 .trip-ride-stops li::before {
   content: "";
   position: absolute;
-  left: -17px;
-  width: 10px;
-  height: 10px;
+  top: 9px;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: #cbd5e1;
+}
+
+.trip-ride-stops li:first-child::before {
+  left: 50%;
+}
+
+.trip-ride-stops li:last-child::before {
+  right: 50%;
+}
+
+/* 정류소 점 */
+.trip-ride-stops li::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  width: 12px;
+  height: 12px;
+  margin-left: -6px;
+  box-sizing: border-box;
   border: 2px solid #fff;
   border-radius: 50%;
   background: #94a3b8;
@@ -654,30 +668,74 @@ body {
 }
 
 .trip-ride-name {
-  flex: 1;
-  min-width: 0;
+  display: -webkit-box;
+  width: 100%;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.25;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
 .trip-ride-time {
-  flex: none;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: var(--ink-soft);
 }
 
+/* 방금 지난 정류소 */
+.trip-ride-stops li.prev {
+  color: var(--ink-soft);
+}
+
+.trip-ride-stops li.prev::after {
+  background: #cbd5e1;
+}
+
+/* 지금: 이름 없는 빈 칸. 선 위에 지금 자리 표시(속이 빈 큰 점)만 */
+.trip-ride-stops li.gap {
+  width: 44px;
+}
+
+.trip-ride-stops li.gap::before {
+  background: var(--brand);
+}
+
+.trip-ride-stops li.gap::after {
+  top: 1px;
+  width: 18px;
+  height: 18px;
+  margin-left: -9px;
+  border: 4px solid var(--brand);
+  background: #fff;
+  box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.18);
+}
+
+/* 내릴(갈아탈) 정류소 */
 .trip-ride-stops li.off {
   font-weight: 800;
 }
 
-.trip-ride-stops li.off::before {
+.trip-ride-stops li.off::after {
   background: var(--brand);
   box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.25);
 }
 
 .trip-ride-stops li.off .trip-ride-time {
   color: var(--ink);
+}
+
+/* 뒤 구간의 시작 (갈아타서 탈 차) */
+.trip-ride-stops li.leg {
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+.trip-ride-stops li.leg::after {
+  border-radius: 3px;
+  background: #fff;
+  box-shadow: 0 0 0 2px #94a3b8;
 }
 
 .trip-ride-tag {

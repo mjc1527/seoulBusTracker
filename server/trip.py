@@ -1184,7 +1184,9 @@ def ride_stops(items: list[dict], veh_id: str, board_seq: int, alight_id: str, n
     버스가 이미 지난 정류소는 뺀다(그 버스가 나온 가장 가까운 정류소보다 앞인 것).
     그 버스가 어디에도 안 나오면(자료가 끊겼다) 시간 없이 정류소만 돌려준다.
 
-    돌려주는 것 {"alightSeq": 20, "stops": [{"seq", "id", "name", "etaSec", "estimated"}, ...]}
+    돌려주는 것 {"alightSeq": 20, "stops": [{"seq", "id", "name", "etaSec", "estimated"}, ...], "prev": {"seq", "id", "name"}}
+    prev: 버스가 마지막으로 지난 정류소(탄 정류소일 수도 있다). 화면이 "지금 prev와 stops[0] 사이"를 띄운다 (2026-12-05).
+    버스가 어디에도 안 나오면 None.
     """
     alight_seq = stop_order(items, alight_id, after=board_seq)
     if alight_seq is None:
@@ -1192,16 +1194,19 @@ def ride_stops(items: list[dict], veh_id: str, board_seq: int, alight_id: str, n
     rows = {}
     for it in items or []:
         seq = _num(it.get("staOrd")) if isinstance(it, dict) else None
-        if seq is not None and board_seq < seq <= alight_seq:
+        if seq is not None and board_seq <= seq <= alight_seq:
             rows[int(seq)] = it
     etas = vehicle_etas(items, now)
     mine = etas.get(str(veh_id), [])
     pace = stop_pace(etas)
     first_seen = mine[0][0] if mine else None
-    stops = []
+    stops, prev = [], None
     for seq in sorted(rows):
-        if first_seen is not None and seq < first_seen:
-            continue   # 이미 지났다
+        if seq == board_seq or (first_seen is not None and seq < first_seen):
+            if first_seen is not None and seq < first_seen:
+                it = rows[seq]   # 이미 지났다. 가장 늦게 지난 것만 기억한다
+                prev = {"seq": seq, "id": str(it.get("stId") or ""), "name": str(it.get("stNm") or "")}
+            continue
         it = rows[seq]
         eta, guess = None, False
         if mine:
@@ -1214,4 +1219,4 @@ def ride_stops(items: list[dict], veh_id: str, board_seq: int, alight_id: str, n
                 eta, guess = base_sec + _travel(pace, base_seq, seq), True
         stops.append({"seq": seq, "id": str(it.get("stId") or ""), "name": str(it.get("stNm") or ""),
                       "etaSec": None if eta is None else round(eta), "estimated": guess})
-    return {"alightSeq": alight_seq, "stops": stops}
+    return {"alightSeq": alight_seq, "stops": stops, "prev": prev}
