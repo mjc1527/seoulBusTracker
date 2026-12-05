@@ -800,6 +800,22 @@ body {
   filter: drop-shadow(0 1.5px 2px rgba(15, 23, 42, 0.35));
 }
 
+/* 횡단보도 줄무늬 옆 남은 초 (MapView.jsx의 crossIcon). 상자 없이 흰 테두리 글자 */
+.mark-icon.cross {
+  position: relative;
+}
+.cross-sec {
+  position: absolute;
+  left: 32px;
+  top: 50%;
+  transform: translateY(-50%);
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 700;
+  pointer-events: none;
+  text-shadow: -1.5px 0 #fff, 1.5px 0 #fff, 0 -1.5px #fff, 0 1.5px #fff, -1px -1px #fff, 1px 1px #fff, -1px 1px #fff, 1px -1px #fff;
+}
+
 /* 팝업 맨 위의 지금 신호 (MapView.jsx의 liveText) */
 .mark-live {
   margin: 0;

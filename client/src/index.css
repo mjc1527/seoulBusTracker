@@ -327,20 +327,48 @@ body {
   opacity: 0.3;
 }
 
-/* 지도의 목적지 마커: 장소 종류의 아이콘 (MapView.jsx의 destIcon, placeIcon.js) */
+/* 지도의 목적지 마커: 빨간 물방울 핀, 가운데 흰 동그라미에 장소 종류의 아이콘 (MapView.jsx의 destIcon, placeIcon.js).
+   네모의 한 모서리만 뾰족하게 두고 45° 돌려 아래로 뾰족한 물방울을 만든다 */
 .dest-icon span {
+  position: absolute;
+  left: 2px;
+  top: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   box-sizing: border-box;
-  border: 3px solid;
+  border: 2px solid #fff;
+  border-radius: 50% 50% 50% 0;
+  transform: rotate(-45deg);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+.dest-icon b {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
   border-radius: 50%;
   background: #fff;
-  font-size: 17px;
+  font-size: 13px;
   line-height: 1;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  transform: rotate(45deg);
+}
+/* 목적지 이름표: 상자 없이 흰 테두리 글자 (지도 위 지명처럼) */
+.leaflet-tooltip.dest-label {
+  padding: 0;
+  background: none;
+  border: none;
+  box-shadow: none;
+  color: #991b1b;
+  font-size: 13px;
+  font-weight: 700;
+  text-shadow: -1.5px 0 #fff, 1.5px 0 #fff, 0 -1.5px #fff, 0 1.5px #fff, -1px -1px #fff, 1px 1px #fff, -1px 1px #fff, 1px -1px #fff;
+}
+.leaflet-tooltip.dest-label::before {
+  display: none;
 }
 
 /* 안내 중에 숨기는 버스 (카드의 자세히 보기를 펼치면 다시 보인다) */
