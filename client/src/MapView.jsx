@@ -266,32 +266,15 @@ const CROSS_LOOK = {
   "green-calc": { bar: GREEN, under: "#fff", w: 11, op: 0.5, text: "#166534" },
   unknown: { bar: "#9ca3af", under: "#fff", w: 11, op: 1 },
   // dash·cap: 끊는 모양 (기본 "3 3"·butt = 줄무늬). 둥근 끝 + 아주 짧은 칸 = 점선
-  // gap: 줄무늬 대신 걷는 길을 지우고(지도 길 색 흰색으로 덮고) 양쪽 끝에 턱 선을 긋는다. w: 지우는 굵기, bar: 턱 선 색
-  road: { gap: true, under: "#fff", bar: "#6b7280", w: 9 },
+  // thin: 줄무늬 대신 걷는 길을 가는 점선으로 잇는다 (2026-12-05 안 A — 끊긴 틈 + 턱 선은 "안 이쁘다").
+  // under: 걷는 길 실선을 덮는 옅은 회색(길 굵기 정도), bar: 점선 색, w: 점선 굵기
+  road: { thin: true, under: "#e5e7eb", bar: "#6b7280", w: 3 },
 };
 CROSS_LOOK.free = CROSS_LOOK.road; // 신호등 없는 횡단보도도 같은 모양
 const NO_DOT = new Set(["free", "road"]); // 멀리 볼 때 점을 그리지 않는 것
 const CROSS_MAX_M = 14; // 그리는 줄무늬는 횡단보도 점에서 양쪽으로 이만큼까지 (긴 걷는 길 선분이 통째로 칠해지지 않게)
 const CROSS_MIN_M = 4; // 걷는 길 선분이 짧아도 양쪽으로 이만큼은 그린다
 const ROAD_MIN_M = 6; // 차도 건넘은 비운 자리가 짧으면 안 보인다: 양쪽으로 이만큼은
-const TICK_M = 5; // 차도 건넘의 턱 선: 걷는 길에서 양옆으로 이만큼
-
-// 구간 seg [[위도, 경도], [위도, 경도]]의 두 끝에서 구간에 수직인 짧은 선 둘
-function gapTicks(seg) {
-  const M = 111320;
-  const [[ay, ax], [by, bx]] = seg;
-  const k = Math.cos((ay * Math.PI) / 180);
-  const dx = (bx - ax) * k * M;
-  const dy = (by - ay) * M;
-  const len = Math.hypot(dx, dy) || 1;
-  const nx = (-dy / len) * TICK_M; // 수직 방향 (m)
-  const ny = (dx / len) * TICK_M;
-  const tick = ([y, x]) => [
-    [y + ny / M, x + nx / (k * M)],
-    [y - ny / M, x - nx / (k * M)],
-  ];
-  return [tick(seg[0]), tick(seg[1])];
-}
 
 // 멀리 볼 때의 점. 신호 없는 횡단보도는 그리지 않는다
 function dotIcon(key) {
@@ -1015,10 +998,10 @@ export default function MapView({
       // "cross" 칸: 걷는 길 선(overlayPane)보다 위, 마커보다 아래. 걷는 길을 나중에 다시 그려도 줄무늬를 덮지 않는다
       if (!map.getPane("cross")) map.createPane("cross").style.zIndex = 450;
       d.lines = L.layerGroup(
-        look.gap
+        look.thin
           ? [
-              L.polyline(d.seg, { pane: "cross", color: look.under, weight: look.w, opacity: 1, lineCap: "butt" }),
-              ...gapTicks(d.seg).map((t) => L.polyline(t, { pane: "cross", color: look.bar, weight: 2.5, opacity: 1, lineCap: "round" })),
+              L.polyline(d.seg, { pane: "cross", color: look.under, weight: 6, opacity: 1, lineCap: "butt" }),
+              L.polyline(d.seg, { pane: "cross", color: look.bar, weight: look.w, opacity: 1, lineCap: "butt", dashArray: "4 5" }),
             ]
           : [
               L.polyline(d.seg, { pane: "cross", color: look.under, weight: look.w + 2, opacity: 1, lineCap: "butt" }),

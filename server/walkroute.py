@@ -578,13 +578,22 @@ def intersection_for(crossing: Crossing, intersections: list[Intersection], info
     까닭: 도로망(OSM) 길은 같은 횡단보도를 30 m쯤 옆에 그리기도 한다. 2026-12-04 사당로 숭실대후문(2590) 앞
     횡단보도가 TMAP 길에서는 교차로에서 25 m, OSM 길에서는 56 m라 붙지 못하고 자료의 짧은 빨강(34초, 실제 39·67초)을
     썼다. 그 횡단보도의 자료 줄(서울시 19356)은 교차로에서 28 m다.
+    가장 가까운 줄 하나만 보지 않고, 그 횡단보도에 맞는(match_crossing과 같은 30 m 안·방향) 신호등 있는 줄을 모두 본다.
+    같은 횡단보도가 전국 자료와 서울시 자료에 따로 다른 점으로 적혀 있다. 2026-12-05 같은 횡단보도에서 전국 자료 줄
+    (06-0000019356, 교차로에서 51 m)이 더 가까워 그것만 보고 붙지 못했다 — 화면에 "지금 신호를 알 수 없어요".
     """
     middle = _middle(crossing)
     item = nearest_intersection(middle[0], middle[1], intersections, max_m) if middle else None
-    if item is None and infos:
-        info = match_crossing(crossing, infos, timed_first=False)
-        if info is not None:
-            item = nearest_intersection(info.lat, info.lng, intersections, max_m)
+    if item is None and infos and crossing.path:
+        first, last = crossing.path[0], crossing.path[-1]
+        spots = [first, last, ((first[0] + last[0]) / 2, (first[1] + last[1]) / 2)]
+        best_m = math.inf
+        for info in _aligned(crossing, infos):
+            if not info.has_signal or min(distance_m(a, b, info.lat, info.lng) for a, b in spots) > 30.0:
+                continue
+            near = nearest_intersection(info.lat, info.lng, intersections, max_m)
+            if near is not None and (d := distance_m(info.lat, info.lng, near.lat, near.lng)) < best_m:
+                item, best_m = near, d
     return item
 
 

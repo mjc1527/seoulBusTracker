@@ -535,6 +535,10 @@ def test_intersection_for_uses_the_crosswalk_data_point_when_the_path_is_drawn_a
     assert intersection_for(osm, [back], [row]) == back                # 자료 줄의 점으로 붙는다
     far_row = row._replace(lat=37.4946, lng=126.9600)                  # 자료 줄도 교차로에서 멀면 붙이지 않는다
     assert intersection_for(osm, [back], [far_row]) is None
+    # 2026-12-05 같은 횡단보도의 전국 자료 줄(06-0000019356)이 더 가까이 있어도, 교차로에 붙는 서울시 줄로 붙는다
+    national = CrosswalkInfo("06-0000019356", "사당로 46", 37.4946854, 126.9593032, 7.0, True, 22.0, 34.0)
+    assert intersection_for(osm, [back], [national]) is None           # 전국 줄만 있으면 교차로에서 51 m라 못 붙는다
+    assert intersection_for(osm, [back], [national, row]) == back
 
 
 def _u_turn_walk():
