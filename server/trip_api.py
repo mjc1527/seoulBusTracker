@@ -129,6 +129,9 @@ class CandidateIn(BaseModel):
 class FrontierAsk(TripAsk):
     stopId: str = Field(pattern=r"^[0-9]{1,12}$")
     candidates: list[CandidateIn] = Field(min_length=1, max_length=MAX_CANDIDATES)
+    # 지하철 역에 닿은 뒤 지난 초. 땅속에서는 위치가 안 바뀌어, 다시 물을 때마다 입구→승강장 시간을 처음부터 더하면
+    # 탈 열차가 계속 다음 열차로 밀려 "탔다"가 되지 않았다 (2026-12-05 실제 서비스 시험, 숭실대입구). 그만큼 빼고 셈한다
+    insideSec: float = Field(default=0.0, ge=0.0, le=1800.0)
 
 
 def _seoul_key() -> str:
@@ -667,7 +670,8 @@ async def _subway_frontier_again(cands: list[Candidate], ask, start, dest, now: 
         arrivals = dict(zip(routes, got))
         ctx = await _subway_ctx(client, cands, now)
         first = await subway_api.answer_for(client, leg, start, now, ask.exitSec,
-                                            ctx.trains.get(sd.normalize(leg.board_name), []) if ctx else [])
+                                            ctx.trains.get(sd.normalize(leg.board_name), []) if ctx else [],
+                                            inside_sec=ask.insideSec)
         seg_walks = await _walks_for(client, cands, dest, now)
     options, missed = subway_frontier(cands, ask.stopId, first, ctx, arrivals, dest, now, walks=seg_walks)
     log.info("subway frontier answered options=%d", len(options))

@@ -152,3 +152,43 @@ def test_station_walk_picks_the_exit_with_the_shortest_walk(monkeypatch):
     monkeypatch.setattr(subway_api.ron, "fetch_walk", no_fetch)
     walk, gate = asyncio.run(subway_api.station_walk(None, (37.4963, 126.9585), station))
     assert gate == e3 and walk["features"][0]["properties"]["distance"] == 515.0
+
+
+def test_inside_sec_is_taken_off_platform_time(monkeypatch):
+    # 역에 닿은 뒤 지난 시간만큼 승강장까지 남은 시간이 준다. 0 밑으로는 내려가지 않는다 (2026-12-05 숭실대입구)
+    seen = _patch_transfer(monkeypatch, None)
+
+    async def walk(client, start, station):
+        return None, None
+
+    monkeypatch.setattr(subway_api, "station_walk", walk)
+    monkeypatch.setattr(subway_api.ron, "crosswalks_near", lambda *a: [])
+    monkeypatch.setattr(subway_api.ron, "ground_times", lambda *a, **k: ({"walk": 60, "run": 30, "sprint": 20}, {}))
+    monkeypatch.setattr(subway_api, "access_ranges", lambda line, name: {})
+    monkeypatch.setattr(subway, "platform_times", lambda ground, access: {"walk": 560.0, "run": 315.0, "sprint": 300.0})
+    leg = _leg()
+    start = (leg.board_lat, leg.board_lng)
+    asyncio.run(subway_api.answer_for(None, leg, start, 0.0, trains=[]))
+    assert seen["my"] == {"walk": 560.0, "run": 315.0, "sprint": 300.0}
+    asyncio.run(subway_api.answer_for(None, leg, start, 0.0, trains=[], inside_sec=310))
+    assert seen["my"] == {"walk": 250.0, "run": 5.0, "sprint": 0.0}
+
+
+def test_subway_ride_hides_train_not_yet_at_board_station(monkeypatch):
+    # 탄 열차라고 본 것이 아직 탄 역 앞(신대방삼거리)에 있으면 그 자리는 알리지 않고 탄 때부터 어림한다 (2026-12-05)
+    monkeypatch.setattr(subway_api, "data", lambda: SimpleNamespace(net=None))
+    monkeypatch.setattr(subway, "line_path", lambda net, line, a, b: ["숭실대입구", "남성", "이수"])
+    monkeypatch.setattr(subway_api.sd, "segment_sec", lambda net, line, x, y: 120.0)
+
+    def positions(station):
+        async def fetch(client, line):
+            return [SimpleNamespace(train_no="7166", station_name=station, status="1")]
+        return fetch
+
+    monkeypatch.setattr(subway_api, "fetch_positions", positions("신대방삼거리"))
+    got = asyncio.run(subway_api.subway_ride("7", "7166", "숭실대입구", "이수", 30.0))
+    assert got["trainAt"] is None
+    assert [s["etaSec"] for s in got["stops"]] == [90, 210]
+    monkeypatch.setattr(subway_api, "fetch_positions", positions("남성"))
+    got = asyncio.run(subway_api.subway_ride("7", "7166", "숭실대입구", "이수", 30.0))
+    assert got["trainAt"] == "남성"

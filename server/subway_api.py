@@ -226,9 +226,11 @@ def far_answer(name: str, station_id: str, away_m: float) -> dict:
 
 
 async def answer_for(client: httpx.AsyncClient, leg, start: tuple[float, float], now: float, exit_sec: float = 0.0,
-                     trains: list | None = None, from_line: str | None = None, from_station: str | None = None) -> dict:
+                     trains: list | None = None, from_line: str | None = None, from_station: str | None = None,
+                     inside_sec: float = 0.0) -> dict:
     """지하철 구간(trip.Leg) 하나에 대한 달릴지 말지 답. 걷는 길(TMAP)을 받고, 재 둔 신호와 횡단보도 자료로 땅 위 시간을,
-    역 깊이로 역 안 시간을 구해 그 방향의 열차와 견준다. trains를 주면 도착 정보를 다시 받지 않는다."""
+    역 깊이로 역 안 시간을 구해 그 방향의 열차와 견준다. trains를 주면 도착 정보를 다시 받지 않는다.
+    inside_sec: 역에 닿은 뒤 지난 초. 승강장까지 남은 시간에서 뺀다 (땅속이라 위치로는 얼마나 들어갔는지 모른다)."""
     import trip
 
     if from_line and from_station and sd.normalize(from_station) == sd.normalize(leg.board_name):
@@ -255,6 +257,8 @@ async def answer_for(client: httpx.AsyncClient, leg, start: tuple[float, float],
     g["exit"] = {"ref": gate.ref, "lat": gate.lat, "lng": gate.lng} if gate else None
     access = access_ranges(leg.line, leg.board_name)
     my = subway.platform_times(ground_sec, access)
+    if inside_sec > 0:
+        my = {m: max(0.0, s - inside_sec) for m, s in my.items()}
     answer = subway.build_answer(my, toward_trains, g, {"id": leg.board_id, "name": leg.board_name}, access)
     if answer.get("answer") == "unknown" and quota_out():
         answer["detail"] = [QUOTA_NOTE]   # "잠시 뒤에 다시 눌러 주세요"는 틀린 말이다. 자정까지 못 받는다
@@ -484,6 +488,8 @@ async def subway_ride(line: str = Query(min_length=1, max_length=10), trainNo: s
     async with httpx.AsyncClient(timeout=ron.TIMEOUT_SEC, follow_redirects=False) as client:
         positions = await fetch_positions(client, line)
     me = next((p for p in positions if p.train_no == trainNo), None)
-    return {"stops": ride_progress(d.net, line, path, me.station_name if me else None, me.status if me else None,
-                                   sinceBoard),
-            "trainAt": me.station_name if me else None}
+    # 열차가 아직 탄 역에 오지 않았으면(경로 밖) 그 자리는 알리지 않는다. 화면이 띠의 앞 역으로 그려
+    # 숭실대입구에서 탔는데 "신대방삼거리"가 나왔다 (2026-12-05 실제 서비스 시험: 탈 열차가 다음 열차로 밀린 뒤 탄 것으로 봄)
+    at = me.station_name if me and path and sd.normalize(me.station_name) in path else None
+    return {"stops": ride_progress(d.net, line, path, at, me.status if at else None, sinceBoard),
+            "trainAt": at}

@@ -134,6 +134,7 @@ export default function TripCard({ onPosition, onTripChange }) {
   const noticedRef = useRef(new Set()); // 이미 "곧 내리세요"를 알린 구간 번호
   const lastPosRef = useRef(null); // 마지막으로 받은 내 위치
   const nearStopRef = useRef(false); // 첫 정류소에 닿았는가
+  const nearStopAtRef = useRef(null); // 첫 지하철 역에 닿은 시각(ms). 다시 물을 때 역 안에서 지난 시간을 보낸다
   const boardedRef = useRef(false); // 첫 정류소에 닿은 뒤 멀어졌는가 (= 버스를 탔다)
   const boardFrontRef = useRef(null); // 첫 버스를 탈 때의 프런티어 — 탄 버스의 후보들 (아래 "탄 버스 확인")
   const lostAtStopRef = useRef(null); // 정류장에서 맨 앞 버스가 목록에서 빠진 때 { vehId, at } (탔을 수 있어 잠깐 기다린다)
@@ -917,6 +918,7 @@ export default function TripCard({ onPosition, onTripChange }) {
     stopMeasureRef.current();
     noticedRef.current = new Set();
     nearStopRef.current = false;
+    nearStopAtRef.current = null;
     boardedRef.current = false;
     lostAtStopRef.current = null;
     arriveSinceRef.current = null;
@@ -1048,7 +1050,10 @@ export default function TripCard({ onPosition, onTripChange }) {
         if (c.legs[0].board.id !== f.stop.id || sent.some((s) => key(s.legs) === key(c.legs))) continue;
         sent.push({ legs: c.legs, apiMinutes: c.apiMinutes ?? 0, distanceM: c.distanceM ?? 0 });
       }
-      const data = await refreshFrontier(position, dest, f.stop.id, sent.slice(0, FRONTIER_ROUTES), askExit);
+      // 지하철 역에 닿은 뒤면 그동안 역 안으로 들어간 시간을 보낸다. 안 보내면 30초마다 입구→승강장 시간을 처음부터 더해
+      // 탈 열차가 계속 다음 열차로 밀리고 "탔다"가 되지 않았다 (2026-12-05 실제 서비스 시험, 숭실대입구 7호선)
+      const inside = !t && nearStopAtRef.current != null ? (Date.now() - nearStopAtRef.current) / 1000 : 0;
+      const data = await refreshFrontier(position, dest, f.stop.id, sent.slice(0, FRONTIER_ROUTES), askExit, inside);
       if (stale(s) || rideRef.current?.legIndex !== 0) return null; // 그사이 끝냈거나 바꿨거나 갈아탔다
       if (req !== frontReqRef.current) return null; // 더 나중에 보낸 요청이 있다
       const nf = { stop: data.stop ?? f.stop, options: data.options ?? [], missed: data.missed ?? [], at: Date.now(), only: f.only };
@@ -1353,6 +1358,7 @@ export default function TripCard({ onPosition, onTripChange }) {
       const toStop = distanceTo(position, leg.board);
       const sub = isSubway(leg);
       if (toStop <= (sub ? SUBWAY_STATION_M : STOP_REACHED_M)) {
+        if (sub && i === 0 && nearStopAtRef.current == null) nearStopAtRef.current = Date.now();
         nearStopRef.current = true;
         maybeArriving();
       }

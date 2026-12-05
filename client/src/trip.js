@@ -54,7 +54,8 @@ export async function planTrip(position, dest, exitSec = 0) {
 
 // 프런티어를 다시 구한다. candidates는 그 정류소에서 타는 후보들({ legs, apiMinutes, distanceM })이다.
 // 경로 조회를 다시 부르지 않으려고, 처음 받은 후보를 그대로 돌려보낸다. { stop, options }
-export async function refreshFrontier(position, dest, stopId, candidates, exitSec = 0) {
+// insideSec: 지하철 역에 닿은 뒤 지난 초. 서버가 승강장까지 남은 시간에서 뺀다
+export async function refreshFrontier(position, dest, stopId, candidates, exitSec = 0, insideSec = 0) {
   if (USE_MOCK) return (await getJson("/mock-trip.json")).frontier;
   return getJson("/api/frontier", {
     method: "POST",
@@ -67,6 +68,7 @@ export async function refreshFrontier(position, dest, stopId, candidates, exitSe
       exitSec,
       stopId,
       candidates,
+      insideSec: Math.min(1800, Math.max(0, Math.round(insideSec))),
     }),
   });
 }
