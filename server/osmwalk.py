@@ -797,6 +797,11 @@ def _axis(st) -> float | None:
     return None if math.hypot(dx, dy) < 0.5 else math.degrees(math.atan2(dx, dy)) % 180.0
 
 
+def _flat_m(p, q) -> float:
+    """두 점([경도, 위도]) 사이의 평면 거리(m)."""
+    return math.hypot((q[1] - p[1]) * 111_320.0, (q[0] - p[0]) * 111_320.0 * math.cos(math.radians(p[1])))
+
+
 def _turned(a, b) -> bool:
     """두 횡단보도 조각의 건너는 방향이 CROSS_TURN_DEG보다 다른가 (방향을 모르면 False)."""
     x, y = _axis(a), _axis(b)
@@ -1265,9 +1270,17 @@ def walk(start: tuple[float, float], end: tuple[float, float], depart: float | N
     for st in steps:
         split = (st.kind == FACILITY_CROSSWALK and prev is not None and prev.kind == FACILITY_CROSSWALK
                  and prev.road != -1 and st.road != -1 and _turned(prev, st))
+        # 횡단보도 바로 뒤 횡단보도가 조금 떨어져 시작하면(사이의 보도가 건넘 폭에 먹혀 0 m라 빠졌다) 한 선으로 잇는다.
+        # 2026-12-05 숭실대입구역: 상도로를 건너는 점 둘(12 m 사이)이 끊긴 횡단보도 둘(12 m·6 m)로 나와 아이콘이 둘 떴다
+        bridge = (pieces and st.kind == FACILITY_CROSSWALK and pieces[-1][0] == st.kind and prev is not None
+                  and prev.kind == st.kind and not split
+                  and _flat_m(pieces[-1][1][-1], st.p) <= MEDIAN_M)
         prev = st
         if pieces and pieces[-1][0] == st.kind and pieces[-1][1][-1] == st.p and not split:
             pieces[-1][1].append(st.q)
+            pieces[-1][2] += st.m
+        elif bridge:
+            pieces[-1][1] += [st.p, st.q]
             pieces[-1][2] += st.m
         else:
             pieces.append([st.kind, [st.p, st.q], st.m])
