@@ -838,6 +838,32 @@ def light_now(row: dict, got: float, center: tuple[float, float], ends: tuple, n
     return {"green": signal.is_green, "remainSec": round(max(0.0, remain), 1), "code": code}
 
 
+class Spot(BaseModel):
+    lat: float = Field(ge=33.0, le=39.0)        # 한국 안의 좌표만 받는다
+    lng: float = Field(ge=124.0, le=132.0)
+
+
+def building_outline(lat: float, lng: float) -> list | None:
+    """(lat, lng)가 든 큰 건물의 테두리 [[위도, 경도], ...]. 건물 밖이거나 도로망 파일이 없으면 None."""
+    import osmwalk
+
+    g = osmwalk.graph()
+    k = None if g is None else g.building_at(lat, lng)
+    if k is None:
+        return None
+    return [[round(a, 6), round(b, 6)] for a, b in g.outline(k)]
+
+
+@router.post("/api/building")
+async def building(spot: Spot) -> dict:
+    """내 자리가 든 건물의 테두리. 건물 안에서 출발할 때 지도에 그 건물을 칠한다 (2026-12-05, 건물 아이콘 대신).
+
+    받는 것   {"lat", "lng"} — 위치는 주소(URL)에 넣지 않고 본문으로 받는다. 남기지 않는다
+    돌려주는 것 {"outline": [[위도, 경도], ...]} 또는 건물 밖이면 {"outline": null}
+    """
+    return {"outline": await asyncio.to_thread(building_outline, spot.lat, spot.lng)}
+
+
 @router.get("/api/signal-learned")
 async def signal_learned(key: str = Query(pattern=r"^[0-9A-Za-z가-힣@.,-]{1,60}$")) -> dict:   # "관리번호@위도,경도"도
     """지도에서 누른, 직접 재서 배운 신호등(실시간이 없는 곳)의 지금 신호 (signal_taps, 2026-12-04).

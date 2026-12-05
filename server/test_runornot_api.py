@@ -651,3 +651,25 @@ def test_exit_time_replaces_the_indoor_piece_of_the_walk():
     # 건물 안 조각이 맨 앞이 아니면(도착 쪽 건물) 빼지 않는다
     back = {"type": "FeatureCollection", "features": list(reversed(walk["features"]))}
     assert runornot_api.start_indoor_m(back) == 0.0
+
+
+def test_building_gives_the_outline_of_the_building_around_me(monkeypatch):
+    import osmwalk
+
+    class FakeGraph:
+        def building_at(self, lat, lng):
+            return 7 if (37.0 < lat < 37.001 and 127.0 < lng < 127.001) else None
+
+        def outline(self, k):
+            return [(37.0, 127.0), (37.0, 127.001), (37.001, 127.001), (37.001, 127.0)]
+
+    monkeypatch.setattr(osmwalk, "graph", lambda: FakeGraph())
+    app = FastAPI()
+    app.include_router(router)
+    c = TestClient(app)
+    inside = c.post("/api/building", json={"lat": 37.0005, "lng": 127.0005}).json()
+    assert inside["outline"] == [[37.0, 127.0], [37.0, 127.001], [37.001, 127.001], [37.001, 127.0]]
+    assert c.post("/api/building", json={"lat": 37.01, "lng": 127.0005}).json() == {"outline": None}
+    assert c.post("/api/building", json={"lat": 10.0, "lng": 127.0}).status_code == 422   # 한국 밖
+    monkeypatch.setattr(osmwalk, "graph", lambda: None)   # 도로망 파일이 없다
+    assert c.post("/api/building", json={"lat": 37.0005, "lng": 127.0005}).json() == {"outline": None}

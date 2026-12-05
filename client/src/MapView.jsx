@@ -3,7 +3,7 @@ import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { placeIcon } from "./placeIcon.js";
 import { trimWalk } from "./walkTrim.js";
-import { fetchSignal, fetchSubwayLine, lineColor } from "./trip.js";
+import { fetchBuildingOutline, fetchSignal, fetchSubwayLine, lineColor } from "./trip.js";
 
 // 지도를 처음 보여 줄 위치와 확대 정도 (서울시청 부근)
 const SEOUL_CENTER = [37.5665, 126.978];
@@ -242,7 +242,7 @@ function popupHtml(bus, passedSec = 0) {
 //   신호등 횡단보도 = 보행 신호등(세로 네모, 위 빨간 선 사람 · 아래 초록 걷는 사람). 지금 불이 켜진 쪽만 밝고 테두리도 그 색.
 //                    지금 불을 모르면 둘 다 어둡고 테두리는 회색
 //                    실시간(API)으로 받은 불은 테두리가 꽉 찬 선, 우리가 계산한 불(신호 시계·배운 신호)은 점선 (글자는 안 쓴다)
-//   신호등 없는 횡단보도 = 파란 네모 표지판에 흰 줄무늬 · 건물 = 지붕이 뾰족한 파란 집 모양
+//   신호등 없는 횡단보도 = 파란 네모 표지판에 흰 줄무늬 · 건물 = 아이콘 없이 그 건물을 파랗게 칠한다(2026-12-05)
 const DIM = "#4b5563";
 const RED = "#ef4444";
 const GREEN = "#22c55e";
@@ -270,11 +270,6 @@ const SVG = {
     '<rect x="1.25" y="1.25" width="21.5" height="21.5" rx="4" fill="#2563eb" stroke="#fff" stroke-width="2.5"/>' +
     '<g fill="#fff"><rect x="5" y="6" width="3" height="12" rx="0.8"/><rect x="10.5" y="6" width="3" height="12" rx="0.8"/>' +
     '<rect x="16" y="6" width="3" height="12" rx="0.8"/></g></svg>',
-  building:
-    '<svg viewBox="0 0 26 26" width="26" height="26" aria-hidden="true">' +
-    '<path d="M13 1.6 L24.4 10.4 V24.4 H1.6 V10.4 Z" fill="#2563eb" stroke="#fff" stroke-width="2.2" stroke-linejoin="round"/>' +
-    '<g fill="#fff"><rect x="7.5" y="12" width="3.4" height="3.4" rx="0.5"/><rect x="15.1" y="12" width="3.4" height="3.4" rx="0.5"/>' +
-    '<rect x="11.3" y="17.6" width="3.4" height="6" rx="0.5"/></g></svg>',
 };
 const divIcon = (className, html, w, h) =>
   L.divIcon({ className, html, iconSize: [w, h], iconAnchor: [w / 2, h / 2], popupAnchor: [0, -h / 2] });
@@ -287,7 +282,6 @@ const SIGNAL_ICONS = {
 };
 const MARK_ICONS = {
   crossing: divIcon("mark-icon crossing", SVG.crossing, 24, 24),
-  building: divIcon("mark-icon building", SVG.building, 26, 26),
 };
 
 // 타는 곳·내리는 곳. 버스 정류소 = 둥근 네모, 지하철역 = 마름모. 안에 흰 버스·열차 그림, 바탕은 그 구간의 색
@@ -395,6 +389,17 @@ function liveSignal(marker, c) {
     clearInterval(tick);
     clearInterval(painter);
   };
+}
+
+// (lat, lng)가 테두리 [[위도, 경도], ...] 안인가 (반직선으로 변을 세기)
+function inRing(lat, lng, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [ya, xa] = ring[i];
+    const [yb, xb] = ring[j];
+    if (ya > lat !== yb > lat && lng < ((xb - xa) * (lat - ya)) / (yb - ya) + xa) inside = !inside;
+  }
+  return inside;
 }
 
 function buildingText(b) {
@@ -913,27 +918,43 @@ export default function MapView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [marksKey]);
 
-  // 처음에 건물 안일 때 내 자리의 건물 아이콘. 옮겨지면 자리와 글만 바꾼다
-  const buildingRef = useRef(null);
+  // 처음에 건물 안일 때 내 자리가 든 건물을 파랗게 칠한다 (2026-12-05, 건물 아이콘 대신). 누르면 나오는 시간.
+  // 자리가 옮겨져도 칠한 건물 안이면 글만 바꾸고, 밖으로 옮겨지면 그 자리의 건물을 다시 묻는다.
+  // 지도 자료에 없는 건물(또는 건물 밖으로 잡힌 자리)이면 칠하지 않는다
+  const buildingRef = useRef(null); // { shape: L.polygon, ring: [[위도, 경도], ...] }
   const buildingKey = building ? `${building.lat},${building.lng},${building.exitSec}` : "";
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
-    if (!building) {
-      buildingRef.current?.remove();
+    const clear = () => {
+      buildingRef.current?.shape.remove();
       buildingRef.current = null;
+    };
+    if (!building) return clear();
+    const now = buildingRef.current;
+    if (now && inRing(building.lat, building.lng, now.ring)) {
+      now.shape.setPopupContent(buildingText(building));
       return;
     }
-    if (!buildingRef.current) {
-      buildingRef.current = L.marker([building.lat, building.lng], { icon: MARK_ICONS.building, zIndexOffset: 400 })
-        .bindPopup(buildingText(building))
-        .addTo(map);
-    } else {
-      buildingRef.current.setLatLng([building.lat, building.lng]).setPopupContent(buildingText(building));
-    }
+    let live = true;
+    fetchBuildingOutline(building)
+      .then((ring) => {
+        if (!live) return;
+        clear();
+        if (!ring || ring.length < 3) return;
+        const shape = L.polygon(ring, { color: "#2563eb", weight: 2, fillColor: "#3b82f6", fillOpacity: 0.25 })
+          .bindPopup(buildingText(building))
+          .addTo(map);
+        shape.bringToBack(); // 걷는 길 선 아래
+        buildingRef.current = { shape, ring };
+      })
+      .catch(() => {}); // 못 받으면 칠하지 않는다 (안내에는 영향 없음)
+    return () => {
+      live = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [buildingKey]);
-  useEffect(() => () => buildingRef.current?.remove(), []);
+  useEffect(() => () => buildingRef.current?.shape.remove(), []);
 
   // 걸어갈 길의 회색 선들 (첫 정류소까지, 갈아타러 걷는 길, 마지막 → 목적지). 횡단보도 아이콘 아래에 깔린다.
   const linesKey = walkLines.map((p) => `${p.length}:${p[0]}:${p[p.length - 1]}`).join("|");

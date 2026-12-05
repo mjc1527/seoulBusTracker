@@ -677,6 +677,60 @@ def test_start_in_the_middle_of_the_road_can_use_the_other_sidewalk(tmp_path, mo
     assert w.crossings == ()
 
 
+def _campus_graph(tmp_path, monkeypatch):
+    """_building_graph와 같은 건물·두 길인데, 길에 10 m마다 점이 있다 (실제 OSM 길처럼). 덧선은 길의 점에 붙는다."""
+    import build_walk_graph as b
+    ll = lambda y, x: (37.5 + y * M, 127.0 + x * M / 0.7934)  # noqa: E731
+    lat, lng, edges = [], [], []
+    for y in (45, -12):
+        first = len(lat)
+        for x in range(-100, 161, 10):
+            lat.append(round(ll(y, x)[0] * 1e6))
+            lng.append(round(ll(y, x)[1] * 1e6))
+            if x > -100:
+                edges.append((len(lat) - 2, len(lat) - 1, 10.0, 11, 0, 0))
+        if y == -12:
+            edges.append((0, first, 57.0, 11, 0, 0))   # 두 길은 서쪽 끝에서만 이어진다
+    path = tmp_path / "campus.npz"
+    b.save(str(path), lat, lng, edges, {}, "t", False, [], [([ll(0, 0), ll(0, 60), ll(40, 60), ll(40, 0)], [])])
+    monkeypatch.setenv("WALK_GRAPH", str(path))
+    monkeypatch.setattr(osmwalk, "_g", None)
+    monkeypatch.setattr(osmwalk, "_failed_at", None)
+    return ll
+
+
+def test_campus_building_can_be_walked_through(tmp_path, monkeypatch):
+    # 2026-12-05 숭실대: 건물이 길을 막아 빙 돌았다. 캠퍼스 안 큰 건물은 입구끼리 건물 안으로 지나간다.
+    # 뒤 길(북쪽 5 m)에서 앞 길(남쪽 12 m)로: 바깥으로는 서쪽 끝(x -100)까지 돌아 300 m 넘게, 건물을 지나면 5 + 40 + 12 m 남짓
+    ll = _campus_graph(tmp_path, monkeypatch)
+    monkeypatch.setattr(osmwalk, "_campus", None)
+    monkeypatch.setenv("THROUGH_FILE", str(tmp_path / "none.npz"))
+    g = osmwalk.graph()
+    around = parse_tmap_route(osmwalk.walk(ll(45, 30), ll(-12, 30))).total_m
+    assert around > 300
+    # 캠퍼스 밖이면 덧선이 없다 (아파트·일반 건물은 지나가지 않는다)
+    assert len(osmwalk.build_through(g, [])["a"]) == 0
+    campus = [ll(-50, -50), ll(-50, 120), ll(100, 120), ll(100, -50)]
+    osmwalk.install_through(g, osmwalk.build_through(g, [campus]))
+    w = osmwalk.walk(ll(45, 30), ll(-12, 30))
+    assert parse_tmap_route(w).total_m == pytest.approx(5 + 40 * osmwalk.INDOOR_FACTOR + 12, abs=4)
+    inside = [f for f in w["features"] if f["properties"].get("indoor")]
+    assert len(inside) == 1 and inside[0]["properties"]["facilityType"] == "11"
+    # 바깥 길로도 가까운 곳(같은 뒤 길 위)은 그대로 바깥으로
+    assert not any(f["properties"].get("indoor") for f in osmwalk.walk(ll(45, 0), ll(45, 60))["features"])
+
+
+def test_through_links_from_another_graph_are_not_used(tmp_path, monkeypatch):
+    ll = _campus_graph(tmp_path, monkeypatch)
+    monkeypatch.setattr(osmwalk, "_campus", None)
+    g = osmwalk.graph()
+    z = osmwalk.build_through(g, [[ll(-50, -50), ll(-50, 120), ll(100, 120), ll(100, -50)]])
+    z["built"] = np.array(["다른", "도로망"])
+    np.savez(tmp_path / "through.npz", **z)
+    monkeypatch.setenv("THROUGH_FILE", str(tmp_path / "through.npz"))
+    assert osmwalk._through(g)[0] == {}
+
+
 def test_walk_from_inside_a_building_marks_the_indoor_piece(tmp_path, monkeypatch):
     # 건물 안 출발: 입구까지의 조각은 "indoor": true로 따로 (건물 나오는 시간과 겹쳐 세지 않게 — runornot_api.ground_times)
     ll = _building_graph(tmp_path, monkeypatch)

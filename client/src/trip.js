@@ -52,6 +52,17 @@ export async function planTrip(position, dest, exitSec = 0) {
   });
 }
 
+// 내 자리가 든 건물의 테두리 [[위도, 경도], ...]. 건물 밖이면 null. 위치는 본문으로 보낸다
+export async function fetchBuildingOutline(position) {
+  if (USE_MOCK) return null;
+  const data = await getJson("/api/building", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ lat: position.lat, lng: position.lng }),
+  });
+  return data.outline;
+}
+
 // 프런티어를 다시 구한다. candidates는 그 정류소에서 타는 후보들({ legs, apiMinutes, distanceM })이다.
 // 경로 조회를 다시 부르지 않으려고, 처음 받은 후보를 그대로 돌려보낸다. { stop, options }
 // insideSec: 지하철 역에 닿은 뒤 지난 초. 서버가 승강장까지 남은 시간에서 뺀다

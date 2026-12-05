@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import heapq
+import json
 import logging
 import math
 import os
@@ -46,6 +47,15 @@ INDOOR_FACTOR = 1.3         # 건물 안에서 걷는 거리 / 곧은 거리 (�
 EXIT_SNAP_M = 60.0          # 입구 자리에서 이 안의 길에 붙인다. 20 m로 두었더니 길이 조금 먼 쪽 벽은 후보에서 빠져
 #   반대쪽으로 나가 185 m 돌았다 (2026-12-04 서울 곳곳 점검 #35). 대신 입구→길 곧은 선이 다른 건물을 뚫으면 버린다
 EXIT_STEP_M = 8.0
+# 열린 구역(누구나 드나드는 곳: 캠퍼스·병원·백화점·쇼핑몰·역 건물·구청·도서관·주민센터, build_campus.py →
+# deploy-data/campus.json) 안의 큰 건물은 가로질러 지나갈 수 있다고 본다. 입구 후보(_doors)끼리
+# 건물 안 곧은 거리 × INDOOR_FACTOR + THROUGH_EXTRA_M으로 잇는다. 2026-12-05 숭실대: 붙어 있는 건물 둘이 서쪽을 막아 남쪽 끝을
+# 돌아 312 m(광장까지 곧은 거리 110 m) — 실제로는 건물 안으로 지나간다. 같은 날 캠퍼스에서 넓힘(사용자 "넓혀 줘").
+# 아파트·회사·학교는 지나가지 않는다(외부인 출입을 막는다). 밤에 문을 닫는지는 모른다.
+# 덧선은 build_campus.py가 미리 만들어 through.npz에 둔다(바깥 길보다 싼 것만). 앱은 그 파일만 읽는다.
+CAMPUS_FILE = os.path.join(ROOT, "deploy-data", "campus.json")     # 캠퍼스 테두리 (만들 때만 쓴다, 환경 변수 CAMPUS_FILE)
+THROUGH_FILE = os.path.join(ROOT, "deploy-data", "through.npz")    # 덧선 (환경 변수 THROUGH_FILE). 없으면 가로지르지 않는다
+THROUGH_EXTRA_M = 20.0      # 건물을 가로지를 때 더하는 어림(문·계단). 바깥 길과 비슷하면 바깥으로 간다
 SEARCH_FACTOR = 2.0         # 곧은 거리의 이 배수 + 500 m보다 먼 곳은 찾지 않는다
 CROSS_WAIT_M = {1: 15.0, 3: 52.0}   # 신호등 52 m = 43.7초×1.2: 서울 보행 신호 4,178개(T Data 12-01·02 평일 7~22시)의
 #   주기·초록으로 아무 때나 닿을 때의 평균 기다림 빨강²/(2·주기) (가운데 45초). 예전 30 m(25초)는 짐작이었다
@@ -259,6 +269,10 @@ class Graph:
 
     def island(self, u: int, cap: int = None) -> set | None:
         """u가 든 조각의 점들. 점이 cap개를 넘으면(본 도로망) None. 선은 양쪽으로 다 있다(build_walk_graph)."""
+        memo = self.__dict__.setdefault("_island", {}) if cap is None else None   # 기본 상한일 때만 기억해 둔다
+        if memo is not None and u in memo:
+            got = memo[u]
+            return None if got is None else set(got)
         cap = ISLAND_MAX if cap is None else cap
         seen, stack = {u}, [u]
         while stack:
@@ -268,8 +282,14 @@ class Graph:
                 if y not in seen:
                     seen.add(y)
                     if len(seen) > cap:
+                        if memo is not None:
+                            memo[u] = None
                         return None
                     stack.append(y)
+        if memo is not None:
+            frozen = frozenset(seen)
+            for x in seen:
+                memo[x] = frozen
         return seen
 
     def straight(self, a: int, b: int) -> float:
@@ -295,6 +315,48 @@ def graph() -> Graph | None:
     return _g
 
 
+_campus = None   # ([테두리 [(위도, 경도), ...], ...], 칸 → 테두리 번호들)
+
+
+def set_campuses(rings: list) -> None:
+    """캠퍼스 테두리를 정한다 (테스트용, 파일 대신). 빈 목록이면 가로지르지 않는다."""
+    global _campus
+    cells: dict[int, list] = {}
+    for i, r in enumerate(rings):
+        ys, xs = [p[0] for p in r], [p[1] for p in r]
+        for y in range(math.floor(min(ys) / CELL_DEG), math.floor(max(ys) / CELL_DEG) + 1):
+            for x in range(math.floor(min(xs) / CELL_DEG), math.floor(max(xs) / CELL_DEG) + 1):
+                cells.setdefault((y << 32) + x, []).append(i)
+    _campus = ([list(r) for r in rings], cells)
+
+
+def _campuses():
+    if _campus is None:
+        path = os.getenv("CAMPUS_FILE") or CAMPUS_FILE
+        try:
+            with open(path, encoding="utf-8") as f:
+                rings = [[(float(a), float(b)) for a, b in c["ring"]] for c in json.load(f).get("campuses", [])]
+        except (OSError, ValueError, KeyError, TypeError):
+            rings = []
+        set_campuses(rings)
+    return _campus
+
+
+def in_campus(lat: float, lng: float) -> bool:
+    rings, cells = _campuses()
+    return any(_in_poly(lng, lat, [(x, y) for y, x in rings[i]])
+               for i in cells.get((math.floor(lat / CELL_DEG) << 32) + math.floor(lng / CELL_DEG), ()))
+
+
+def passable(g: Graph, k: int) -> bool:
+    """큰 건물 k를 가로질러 지나갈 수 있나 — 가운데가 열린 구역(캠퍼스·병원·백화점·역 건물·구청 등, build_campus.KINDS) 안이면."""
+    cache = g.__dict__.setdefault("_passable", {})
+    if k not in cache:
+        poly = g.outline(k)
+        cache[k] = in_campus(sum(p[0] for p in poly) / len(poly), sum(p[1] for p in poly) / len(poly))
+    return cache[k]
+
+
 WALK_MPS = 1.2              # 닿는 시각을 셀 때의 걷는 속도 (runornot.SPEEDS_MPS["walk"]와 같다)
 CROSS_WIDTH_M = {2: 12.0, 3: 18.0, 4: 25.0}   # 횡단보도 자료가 없을 때 길의 급마다 건너는 거리 어림
 INDOOR = "11in"             # 건물 안에서 입구까지 걷는 조각. 답에는 facilityType "11" + "indoor": true로 따로 낸다
@@ -309,8 +371,10 @@ NODE_ZEBRA_M = 10.0         # 횡단보도 자료가 가로지른 골목 가지(
 ARM_M = 15.0
 
 
-def _route(g: Graph, s, t, depart: float | None = None, wait=None, limit: float | None = None):
+def _route(g: Graph, s, t, depart: float | None = None, wait=None, limit: float | None = None, links=None):
     """A*로 출발 → 도착의 (점 번호들, 비용). 못 찾으면 None.
+
+    links: 도로망 밖의 덧선 {점: [(이웃 점, 비용, 평지 m), ...]} — 캠퍼스 건물을 가로지르는 길 (_through).
 
     s·t는 점 번호 하나이거나, 선에 붙인 자리처럼 여러 점에서 시작·끝날 때 [(점, 비용, 초), ...].
     wait(lat, lng, path, at)가 있으면 횡단보도(종류 15) 선을 at(에포크 초)에 건너기 시작할 때 기다리는 초를 묻는다
@@ -382,13 +446,26 @@ def _route(g: Graph, s, t, depart: float | None = None, wait=None, limit: float 
                 inkind[v] = int(kind[j])
                 since[v] = 0.0 if kind[j] == 15 else since.get(u, math.inf) + float(g.length[j])
                 heapq.heappush(heap, (c + h, c, sv, v))
+        for v, add, fm in (links.get(u, ()) if links else ()):
+            if v in done:
+                continue
+            c = gc + add
+            if c < best.get(v, math.inf):
+                h = min(math.hypot((lat[v] - a) * mlat, (lng[v] - b) * mlng) for a, b in tpts)
+                if c + h > limit * 1.5:
+                    continue
+                best[v] = c
+                prev[v] = u
+                inkind[v] = -1
+                since[v] = since.get(u, math.inf) + fm
+                heapq.heappush(heap, (c + h, c, sec + fm / WALK_MPS, v))
     return None
 
 
 def _edge(g: Graph, u: int, v: int) -> int:
     lo, hi = g.indptr[u], g.indptr[u + 1]
     js = [j for j in range(lo, hi) if g.nbr[j] == v]
-    return min(js, key=lambda j: g.cost[j])
+    return min(js, key=lambda j: g.cost[j]) if js else None   # None: 도로망 밖 덧선(_through)
 
 
 # ---------------------------------------------------------------- 큰길을 건넌 곳 찾기
@@ -814,7 +891,28 @@ def _jumps_road(g: Graph, p, sn) -> bool:
 
 def _exits(g: Graph, k: int, p) -> list:
     """건물 k 안의 자리 p에서 나가는 출발 후보: [(후보 (거리, u, v, j, t), (입구 위도, 경도), 건물 안 m, 입구에서 길까지 m)].
-    거리 = 건물 안 곧은 거리 × INDOOR_FACTOR + 입구에서 길까지. 입구에서 길까지의 곧은 선이 건물을 다시 뚫으면 버린다."""
+    거리 = 건물 안 곧은 거리 × INDOOR_FACTOR + 입구에서 길까지. 선마다 가장 가까운 입구 하나."""
+    best: dict[tuple, tuple] = {}
+    for sn, e in _doors(g, k):
+        _, u, v, _, _ = sn
+        inside = math.hypot((e[0] - p[0]) * g.m_lat, (e[1] - p[1]) * g.m_lng)
+        d = inside * INDOOR_FACTOR + sn[0]
+        key = (min(u, v), max(u, v))
+        if key not in best or d < best[key][0][0]:
+            best[key] = ((d, *sn[1:]), e, inside, sn[0])
+    return list(best.values())
+
+
+def _doors(g: Graph, k: int) -> list:
+    """건물 k의 입구 후보와 그 입구가 붙는 선: [(후보 (거리, u, v, j, t), (입구 위도, 경도)), ...] (건물마다 한 번 구해 둔다).
+    입구 표시가 없으면 테두리를 EXIT_STEP_M 간격으로. 입구에서 길까지의 곧은 선이 건물을 다시 뚫거나 큰길을 넘으면 버린다."""
+    cache = g.__dict__.setdefault("_door_cache", {})
+    if k not in cache:
+        cache[k] = _find_doors(g, k)
+    return cache[k]
+
+
+def _find_doors(g: Graph, k: int) -> list:
     poly = g.outline(k)
     doors = g.doors.get(k)
     reach = EXIT_SNAP_M
@@ -831,7 +929,7 @@ def _exits(g: Graph, k: int, p) -> list:
               for x in range(math.floor((min(p[1] for p in poly) - 0.0008) / CELL_DEG), math.floor((max(p[1] for p in poly) + 0.0008) / CELL_DEG) + 1)
               for o in g.b_cells.get((y << 32) + x, ()) if o != k}
     walls = [(r, s) for o in others for op in [g.outline(o)] for r, s in zip(op, op[1:] + op[:1])]
-    best: dict[tuple, tuple] = {}
+    out = []
     for e in spots:
         sn = g.snap(*e)
         skip: set = set()
@@ -846,20 +944,145 @@ def _exits(g: Graph, k: int, p) -> list:
             sn = nxt          # 다른 길이 있으면 그쪽 (reach보다 멀면 아래에서 이 입구를 버린다)
         if sn is None or sn[0] > reach:
             continue
-        _, u, v, _, t = sn
-        q = (float(g.lat[u] + (g.lat[v] - g.lat[u]) * t), float(g.lng[u] + (g.lng[v] - g.lng[u]) * t))
-        if sn[0] > 0.5:
-            mid = ((e[0] + q[0]) / 2, (e[1] + q[1]) / 2)
-            if _in_poly(mid[1], mid[0], [(x, y) for y, x in poly]) or any(_cross(e, q, r, s) for r, s in edges)                     or any(_cross(e, q, r, s) for r, s in walls):
+        # 가장 가까운 선과 거의 같은 거리(+CAND_SLACK_M)의 다른 선도 (walk의 출발 후보와 같다). 광장 테두리와 그 곁의 길처럼
+        # 몇 m 사이로 나란한 두 선이 서로 이어지지 않은 곳이 있다 (2026-12-05 숭실대 원형 광장 동쪽: 건물 출구가 광장과 안
+        # 이어진 줄에만 붙어 남쪽으로 내려갔다 되돌아왔다)
+        near = [sn] + [c for c in g.snap_many(*e, sn[0] + CAND_SLACK_M, CAND_MAX)
+                       if {c[1], c[2]} != {sn[1], sn[2]} and c[0] <= reach and g.island(c[1]) is None]
+        for c in near:
+            _, u, v, _, t = c
+            q = (float(g.lat[u] + (g.lat[v] - g.lat[u]) * t), float(g.lng[u] + (g.lng[v] - g.lng[u]) * t))
+            if c[0] > 0.5:
+                mid = ((e[0] + q[0]) / 2, (e[1] + q[1]) / 2)
+                if _in_poly(mid[1], mid[0], [(x, y) for y, x in poly]) or any(_cross(e, q, r, s) for r, s in edges) \
+                        or any(_cross(e, q, r, s) for r, s in walls):
+                    continue
+                if _jumps_road(g, e, c):   # 입구에서 길 건너편 보도로 붙지 않는다
+                    continue
+            out.append((c, e))
+    return out
+
+
+class _Geo:
+    """(점, 이웃 점) → 조각들 [(p [경도, 위도], q, 종류, m), ...]: 점 → 선 위 자리 → 입구 → (건물 안) → 입구 → 선 위 자리 → 이웃 점.
+    덧선 파일의 줄 번호만 들고 있다가 쓸 때 만든다."""
+
+    def __init__(self, g: Graph, z: dict | None):
+        self.g, self.z, self.at = g, z, {}
+        if z is not None:
+            self.at = {(int(a), int(b)): i for i, (a, b) in enumerate(zip(z["a"].tolist(), z["b"].tolist()))}
+
+    def __getitem__(self, key):
+        i, z, g = self.at[key], self.z, self.g
+        qa, ea, eb, qb = ([float(z["pts"][i, n, 1]) / 1e6, float(z["pts"][i, n, 0]) / 1e6] for n in range(4))
+        la, da, inside, db, lb = (float(x) for x in z["lens"][i])
+        pn = [float(g.lng[key[0]]), float(g.lat[key[0]])]
+        pm = [float(g.lng[key[1]]), float(g.lat[key[1]])]
+        return [(pn, qa, "11", la), (qa, ea, "11", da), (ea, eb, INDOOR, inside), (eb, qb, "11", db), (qb, pm, "11", lb)]
+
+
+def _through(g: Graph) -> tuple[dict, _Geo]:
+    """캠퍼스 건물을 가로지르는 덧선 ({점: [(이웃 점, 비용, 평지 m), ...]}, _Geo). build_campus.py가 미리 만든 through.npz를 읽는다
+    (건물 입구를 그 자리에서 찾으면 숭실대 둘레 40채에 몇 초씩 걸렸다). 파일이 없거나 다른 도로망으로 만든 것이면 덧선 없음."""
+    got = g.__dict__.get("_through")
+    if got is None:
+        z = None
+        path = os.getenv("THROUGH_FILE") or THROUGH_FILE
+        try:
+            with np.load(path) as f:
+                z = {k: f[k] for k in f.files}
+            if [str(x) for x in z["built"]] != g.built:
+                log.warning("through links skipped: made for another walk graph")
+                z = None
+        except (OSError, ValueError, KeyError):
+            z = None
+        got = install_through(g, z)
+    return got
+
+
+def install_through(g: Graph, z: dict | None) -> tuple[dict, _Geo]:
+    """덧선 자료(build_through의 결과, 없으면 None)를 도로망에 붙인다."""
+    links: dict[int, list] = {}
+    if z is not None:
+        for a, b, c, f in zip(z["a"].tolist(), z["b"].tolist(), z["cost"].tolist(), z["flat"].tolist()):
+            links.setdefault(int(a), []).append((int(b), float(c), float(f)))
+    g.__dict__["_through"] = (links, _Geo(g, z))
+    return g.__dict__["_through"]
+
+
+def _outdoor(g: Graph, a: int, cap: float) -> dict[int, float]:
+    """점 a에서 도로망만으로 cap 비용 안에 닿는 점들의 가장 싼 비용 (신호 기다림은 빼고)."""
+    best, heap = {a: 0.0}, [(0.0, a)]
+    while heap:
+        c, u = heapq.heappop(heap)
+        if c > best.get(u, math.inf):
+            continue
+        for j in range(int(g.indptr[u]), int(g.indptr[u + 1])):
+            v, nc = int(g.nbr[j]), c + float(g.cost[j])
+            if nc <= cap and nc < best.get(v, math.inf):
+                best[v] = nc
+                heapq.heappush(heap, (nc, v))
+    return best
+
+
+def build_through(g: Graph, rings: list, progress=None) -> dict:
+    """캠퍼스 테두리(rings) 안 큰 건물을 가로지르는 덧선 가운데, 바깥 길로 가는 것보다 싼 것만 모은다 (through.npz로 저장)."""
+    set_campuses(rings)
+    g.__dict__.pop("_passable", None)   # 앞서 다른 캠퍼스로 가린 결과를 버린다
+    rows = []
+    ks = [k for k in range(len(g.b_ptr) - 1) if passable(g, k)] if getattr(g, "b_cells", None) else []
+    for n, k in enumerate(ks):
+        by_src: dict[int, list] = {}
+        for (a, b), item in _building_links(g, k).items():
+            by_src.setdefault(a, []).append((b, item))
+        for a, items in by_src.items():
+            near = _outdoor(g, a, max(item[0] for _, item in items))
+            for b, (cost, fm, pieces) in items:
+                if cost < near.get(b, math.inf):
+                    rows.append((a, b, cost, fm, pieces))
+        g.__dict__.get("_link_cache", {}).pop(k, None)
+        if progress and (n + 1) % 100 == 0:
+            progress(n + 1, len(ks), len(rows))
+    best: dict[tuple, tuple] = {}
+    for r in rows:   # 두 건물이 같은 두 점을 이으면 싼 것 하나
+        if (r[0], r[1]) not in best or r[2] < best[(r[0], r[1])][2]:
+            best[(r[0], r[1])] = r
+    rows = list(best.values())
+    pts = [[[round(r[4][n][1][1] * 1e6), round(r[4][n][1][0] * 1e6)] for n in range(4)] for r in rows]   # 선 위 자리·입구·입구·선 위 자리
+    return {"a": np.array([r[0] for r in rows], dtype=np.int32), "b": np.array([r[1] for r in rows], dtype=np.int32),
+            "cost": np.array([r[2] for r in rows], dtype=np.float32), "flat": np.array([r[3] for r in rows], dtype=np.float32),
+            "pts": np.array(pts, dtype=np.int32).reshape(-1, 4, 2),
+            "lens": np.array([[p[3] for p in r[4]] for r in rows], dtype=np.float32).reshape(-1, 5),
+            "buildings": np.array([len(ks)], dtype=np.int32), "built": np.array(g.built)}
+
+
+def _building_links(g: Graph, k: int) -> dict:
+    """건물 k를 가로지르는 덧선 {(점, 이웃 점): (비용, 평지 m, 조각들)} (건물마다 한 번 구해 둔다)."""
+    cache = g.__dict__.setdefault("_link_cache", {})
+    if k in cache:
+        return cache[k]
+    ends = []   # 입구마다 그 입구가 붙은 선의 두 끝점: (입구 번호, 점, 점까지 비용, 평지 m, 길이 m, 선 위 자리, 입구, 입구→선 m, 선)
+    doors = _doors(g, k)
+    for i, (sn, e) in enumerate(doors):
+        d, u, v, j, t = sn
+        q = [float(g.lng[u] + (g.lng[v] - g.lng[u]) * t), float(g.lat[u] + (g.lat[v] - g.lat[u]) * t)]
+        for n, frac in ((u, t), (v, 1 - t)):
+            ends.append((i, int(n), float(g.cost[j]) * frac, float(g.flat[j]) * frac, float(g.length[j]) * frac,
+                         q, [e[1], e[0]], d, (min(u, v), max(u, v))))
+    out: dict[tuple, tuple] = {}
+    for ia, na, ca, fa, la, qa, ea, da, ja in ends:
+        for ib, nb, cb, fb, lb, qb, eb, db, jb in ends:
+            if ia == ib or na == nb or ja == jb:
                 continue
-            if _jumps_road(g, e, sn):   # 입구에서 길 건너편 보도로 붙지 않는다
+            inside = math.hypot((ea[1] - eb[1]) * g.m_lat, (ea[0] - eb[0]) * g.m_lng) * INDOOR_FACTOR
+            cost = ca + da + inside + THROUGH_EXTRA_M + db + cb
+            if (na, nb) in out and out[(na, nb)][0] <= cost:
                 continue
-        inside = math.hypot((e[0] - p[0]) * g.m_lat, (e[1] - p[1]) * g.m_lng)
-        d = inside * INDOOR_FACTOR + sn[0]
-        key = (min(u, v), max(u, v))
-        if key not in best or d < best[key][0][0]:
-            best[key] = ((d, *sn[1:]), e, inside, sn[0])
-    return list(best.values())
+            pn, pm = [float(g.lng[na]), float(g.lat[na])], [float(g.lng[nb]), float(g.lat[nb])]
+            pieces = [(pn, qa, "11", la), (qa, ea, "11", da), (ea, eb, INDOOR, inside), (eb, qb, "11", db), (qb, pm, "11", lb)]
+            out[(na, nb)] = (cost, fa + da + inside + db + fb, pieces)
+    cache[k] = out
+    return out
 
 
 def _off_islands(g: Graph, start, end, a, b):
@@ -964,8 +1187,9 @@ def walk(start: tuple[float, float], end: tuple[float, float], depart: float | N
                 if direct is None or cost < direct[0]:
                     direct = (cost, c1, c2, t2)
     limit = math.hypot((start[0] - end[0]) * g.m_lat, (start[1] - end[1]) * g.m_lng) * SEARCH_FACTOR + 500.0
+    links, geo = _through(g)
     found = _route(g, [(n, c, sec) for n, (c, sec, _, _) in src.items()],
-                   [(n, c, sec) for n, (c, sec, _, _) in dst.items()], depart, wait, limit)
+                   [(n, c, sec) for n, (c, sec, _, _) in dst.items()], depart, wait, limit, links=links)
     steps = []
     if direct is not None and (found is None or found[1] >= direct[0]):
         _, c1, c2, t2 = direct
@@ -984,19 +1208,29 @@ def walk(start: tuple[float, float], end: tuple[float, float], depart: float | N
         steps += access(start, a, pa)
         ja, ta = a[3], a[4]
         steps.append(piece(pa, pt(first), ja, ta if first_is_u else 1 - ta))
-        for u, v in zip(nodes, nodes[1:]):
+        end_at = [len(steps) - 1]   # nodes[k]에서 끝나는 조각의 순번
+        hops = set()                # 건물을 가로지른 k (nodes[k] → nodes[k + 1])
+        for k, (u, v) in enumerate(zip(nodes, nodes[1:])):
             j = _edge(g, u, v)
-            steps.append(_Step(pt(u), pt(v), str(int(g.kind[j])), float(g.length[j]), int(g.road[j])))
+            link = next((c for w, c, _ in links.get(u, ()) if w == v), None)
+            if link is not None and (j is None or link < float(g.cost[j])):
+                hops.add(k)
+                steps += [_Step([round(x, 7) for x in p], [round(x, 7) for x in q], kind, m, 0)
+                          for p, q, kind, m in geo[(u, v)]]
+            else:
+                steps.append(_Step(pt(u), pt(v), str(int(g.kind[j])), float(g.length[j]), int(g.road[j])))
+            end_at.append(len(steps) - 1)
         jb, tb = b[3], b[4]
         steps.append(piece(pt(last), pb, jb, tb if last_is_u else 1 - tb))
         if g.sided:   # 큰길 보도로 골목 어귀를 지나거나 골목을 가로지르면 그 점 앞뒤를 조금씩 떼어 건넘으로 (거리 합은 그대로)
             seq = [a[2] if first_is_u else a[1], *nodes, b[2] if last_is_u else b[1]]
-            at = len(steps) - len(nodes) - 1   # nodes[0]에서 끝나는 조각의 순번
             for k in range(len(nodes) - 1, -1, -1):
+                if k in hops or k - 1 in hops:   # 건물로 드나드는 점: 골목 어귀를 지나는 게 아니다
+                    continue
                 w = (_mouth_cross(g, seq[k], nodes[k], seq[k + 2]) or _node_cross(g, seq[k], nodes[k], seq[k + 2], crosswalks)
                      if seq[k] != seq[k + 2] else 0.0)
                 if w > 0:
-                    _split_crossing(steps, at + k, w)
+                    _split_crossing(steps, end_at[k], w)
     steps = [st for st in steps if st.m > 0.05]
     steps += [_Step(st.q, st.p, st.kind, st.m, st.road) for st in reversed(access(end, b, pb))]
     if not g.sided:
