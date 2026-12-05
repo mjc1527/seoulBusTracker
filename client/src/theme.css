@@ -374,36 +374,82 @@ body {
   color: #64748b;
 }
 
-/* 다른 경로: 한 줄 ("501 숭실대입구역 | 13:51 도착 (53분) 예상"). 넘치면 끝을 … 으로 */
+/* 다른 경로: 칸 셋 (도착 시각 | 타는 곳 | 걸리는 시간). 버스·지하철 경로는 밑에 노선 줄이 하나 더 있다
+   (2026-12-05 사용자: 윗줄 타는 곳 "숭실대정보과학관앞 → 남성역", 아랫줄 노선 "752 → 7호선"). 넘치면 끝을 … 으로 */
 .trip-other {
-  display: flex;
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr) auto;
+  grid-template-rows: 22px;
+  grid-auto-rows: 20px;
+  column-gap: 8px;
+  row-gap: 3px;
   align-items: center;
-  gap: 10px;
   min-height: 40px;
-  padding: 9px 14px;
+  padding: 9px 12px;
   white-space: nowrap;
   font-size: 14px;
   color: var(--ink-soft);
+  text-align: left;
 }
 
-/* 다른 경로 한 줄: 도착 시각(굵게) · 노선(길면 줄임) · 걸리는 시간(오른쪽) */
+/* 윗줄: 도착 시각(굵게) · 타는 곳(굵게, 길면 줄임) · 걸리는 시간(오른쪽) */
 .trip-other .oth-time {
-  flex: none;
-  width: 44px;
+  grid-column: 1;
+  grid-row: 1;
   color: var(--ink);
   font-size: 15px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
 .trip-other .oth-legs {
-  flex: 1;
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.2px;
+}
+/* 구간마다 한 칸: 윗줄 타는 곳, 아랫줄 노선. 칸은 글자만큼, 모자라면 함께 줄고 이름 끝이 … 으로 */
+.trip-other .oth-two {
+  grid-row: 1 / 3;
+  display: grid;
+  grid-template-rows: 22px 20px;
+  row-gap: 3px;
+  align-items: center;
+  justify-content: start; /* 남는 폭을 화살표 칸에 나눠 주지 않는다 */
+}
+.trip-other .oth-stop,
+.trip-other .oth-line {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.trip-other .oth-line {
+  font-size: 13px;
+  font-weight: 400;
+}
+.trip-other .oth-line b {
+  margin-right: 0;
+  font-size: 13px;
+}
 .trip-other .oth-dur {
-  flex: none;
+  grid-column: 3;
+  grid-row: 1;
   font-variant-numeric: tabular-nums;
+}
+.trip-other .oth-arrow {
+  margin: 0 5px;
+  color: var(--ink-soft);
+  font-weight: 400;
+}
+/* 아랫줄: 시각 밑의 ⚠️ */
+.trip-other .oth-warn {
+  grid-column: 1;
+  grid-row: 2;
+  font-size: 12px;
 }
 .trip-other.unknown {
   opacity: 0.55;

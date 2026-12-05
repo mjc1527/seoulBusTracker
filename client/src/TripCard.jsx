@@ -2172,15 +2172,27 @@ function OtherRoute({ c, at, onPick }) {
       onClick={onPick}
       title={[`${c.legs[0].board.name}에서 탑니다`, c.problem, unsureNote(c)].filter(Boolean).join(" · ")}
     >
-      <span className="oth-time">
-        {known ? clockAfter(at, c.totalSec) : "—"}
-        {known && unsureNote(c) ? " ⚠️" : ""}
-      </span>
-      <span className="oth-legs">
-        {/* 버스는 타는 정류장 이름, 지하철은 호선 (2026-12-05 사용자: 번호를 여럿 잇는 것보다 어디서 타는지가 낫다) */}
-        <LegChain legs={c.legs} stops />
+      {/* 두 줄 (2026-12-05 사용자): 윗줄은 타는 곳("숭실대정보과학관앞 → 남성역"), 아랫줄은 노선("752 → 7호선").
+          구간마다 한 칸이라 노선이 제 타는 곳 바로 밑에, 화살표도 위아래 같은 자리에 온다.
+          폭이 모자라면 칸이 함께 줄되 노선 띠("7호선")만큼은 남긴다(3.6em). 구간이 셋 이상이면 그만큼도 안 들어가 고르게 줄인다.
+          도착 시각·걸리는 시간은 윗줄에 맞추고, ⚠️는 시각 밑(아랫줄)에 둔다 */}
+      <span className="oth-time">{known ? clockAfter(at, c.totalSec) : "—"}</span>
+      <span className="oth-legs oth-two" style={{ gridTemplateColumns: c.legs.map(() => `minmax(${c.legs.length > 2 ? 0 : "3.6em"}, max-content)`).join(" auto ") }}>
+        {c.legs.map((l, i) => (
+          <Fragment key={i}>
+            {i > 0 && (
+              <>
+                <span className="oth-arrow" style={{ gridColumn: 2 * i, gridRow: 1 }}>→</span>
+                <span className="oth-arrow" style={{ gridColumn: 2 * i, gridRow: 2 }}>→</span>
+              </>
+            )}
+            <span className="oth-stop" style={{ gridColumn: 2 * i + 1, gridRow: 1 }}>{boardLabel(l)}</span>
+            <span className="oth-line" style={{ gridColumn: 2 * i + 1, gridRow: 2 }}><LegName leg={l} brief /></span>
+          </Fragment>
+        ))}
       </span>
       <span className="oth-dur">{known ? minutes(left) : `약 ${c.apiMinutes}분`}</span>
+      {known && unsureNote(c) && <span className="oth-warn" aria-hidden="true">⚠️</span>}
     </button>
   );
 }
@@ -2277,6 +2289,12 @@ function TimeBar({ c, from = 0 }) {
   );
 }
 
+// 다른 경로 윗줄의 타는 곳: 지하철은 "남성역", 버스는 정류장 이름 그대로 ("숭실대정보과학관앞")
+function boardLabel(leg) {
+  const name = stopLabel(leg, leg.board.name);
+  return isSubway(leg) ? `${name}역` : name;
+}
+
 // 구간 목록에 쓰는 짧은 역·정류소 이름. 한 줄에 들어가게 괄호 속 다른 이름을 빼고, 지하철은 끝의 "역"도 뺀다.
 //   "이수(총신대입구)역" → "이수", "숭실대입구역" → "숭실대입구" (지하철). 버스 정류소 이름은 괄호만 뺀다.
 function stopLabel(leg, name) {
@@ -2361,12 +2379,12 @@ function frontCands(f) {
   return cands;
 }
 
-// "752 → 7호선" (버스는 번호만, 지하철은 노선 색 띠). stops면 버스는 번호 대신 타는 정류장 이름: "숭실대중문앞 → 7호선"
-function LegChain({ legs, stops = false }) {
+// "752 → 7호선" (버스는 번호만, 지하철은 노선 색 띠)
+function LegChain({ legs }) {
   return legs.map((l, i) => (
     <span key={i}>
       {i > 0 && " → "}
-      {stops && !isSubway(l) ? <b>{stopLabel(l, l.board.name)}</b> : <LegName leg={l} brief />}
+      <LegName leg={l} brief />
     </span>
   ));
 }
