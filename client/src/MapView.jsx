@@ -35,6 +35,11 @@ const PATH_STYLE = { color: "#6b7280", weight: 3, opacity: 0.7, dashArray: "4 6"
 const BAND_STYLE = { color: "#16a34a", weight: 16, opacity: 0.25, lineCap: "round", lineJoin: "round", interactive: false };
 // 내가 걸어갈 길 (걷는 길 안내의 선): 회색 실선. 버스·열차가 오는 길(점선)과 나뉘게 굵은 실선으로 그린다
 const WALK_STYLE = { color: "#6b7280", weight: 5, opacity: 0.85, lineCap: "round", lineJoin: "round", interactive: false };
+// 지하철역 가운데(지도의 마름모) ↔ 걷는 길이 시작·끝나는 출구: 역 안(땅 밑)이라 길 모양을 모른다. 점선으로 잇는다 (2026-12-05
+// 사용자: 고속터미널역에서 내려 목적지까지 걷는 길이 출구에서 시작해 역과 끊어져 보였다)
+const UNDER_STYLE = { ...WALK_STYLE, weight: 4, opacity: 0.7, dashArray: "2 9" };
+const UNDER_MIN_M = 10; // 역 가운데와 길 끝이 이보다 가까우면 잇지 않는다
+const UNDER_MAX_M = 400; // 이보다 멀면 그 역의 출구가 아니다
 // 고른 경로를 그리는 색. 구간(버스 한 번)마다 하나씩 차례로 쓴다.
 const LEG_COLORS = ["#1e6fd9", "#9333ea", "#ea580c"];
 const DEST_COLOR = "#dc2626";
@@ -799,7 +804,7 @@ export default function MapView({
       iconAnchor: [16, 16],
     });
     L.marker([trip.dest.lat, trip.dest.lng], { icon: destIcon, zIndexOffset: 800, keyboard: false })
-      .bindTooltip(`목적지 · ${escapeHtml(trip.dest.name)}`, { direction: "top" })
+      .bindTooltip(escapeHtml(trip.dest.name), { direction: "top" })
       .addTo(layer);
     trip.legs.forEach((leg, i) => {
       const subwayLeg = leg.mode === "subway";
@@ -807,10 +812,9 @@ export default function MapView({
       const board = [leg.board.lat, leg.board.lng];
       const alight = [leg.alight.lat, leg.alight.lng];
       points.push(board, alight);
-      const what = i === 0 ? "타는 곳" : "갈아타는 곳";
       const name = subwayLeg ? `${leg.routeName} ${leg.toward ?? ""}`.trim() : `${leg.routeName}번`;
-      stopDot(board, color, `${what} · ${escapeHtml(leg.board.name)} (${escapeHtml(name)})`, leg.mode).addTo(layer);
-      stopDot(alight, color, `내리는 곳 · ${escapeHtml(leg.alight.name)}`, leg.mode).addTo(layer);
+      stopDot(board, color, `${escapeHtml(leg.board.name)} (${escapeHtml(name)})`, leg.mode).addTo(layer);
+      stopDot(alight, color, escapeHtml(leg.alight.name), leg.mode).addTo(layer);
       if (subwayLeg) {
         // 지하철: 서버가 준 지나는 역들의 좌표를 이어 그린다 (노선 색)
         const line = (leg.path?.length ?? 0) >= 2 ? leg.path : [board, alight];
@@ -957,6 +961,11 @@ export default function MapView({
   useEffect(() => () => buildingRef.current?.shape.remove(), []);
 
   // 걸어갈 길의 회색 선들 (첫 정류소까지, 갈아타러 걷는 길, 마지막 → 목적지). 횡단보도 아이콘 아래에 깔린다.
+  // 지하철 구간의 타는 역·내리는 역 가운데 (출구에서 끝나는 걷는 길을 점선으로 잇는다)
+  const stations = (trip?.legs ?? [])
+    .filter((l) => l.mode === "subway")
+    .flatMap((l) => [L.latLng(l.board.lat, l.board.lng), L.latLng(l.alight.lat, l.alight.lng)]);
+  const stationsKey = stations.map((p) => `${p.lat},${p.lng}`).join("|");
   const linesKey = walkLines.map((p) => `${p.length}:${p[0]}:${p[p.length - 1]}`).join("|");
   useEffect(() => {
     const map = mapRef.current;
@@ -967,13 +976,23 @@ export default function MapView({
     if (!walkLines.length) return;
     const lines = walkLines.map((p) => L.polyline(p, WALK_STYLE));
     const layer = L.layerGroup(lines);
+    // 역(타는 역·내리는 역)마다 걷는 길은 많아야 하나 붙는다: 모든 길의 끝 가운데 그 역에 가장 가까운 끝 하나만 잇는다
+    const ends = walkLines.flatMap((p) => [L.latLng(p[0]), L.latLng(p[p.length - 1])]);
+    for (const st of stations) {
+      let best = null;
+      for (const e of ends) {
+        const d = e.distanceTo(st);
+        if (!best || d < best.d) best = { e, d };
+      }
+      if (best && best.d >= UNDER_MIN_M && best.d < UNDER_MAX_M) L.polyline([st, best.e], UNDER_STYLE).addTo(layer);
+    }
     layer.addTo(map);
     walkLayerRef.current = layer;
     // 지금 걷고 있는 길은 맨 앞 선이다 (걸어서 가는 길, 또는 첫 정류소·갈아타러 걷는 길). 그것만 걸어온 만큼 지운다
     walkTrimRef.current = { line: lines[0], path: walkLines[0], atM: 0 };
     trimWalked(myPositionRef.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [linesKey]);
+  }, [linesKey, stationsKey]);
 
   // 걸어가면서 지나온 회색 선을 지운다 (2026-12-04 사용자: 걸어가도 선이 그대로 남았다). walkTrim.js
   function trimWalked(me) {
