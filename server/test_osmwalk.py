@@ -775,3 +775,144 @@ def test_walk_from_inside_a_building_marks_the_indoor_piece(tmp_path, monkeypatc
     assert feats[0]["properties"].get("indoor") is True and feats[0]["properties"]["facilityType"] == "11"
     assert not any(f["properties"].get("indoor") for f in feats[1:])
     assert not any(f["properties"].get("indoor") for f in osmwalk.walk(ll(-12, -50), ll(-12, 30))["features"])
+
+
+def _cross_at(b, faces=None, flags=None, extra=None, zebra_way=False):
+    """큰길(급 4) 세 가지 W·E·N이 C(37.5, 127.0)에서 만나는 교차로. extra: W 가지에 끼울 점 X의 서쪽 거리(m).
+    add_sides가 만든 건너는 선(15·16)의 가운데 (동쪽 m, 북쪽 m) 목록을 돌려준다."""
+    ll = lambda y, x: (round((37.5 + y * M) * 1e6), round((127.0 + x / b.M_LNG) * 1e6))  # noqa: E731
+    pts = [(0, 0), (0, -100), (0, 100), (100, 0)]          # C, W, E, N
+    edges = [(0, 2, 100.0, 11, 4, 0), (0, 3, 100.0, 11, 4, 0)]
+    if extra:
+        pts.append((0, -extra))                               # X: W 가지 위 C에서 extra m
+        edges += [(0, 4, float(extra), 11, 4, 0), (4, 1, 100.0 - extra, 11, 4, 0)]
+        if zebra_way:   # X에 닿은 OSM 횡단보도 선 (X 북쪽 10 m 보행로까지)
+            pts.append((10, -extra))
+            edges.append((4, 5, 10.0, 15, 0, 0))
+    else:
+        edges.append((0, 1, 100.0, 11, 4, 0))
+    lat = [ll(y, x)[0] for y, x in pts]
+    lng = [ll(y, x)[1] for y, x in pts]
+    lat2, lng2, out, _ = b.add_sides(lat, lng, edges, flags or {}, None, None, faces)
+    mids = []
+    for a, c, *_ in (e for e in out if e[3] in (15, b.PLAIN_CROSS)):
+        mids.append((((lng2[a] + lng2[c]) / 2 / 1e6 - 127.0) * b.M_LNG, ((lat2[a] + lat2[c]) / 2 / 1e6 - 37.5) * b.M_LAT))
+    return mids
+
+
+def test_crosswalk_on_one_arm_does_not_keep_a_crossing_on_the_opposite_arm():
+    # 2026-12-05 숭실대입구역 상도로 교차로: 북서쪽 가지의 횡단보도(면 31 m) 하나로 곧게 이어지는 남동쪽 가지에도 건너는 선이
+    # 남아, 횡단보도 없는 남동쪽을 지그재그로 건넜다. 서쪽 20 m 면(남북으로 건넘)은 서쪽 가지만 건넌다
+    import build_walk_graph as b
+    west = (37.5, 127.0 - 20 / b.M_LNG, 25.0, True, 0.0, True)
+    far_cell = (37.5 + 0.01, 127.0, 10.0, False, 0.0, True)   # 둘레 칸에 면이 있어 "면 자료가 있는 곳"
+    mids = _cross_at(b, faces=[west, far_cell])
+    assert any(x < -2 and abs(y) < 4 for x, y in mids)        # 서쪽 가지는 건넌다 (건너는 선 가운데는 교차로 점 곁)
+    assert not any(x > 2 and abs(y) < 4 for x, y in mids)     # 동쪽 가지에는 건너는 선이 없다
+
+
+def test_no_second_crossing_at_the_junction_when_the_crosswalk_point_is_next_door():
+    # 서쪽 가지 18 m에 OSM 횡단보도 점 X, 면도 X 위. 교차로 점 C에서는 서쪽 가지를 건너지 않고 X에서만 건넌다
+    # (예전에는 면이 잡히면 이 규칙을 건너뛰어 교차로 한가운데에 비스듬한 건넘이 하나 더 생겼다)
+    import build_walk_graph as b
+    face = (37.5, 127.0 - 18 / b.M_LNG, 25.0, True, 0.0, True)
+    mids = _cross_at(b, faces=[face], flags={4: 1}, extra=18)
+    west = [x for x, y in mids if x < -2 and abs(y) < 4]
+    assert len(west) == 1 and abs(west[0] + 18) < 3
+
+
+def test_zero_length_crosswalk_steps_keep_their_shape():
+    # OSM 횡단보도 점에서 차도를 건너는 선은 0 m (길이는 OSM 횡단보도 선이 갖는다). 버리면 모양이 빠져 1 m 조각만 남았다
+    walk = _step([127.0, 37.5], [127.0001, 37.5], kind="11", road=0, m=9)
+    road = _step([127.0001, 37.5], [127.0001, 37.5001], kind="15", road=4, m=0.0)
+    zebra = _step([127.0001, 37.5001], [127.0001, 37.50011], kind="15", road=0, m=12)
+    empty = _step([127.0001, 37.50011], [127.0001, 37.50011], kind="11", road=0, m=0.0)
+    assert osmwalk._nonempty([walk, road, zebra, empty]) == [walk, road, zebra]
+
+
+def test_crosswalk_split_by_a_short_middle_stub_is_one_piece():
+    # OSM 횡단보도 점: 양쪽 차도 건넘은 0 m(모양 13 m), 가운데 OSM 횡단보도 선은 1.2 m 토막(방향 제멋대로).
+    # 토막을 꺾임으로 보면 한 횡단보도가 셋으로 쪼개졌다 (2026-12-05 Fable 검증, 37.498769,126.951307)
+    k = 1 / (111_320 * math.cos(math.radians(37.5)))
+    p0 = [127.0, 37.5]
+    p1 = [127.0 + 13 * 0.83 * k, 37.5 + 13 * 0.56 * M]             # 56도로 13 m
+    p2 = [p1[0] + 1.2 * 0.88 * k, p1[1] - 1.2 * 0.47 * M]          # 118도로 1.2 m
+    p3 = [p2[0] + 13 * 0.83 * k, p2[1] + 13 * 0.56 * M]
+    steps = [_step([126.9999, 37.5], p0, kind="11", road=0, m=10),
+             _step(p0, p1, kind="15", road=4, m=0.0), _step(p1, p2, kind="15", road=0, m=12.5),
+             _step(p2, p3, kind="15", road=4, m=0.0), _step(p3, [127.0004, 37.5003], kind="11", road=0, m=10)]
+    pieces = osmwalk._pieces(osmwalk._join_crossings(osmwalk._nonempty(steps)))
+    zebras = [pc for pc in pieces if pc[0] == "15"]
+    assert len(zebras) == 1
+    assert zebras[0][2] == pytest.approx(osmwalk._flat_m(p0, p3), abs=0.5)   # 길이는 처음─끝 (12.5 m 합보다 길다)
+
+
+def test_crossing_point_touched_only_by_a_crosswalk_line_also_blocks_the_junction_crossing():
+    # 한쪽 차로의 횡단보도 점은 표시 없이 횡단보도 선(15)만 닿아 있었다: 그 점도 "바로 옆 횡단보도 점"이다
+    import build_walk_graph as b
+    face = (37.5, 127.0 - 18 / b.M_LNG, 25.0, True, 0.0, True)
+    mids = _cross_at(b, faces=[face], extra=18, zebra_way=True)
+    west = [x for x, y in mids if x < -2 and abs(y) < 4]
+    assert len(west) <= 1 and all(abs(x + 18) < 3 for x in west)
+
+
+def test_crosswalk_beyond_the_next_junction_does_not_keep_a_connector_crossing():
+    # C─D 12 m 이음선(D도 교차로). D 너머(C에서 30 m) 면은 D의 가지를 건너는 것: C의 동쪽 가지에 건너는 선을 남기지 않는다
+    # (2026-12-05 Fable 검증, 숭실대입구역: 이음선이 옆길 횡단보도를 근거로 남아 길 한가운데를 길 방향으로 건넜다)
+    import build_walk_graph as b
+    ll = lambda y, x: (round((37.5 + y * M) * 1e6), round((127.0 + x / b.M_LNG) * 1e6))  # noqa: E731
+    pts = [(0, 0), (0, -100), (100, 0), (0, 12), (100, 12), (0, 112), (-100, 12)]   # C, W, N, D, DN, DE, DS
+    lat = [ll(y, x)[0] for y, x in pts]
+    lng = [ll(y, x)[1] for y, x in pts]
+    edges = [(0, 1, 100.0, 11, 4, 0), (0, 2, 100.0, 11, 4, 0), (0, 3, 12.0, 11, 4, 0),
+             (3, 4, 100.0, 11, 4, 0), (3, 5, 100.0, 11, 4, 0), (3, 6, 100.0, 11, 4, 0)]
+    face = (37.5, 127.0 + 30 / b.M_LNG, 20.0, True, 0.0, True)        # D 동쪽 가지(남북으로 건넘)
+    lat2, lng2, out, _ = b.add_sides(lat, lng, edges, {}, None, None, [face])
+    mids = [(((lng2[a] + lng2[c]) / 2 / 1e6 - 127.0) * b.M_LNG, ((lat2[a] + lat2[c]) / 2 / 1e6 - 37.5) * b.M_LAT)
+            for a, c, *_ in (e for e in out if e[3] in (15, b.PLAIN_CROSS))]
+    assert not any(0 < x < 8 and abs(y) < 4 for x, y in mids)          # C의 동쪽(이음선) 가지
+    assert any(x > 14 and abs(y) < 4 for x, y in mids)                 # D의 동쪽 가지는 건넌다
+
+
+def test_parallel_carriageway_crossings_that_double_back_are_one_crosswalk():
+    # 상·하행 횡단보도 점의 복제 점이 겹쳐 가운데 선이 6 m 넘게 되짚어도, 나란하면 한 횡단보도 (처음─끝 길이 하나)
+    # (2026-12-05 Fable 2차 검증, 37.65452,127.06049: 셋으로 갈려 19.6 + 10.3 + 19.5 m)
+    k = 1 / (111_320 * math.cos(math.radians(37.5)))
+    x = lambda m: [127.0 + m * k, 37.5]  # noqa: E731   동쪽으로 m
+    steps = [_step(x(-20), x(0), kind="11", road=0, m=20),
+             _step(x(0), x(10), kind="15", road=4, m=0.0),        # 0 m 차도 건넘 (모양 10 m)
+             _step(x(10), x(-8), kind="15", road=0, m=10.3),      # 가운데 선이 시작점 뒤로 8 m 되짚는다
+             _step(x(-8), x(22), kind="15", road=4, m=0.0),
+             _step(x(22), x(40), kind="11", road=0, m=18)]
+    pieces = osmwalk._pieces(osmwalk._join_crossings(osmwalk._nonempty(steps)))
+    zebras = [pc for pc in pieces if pc[0] == "15"]
+    assert len(zebras) == 1 and zebras[0][2] == pytest.approx(22, abs=0.5)
+
+
+def test_corner_crossings_joined_by_a_short_stub_stay_two():
+    # 긴 건넘(남북 18 m) + OSM 횡단보도 선 토막(모양 0.5 m, 길이 13.5 m) + 직각 긴 건넘(동서 26 m): 토막을 "안 꺾임"으로 치면
+    # 하나로 묶여 교차로를 대각선으로 가로지르는 줄무늬가 나왔다 (2026-12-05 Fable 3차 검증, 강남 37.492855,127.029696)
+    k = 1 / (111_320 * math.cos(math.radians(37.5)))
+    at = lambda e, n: [127.0 + e * k, 37.5 + n * M]  # noqa: E731   (동 m, 북 m)
+    steps = [_step(at(0, -20), at(0, 0), kind="11", road=0, m=20),
+             _step(at(0, 0), at(0, 18), kind="15", road=4, m=0.0),
+             _step(at(0, 18), at(0.4, 18.3), kind="15", road=0, m=13.5),
+             _step(at(0.4, 18.3), at(26.4, 18.3), kind="15", road=4, m=0.0),
+             _step(at(26.4, 18.3), at(40, 18.3), kind="11", road=0, m=14)]
+    pieces = osmwalk._pieces(osmwalk._join_crossings(osmwalk._nonempty(steps)))
+    assert len([pc for pc in pieces if pc[0] == "15"]) == 2
+
+
+def test_slowly_curving_crosswalk_steps_are_split_when_they_drift_sideways():
+    # 10 m 걸음이 15도씩 돌아 남쪽 50 m → 동쪽 20 m: 이웃끼리는 안 꺾여도 처음─끝 선에서 옆으로 6 m 넘게 벗어나면 가른다
+    # (2026-12-05 Fable 4차 검증, 잠실 37.512122,127.092212: 71.8 m 한 조각, 옆으로 19 m)
+    k = 1 / (111_320 * math.cos(math.radians(37.5)))
+    e, n, steps = 0.0, 0.0, [_step([126.9999, 37.5], [127.0, 37.5], kind="11", road=0, m=9)]
+    for deg in (180, 180, 180, 180, 165, 150, 135, 120, 105, 90):
+        e2, n2 = e + 10 * math.sin(math.radians(deg)), n + 10 * math.cos(math.radians(deg))
+        steps.append(_step([127.0 + e * k, 37.5 + n * M], [127.0 + e2 * k, 37.5 + n2 * M], kind="15", road=4, m=10))
+        e, n = e2, n2
+    pieces = osmwalk._pieces(osmwalk._join_crossings(osmwalk._nonempty(steps)))
+    zebras = [pc for pc in pieces if pc[0] == "15"]
+    assert len(zebras) >= 2
+    assert not any(osmwalk._bent(pc[1]) for pc in zebras)

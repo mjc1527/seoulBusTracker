@@ -363,6 +363,7 @@ INDOOR = "11in"             # 건물 안에서 입구까지 걷는 조각. 답�
                             # (건물 나오는 시간이 들어가면 이 조각 대신 그 시간을 쓴다 — runornot_api.ground_times)
 PLAIN_CROSS = "16"          # 표시 없이 좁은 길을 건너는 선 (build_walk_graph.PLAIN_CROSS)
 MEDIAN_M = 20.0             # 횡단보도 사이를 이만큼 안에서 이어 건너면 한 번 건넌 것 (상·하행 사이 가운데, 회전 차로)
+TURN_MIN_M = 3.0            # 이보다 짧은 횡단보도 토막은 꺾임을 볼 때 방향을 모르는 것으로 (_turned)
 JOIN_BENT_M = 6.0           # 묶은 횡단보도 선이 처음─끝 곧은 선에서 이보다 벗어나면 묶지 않는다 (아래 _bent)
 CROSS_TURN_DEG = 60.0       # 이어지는 두 횡단보도의 건너는 방향이 이보다 다르면 다른 길을 건너는 것: 묶지 않는다.
                             # 2026-12-05 사당로 숭실대후문: 옆 골목 어귀(보행등 없음)와 사당로(보행등 있음)를 잇달아 건너는 것이
@@ -856,11 +857,11 @@ def _plain_crossings(g: Graph, steps: list) -> None:
         i += 2 * len(hits) + 1
 
 
-def _axis(st) -> float | None:
-    """조각의 방향 (북쪽에서 시계 방향 0~180도, p·q = [경도, 위도]). 0.5 m보다 짧으면 None."""
+def _axis(st, min_m: float = 0.5) -> float | None:
+    """조각의 방향 (북쪽에서 시계 방향 0~180도, p·q = [경도, 위도]). min_m보다 짧으면 None."""
     dy = (st.q[1] - st.p[1]) * 111_320.0
     dx = (st.q[0] - st.p[0]) * 111_320.0 * math.cos(math.radians(st.p[1]))
-    return None if math.hypot(dx, dy) < 0.5 else math.degrees(math.atan2(dx, dy)) % 180.0
+    return None if math.hypot(dx, dy) < min_m else math.degrees(math.atan2(dx, dy)) % 180.0
 
 
 def _flat_m(p, q) -> float:
@@ -868,9 +869,30 @@ def _flat_m(p, q) -> float:
     return math.hypot((q[1] - p[1]) * 111_320.0, (q[0] - p[0]) * 111_320.0 * math.cos(math.radians(p[1])))
 
 
+def _long_axis(steps, i: int, step: int) -> float | None:
+    """steps[i]부터 step 방향(+1 앞, -1 뒤)으로 이어진 횡단보도 걸음 가운데 처음 만나는 TURN_MIN_M 이상 걸음의 방향."""
+    while 0 <= i < len(steps) and steps[i].kind == FACILITY_CROSSWALK:
+        x = _axis(steps[i], TURN_MIN_M)
+        if x is not None:
+            return x
+        i += step
+    return None
+
+
+def _turned_axes(x: float | None, y: float | None) -> bool:
+    """두 방향이 CROSS_TURN_DEG보다 다른가 (모르면 False). 3 m 미만 토막은 _long_axis로 앞뒤의 긴 걸음 방향을 쓴다:
+    토막을 "안 꺾임"으로 치면 직각 횡단보도가 모서리 보도째 묶였다 (2026-12-05 Fable 4차 검증, 강남 37.492855,127.029696)"""
+    if x is None or y is None:
+        return False
+    d = abs(x - y) % 180.0
+    return min(d, 180.0 - d) > CROSS_TURN_DEG
+
+
 def _turned(a, b) -> bool:
-    """두 횡단보도 조각의 건너는 방향이 CROSS_TURN_DEG보다 다른가 (방향을 모르면 False)."""
-    x, y = _axis(a), _axis(b)
+    """두 횡단보도 조각의 건너는 방향이 CROSS_TURN_DEG보다 다른가 (방향을 모르면 False).
+    모양이 TURN_MIN_M보다 짧은 토막은 방향을 모르는 것으로 친다. OSM 횡단보도 점의 가운데 선은 1~3 m 토막이라 방향이
+    제멋대로여서, 양쪽 0 m 건넘(_nonempty)과 꺾였다고 잡혀 한 횡단보도가 셋으로 쪼개졌다 (2026-12-05 Fable 검증)"""
+    x, y = _axis(a, TURN_MIN_M), _axis(b, TURN_MIN_M)
     if x is None or y is None:
         return False
     d = abs(x - y) % 180.0
@@ -881,7 +903,9 @@ def _bent(coords) -> bool:
     """점들([경도, 위도])이 처음─끝 곧은 선에서 JOIN_BENT_M보다 벗어나는가. 지도는 횡단보도를 처음과 끝을 잇는 곧은
     줄무늬로 그리고 신호 방향도 처음·끝으로 고른다. 교차로 모서리에서 두 횡단보도를 ㄱ자·ㄷ자로 이어 건넌 것이 하나로 묶이면
     줄무늬가 걷는 길을 벗어나 길 한가운데를 비스듬히 가로질렀다 (2026-12-05 사용자 화면, 숭실대입구역 상도로 교차로:
-    북서쪽 18 m + 동쪽 18 m가 40 m 횡단보도 하나로, 줄무늬는 그 사이를 곧게)."""
+    북서쪽 18 m + 동쪽 18 m가 40 m 횡단보도 하나로, 줄무늬는 그 사이를 곧게).
+    옆으로 벗어난 거리만 잰다: 선 방향으로 끝을 지나쳤다 돌아오는 것(상·하행 복제 점이 겹쳐 되짚는 것)은 줄무늬가 곧아 한
+    횡단보도다. 끝을 지나친 거리까지 재면 그것이 셋으로 쪼개졌다 (2026-12-05 Fable 2·4차 검증)."""
     if len(coords) < 3:
         return False
     a, b = coords[0], coords[-1]
@@ -890,11 +914,7 @@ def _bent(coords) -> bool:
     length = math.hypot(bx, by)
     for p in coords[1:-1]:
         px, py = (p[0] - a[0]) * k, (p[1] - a[1]) * 111_320.0
-        if length < 0.5:
-            off = math.hypot(px, py)
-        else:
-            t = max(0.0, min(1.0, (px * bx + py * by) / (length * length)))
-            off = math.hypot(px - bx * t, py - by * t)
+        off = math.hypot(px, py) if length < 0.5 else abs(px * by - py * bx) / length
         if off > JOIN_BENT_M:
             return True
     return False
@@ -919,7 +939,8 @@ def _join_crossings(steps: list) -> list:
                 gap += steps[k].m
                 k += 1
             joined = [*group, *steps[j:k + 1]]
-            if (k < n and steps[k].kind == FACILITY_CROSSWALK and not _turned(st, steps[k])
+            if (k < n and steps[k].kind == FACILITY_CROSSWALK
+                    and not _turned_axes(_long_axis(group, 0, 1), _long_axis(steps, k, 1))
                     and not _bent([joined[0].p, *(x.q for x in joined)])):
                 group.extend(steps[j:k + 1])
                 j = k + 1
@@ -1236,11 +1257,16 @@ def _off_islands(g: Graph, start, end, a, b):
     return (resnap(start, a) if isl_a is not None else a), resnap(end, b)
 
 
+def _nonempty(steps: list) -> list:
+    """0 m 걸음을 뺀다. 모양이 있는 횡단보도는 남긴다 (OSM 횡단보도 점에서 차도를 건너는 선은 길이를 OSM 횡단보도 선이 갖는다)."""
+    return [st for st in steps if st.m > 0.05 or (st.kind == FACILITY_CROSSWALK and _flat_m(st.p, st.q) > 0.5)]
+
+
 def _pieces(steps: list) -> list:
     """같은 종류가 이어지는 걸음끼리 한 선으로: [종류, [[경도, 위도], ...], 거리 m] 목록."""
     pieces: list[list] = []
     prev = None   # 바로 앞 조각 (진짜 횡단보도끼리 방향이 꺾이면 한 선으로 잇지 않는다, CROSS_TURN_DEG)
-    for st in steps:
+    for i, st in enumerate(steps):
         split = (st.kind == FACILITY_CROSSWALK and prev is not None and prev.kind == FACILITY_CROSSWALK
                  and ((prev.road != -1 and st.road != -1 and _turned(prev, st))
                       or (pieces and pieces[-1][0] == st.kind and _bent([*pieces[-1][1], st.p, st.q]))))
@@ -1258,6 +1284,13 @@ def _pieces(steps: list) -> list:
             pieces[-1][2] += st.m
         else:
             pieces.append([st.kind, [st.p, st.q], st.m])
+    # 0 m 차도 건넘(OSM 횡단보도 점의 양쪽)이 든 횡단보도는 걸음 길이 합과 처음─끝 거리 중 큰 값. 합만 쓰면 모양보다 짧았다
+    # (숭실대입구역 31 m 면이 11.9 m로 나와 건너는 시간이 15초쯤 짧았다)
+    zero = [any(st.kind == FACILITY_CROSSWALK and st.m <= 0.05 and _flat_m(st.p, st.q) > 0.5 and st.p in pc[1] and st.q in pc[1]
+                for st in steps) if pc[0] == FACILITY_CROSSWALK else False for pc in pieces]
+    for pc, z in zip(pieces, zero):
+        if z:
+            pc[2] = max(pc[2], _flat_m(pc[1][0], pc[1][-1]))
     return pieces
 
 
@@ -1388,7 +1421,9 @@ def walk(start: tuple[float, float], end: tuple[float, float], depart: float | N
                     _split_crossing(steps, end_at[k], w)
                 elif w < 0:   # 횡단보도 없이 골목(차도)을 가로지른다: 표시 없는 건넘으로 끼운다 (시간은 그대로, 지도에만 다르게)
                     _split_crossing(steps, end_at[k], -w, PLAIN_CROSS)
-    steps = [st for st in steps if st.m > 0.05]
+    # 0 m 걸음은 버리되, 모양이 있는 횡단보도는 남긴다. OSM 횡단보도 점에서 차도를 건너는 선은 길이를 OSM 횡단보도 선이 갖고
+    # 0 m라, 버리면 횡단보도 모양이 빠지고 1 m 조각만 남아 지도 줄무늬가 엉뚱한 방향으로 그려졌다 (2026-12-05 숭실대입구역 31 m)
+    steps = _nonempty(steps)
     steps += [_Step(st.q, st.p, st.kind, st.m, st.road) for st in reversed(access(end, b, pb))]
     if g.sided:   # 선 중간에서 골목 가운데 선과 엇갈리는 곳 (출발·도착 자리에서 길까지 곧은 선 포함)
         _plain_crossings(g, steps)

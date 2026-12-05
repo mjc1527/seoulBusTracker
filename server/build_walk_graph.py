@@ -155,6 +155,9 @@ def _ew(e) -> float:
 
 
 DROP_NEAR_M = 40.0     # 큰길 가지를 안 건너게 하는 건 교차로 점에서 이 안에 그 가지를 건너는 횡단보도 자료가 하나도 없을 때만 (면은 교차로 가장자리 20~40 m에 그려진다)
+ARM_FAR_TOL_DEG = 50.0  # arm_far는 가지 쪽 자료만 보므로 건너는 방향을 조금 더 넓게 본다. 비스듬한 교차로의 진짜 면이 41~44도
+                        # 어긋나 40도에 걸렸는데, 전에는 반대쪽 가지의 면이 우연히 근거가 되어 살아 있었다 (2026-12-05 Fable, 강서 37.4917,126.8407)
+ARM_BACK_M = 5.0       # 교차로 점에서 가지 반대쪽으로 이보다 뒤에 있는 횡단보도는 그 가지를 건너는 것이 아니다 (arm_far)
 ZEBRA_NEAR_M = 15.0    # 횡단보도 자료(전국횡단보도표준데이터)의 자리가 큰길 가지에서 이 안이면 그 가지의 횡단보도로 본다
 
 
@@ -198,6 +201,11 @@ def _zebra_near(grid: dict, la: float, ln: float, within: float, cross: float | 
                 if d <= within and (best is None or d < best[0]):
                     best = (d, z)
     return best[1] if best else None
+
+
+def _zebra_m(z, la: float, ln: float) -> float:
+    """(위도, 경도)에서 횡단보도 자료 z까지(m). 면이면 건너는 선까지, 아니면 점까지."""
+    return _face_dist(z, la, ln) if len(z) > 5 and z[5] else math.hypot((z[0] - la) * M_LAT, (z[1] - ln) * M_LNG)
 
 
 def load_faces(path: str) -> list:
@@ -303,20 +311,32 @@ def add_sides(lat: list, lng: list, edges: list, flags: dict, zebras=None,
 
     def arm_far(u, i):
         """점 u 둘레 DROP_NEAR_M 안에 큰길 가지 i를 가로질러 건너는 횡단보도 자료(건너는 방향을 아는 것)가 있나
-        (면은 교차로 가장자리에 그려져 가지 점에서 조금 떨어져 있어도 이 가지를 건너는 길이다)."""
+        (면은 교차로 가장자리에 그려져 가지 점에서 조금 떨어져 있어도 이 가지를 건너는 길이다).
+        가지 쪽에 있는 것만 센다: 곧게 이어지는 큰길은 반대쪽 가지의 횡단보도도 건너는 방향이 같아, 교차로 북서쪽 횡단보도
+        하나로 남동쪽 가지에도 건너는 선이 생겼다 (2026-12-05 사용자 화면, 숭실대입구역 상도로 교차로: 횡단보도 없는 남동쪽을
+        지그재그로 건넜다. 31 m 면의 가운데가 교차로 점에서 가지 반대쪽으로 17 m)."""
         if not grid:
             return False
         a, b = edges[i][0], edges[i][1]
         v = b if a == u else a
         arm = math.degrees(math.atan2((lng[v] - lng[u]) * M_LNG, (lat[v] - lat[u]) * M_LAT))
         cross = (arm + 90.0) % 180.0
+        ux, uy = math.sin(math.radians(arm)), math.cos(math.radians(arm))   # 가지 방향 (동, 북)
+        # 가지 끝이 다른 교차로 점이면 그 너머의 횡단보도는 근거로 쓰지 않는다. 상·하행이 따로 그려진 큰길에서 12 m 이음선이
+        # 30 m 앞 옆길 횡단보도를 근거로 남아, 길 한가운데를 길 방향으로 25 m "건넜다" (2026-12-05 Fable 검증, 숭실대입구역)
+        ahead_is_junction = len({x[2] for x in inc[v]}) >= 3
         la, ln = lat[u] / 1e6, lng[u] / 1e6
         cy, cx = int(la // 0.0005), int(ln // 0.0005)
         for y in (cy - 1, cy, cy + 1):
             for x in (cx - 1, cx, cx + 1):
                 for z in grid.get((y, x), ()):
-                    if len(z) < 5 or z[4] is None or _axis_off(z[4], cross) > AXIS_TOL_DEG:
+                    if len(z) < 5 or z[4] is None or _axis_off(z[4], cross) > ARM_FAR_TOL_DEG:
                         continue   # 건너는 방향을 모르는 줄은 어느 길을 건너는지 몰라 멀리서는 근거로 쓰지 않는다 (2026-12-04 상도로62길 06-0000040999)
+                    along = (z[1] - ln) * M_LNG * ux + (z[0] - la) * M_LAT * uy
+                    if along < -ARM_BACK_M:
+                        continue   # 교차로 점에서 가지 반대쪽 (다른 가지를 건너는 횡단보도)
+                    if ahead_is_junction and along > edges[i][2] + ARM_BACK_M:
+                        continue   # 가지 끝의 다른 교차로 점 너머: 그 점의 가지를 건너는 횡단보도 (상·하행 교차로 점 사이 이음선)
                     d = _face_dist(z, la, ln) if len(z) > 5 and z[5] else math.hypot((z[0] - la) * M_LAT, (z[1] - ln) * M_LNG)
                     if d <= DROP_NEAR_M:
                         return True
@@ -346,10 +366,17 @@ def add_sides(lat: list, lng: list, edges: list, flags: dict, zebras=None,
                 out.append((clones[p - 1], clones[p], 0.0 if zebra else END_CROSS_M, 15 if marked else PLAIN_CROSS, 1, 0))
                 continue
             z = data.get(i)
-            if not marked and z is None:
+            if not marked:
                 other = edges[i][1] if edges[i][0] == u else edges[i][0]
-                if flags.get(other, 0) & 1 and edges[i][2] <= NEXT_ZEBRA_M:
-                    continue   # 교차로 바로 옆(30 m 안) 횡단보도 점에서 건넌다: 교차로 점에서 또 만들면 건넘이 겹친다
+                # 교차로 바로 옆(30 m 안) 횡단보도 점에서 건넌다: 교차로 점에서 또 만들면 건넘이 겹친다.
+                # 찾은 자료(z)가 그 횡단보도 점 쪽에 있으면 같은 횡단보도다. 전에는 자료가 잡히면 이 규칙을 건너뛰어,
+                # 진짜 횡단보도(OSM 점·면 31 m)를 두고 교차로 한가운데에 비스듬한 건넘이 하나 더 생겼다
+                # (2026-12-05 사용자 화면, 숭실대입구역 상도로 교차로: 회색 줄무늬가 길을 대각선으로 가로질렀다)
+                # 횡단보도 점: 표시(1)가 있거나 횡단보도 선(15)이 닿은 점. 한쪽 차로의 횡단보도 점은 표시 없이 선만 닿아 있었다
+                crossing_pt = flags.get(other, 0) & 1 or any(edges[k][3] == 15 for _, k, _ in inc[other])
+                if (crossing_pt and edges[i][2] <= NEXT_ZEBRA_M
+                        and (z is None or _zebra_m(z, lat[other] / 1e6, lng[other] / 1e6) <= _zebra_m(z, lat[u] / 1e6, lng[u] / 1e6))):
+                    continue
             # 면의 길이는 쓰지 않는다: 상·하행이 따로 그려진 큰길은 면 하나가 두 선을 함께 건넌다 (선마다 건너는 거리는 _ew)
             face = z is not None and len(z) > 5 and z[5]
             w = 0.0 if zebra else (z[2] if z is not None and z[2] > 0 and not face else _ew(edges[i]))
