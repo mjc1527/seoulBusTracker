@@ -631,3 +631,23 @@ def test_osm_walk_wait_uses_signal_guess_when_clock_cannot(monkeypatch):
     assert wait(37.51, 127.01, path, 0.0) is None
     clock = runornot_api._osm_wait(lambda _i: (lambda *a: 5.0), inters)
     assert clock(37.5001, 127.0001, path, 0.0) == 5.0
+
+
+def test_exit_time_replaces_the_indoor_piece_of_the_walk():
+    # 건물 안에서 출발하면 osmwalk가 입구까지의 조각(indoor)을 넣는다. 건물 나오는 시간이 들어가면 그 조각은 빼고 센다
+    # (2026-12-05 레지던스홀: 걷기 61초에 나오는 시간 60초를 그대로 더해 건물 안을 두 번 셌다)
+    def line(a, b, m, indoor=False):
+        props = {"distance": m, "facilityType": "11", **({"indoor": True} if indoor else {})}
+        return {"type": "Feature", "geometry": {"type": "LineString", "coordinates": [a, b]}, "properties": props}
+    walk = {"type": "FeatureCollection", "features": [
+        line([127.0, 37.5], [127.0, 37.50027], 30.0, indoor=True), line([127.0, 37.50027], [127.0, 37.50117], 100.0)]}
+    assert runornot_api.start_indoor_m(walk) == 30.0
+    s, t = (37.5, 127.0), (37.50117, 127.0)
+    none, _ = runornot_api.ground_times(s, t, walk, [], [], {}, {}, 0.0, 0.0)
+    out, info = runornot_api.ground_times(s, t, walk, [], [], {}, {}, 0.0, 60.0)
+    assert none["walk"] == pytest.approx(130 / 1.2, abs=1)      # 나오는 시간이 없으면 건물 안도 걷는 길로
+    assert out["walk"] == pytest.approx(60 + 100 / 1.2, abs=1)  # 있으면 그 시간 + 건물 밖 길만
+    assert info["walkM"] == 130                                 # 화면의 거리는 그대로
+    # 건물 안 조각이 맨 앞이 아니면(도착 쪽 건물) 빼지 않는다
+    back = {"type": "FeatureCollection", "features": list(reversed(walk["features"]))}
+    assert runornot_api.start_indoor_m(back) == 0.0

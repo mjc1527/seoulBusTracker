@@ -573,6 +573,19 @@ INSIDE_GAP_M = 35.0
 INSIDE_GUESS_SEC = 120.0   # 아직 잰 적 없는 건물의 나오는 시간 (화면의 INSIDE_GUESS_SEC과 같다)
 
 
+def start_indoor_m(walk_json: dict | None) -> float:
+    """걷는 길 맨 앞의 건물 안 조각(osmwalk가 "indoor": true로 표시) 길이 합(m). 없으면 0 (TMAP 길도 0)."""
+    total = 0.0
+    for f in (walk_json or {}).get("features", []):
+        if (f.get("geometry") or {}).get("type") != "LineString":
+            continue
+        props = f.get("properties") or {}
+        if not props.get("indoor"):
+            break
+        total += float(props.get("distance") or 0.0)
+    return total
+
+
 def ground_times(start: tuple[float, float], target: tuple[float, float], walk_json: dict | None, infos: list,
                  intersections: list, store: dict, received: dict, now: float, exit_sec: float = 0.0,
                  guess_inside: bool = False) -> tuple[dict, dict]:
@@ -601,6 +614,12 @@ def ground_times(start: tuple[float, float], target: tuple[float, float], walk_j
                     and distance_m(start[0], start[1], line[0][0], line[0][1]) > INSIDE_GAP_M)
     if inside_guess:
         exit_sec = INSIDE_GUESS_SEC
+    indoor_m = start_indoor_m(walk_json) if route is not None else 0.0
+    if exit_sec > 0 and indoor_m > 0:
+        # 건물 나오는 시간(잰 값·어림)에 건물 안에서 입구까지 걷는 것이 이미 들어 있다. 걷는 길의 건물 안 조각은 빼고 센다
+        # (2026-12-05: 건물 안에서 출발하면 osmwalk가 입구까지의 조각을 넣어 같은 구간을 두 번 셌다 — 레지던스홀 걷기 61초 + 60초)
+        flat_m = max(0.0, flat_m - indoor_m)
+        crosswalks = [c._replace(at_m=max(0.0, c.at_m - indoor_m)) for c in crosswalks]
     my_sec = times_by_speed(flat_m, exit_sec, crosswalks)
     # 신호를 알 수 없는 횡단보도는 위 계산에 없다. 한 곳마다 어림한 기다림(signal_wait.guess_wait)을 더한다.
     unknown_wait = sum(guesses)

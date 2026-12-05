@@ -675,3 +675,12 @@ def test_start_in_the_middle_of_the_road_can_use_the_other_sidewalk(tmp_path, mo
     here = (p["C"][0] + 1 * M, p["C"][1] + 50 * M / 0.7934)
     w = parse_tmap_route(osmwalk.walk(here, p["S"]))
     assert w.crossings == ()
+
+
+def test_walk_from_inside_a_building_marks_the_indoor_piece(tmp_path, monkeypatch):
+    # 건물 안 출발: 입구까지의 조각은 "indoor": true로 따로 (건물 나오는 시간과 겹쳐 세지 않게 — runornot_api.ground_times)
+    ll = _building_graph(tmp_path, monkeypatch)
+    feats = osmwalk.walk(ll(30, 30), ll(-12, 30))["features"]
+    assert feats[0]["properties"].get("indoor") is True and feats[0]["properties"]["facilityType"] == "11"
+    assert not any(f["properties"].get("indoor") for f in feats[1:])
+    assert not any(f["properties"].get("indoor") for f in osmwalk.walk(ll(-12, -50), ll(-12, 30))["features"])

@@ -297,6 +297,8 @@ def graph() -> Graph | None:
 
 WALK_MPS = 1.2              # 닿는 시각을 셀 때의 걷는 속도 (runornot.SPEEDS_MPS["walk"]와 같다)
 CROSS_WIDTH_M = {2: 12.0, 3: 18.0, 4: 25.0}   # 횡단보도 자료가 없을 때 길의 급마다 건너는 거리 어림
+INDOOR = "11in"             # 건물 안에서 입구까지 걷는 조각. 답에는 facilityType "11" + "indoor": true로 따로 낸다
+                            # (건물 나오는 시간이 들어가면 이 조각 대신 그 시간을 쓴다 — runornot_api.ground_times)
 PLAIN_CROSS = "16"          # 표시 없이 좁은 길을 건너는 선 (build_walk_graph.PLAIN_CROSS)
 MEDIAN_M = 20.0             # 횡단보도 사이를 이만큼 안에서 이어 건너면 한 번 건넌 것 (상·하행 사이 가운데, 회전 차로)
 SIDE_MIN_M = 3.0            # 큰길 가운데 선에서 이보다 떨어져야 어느 쪽인지 정한다
@@ -916,7 +918,7 @@ def walk(start: tuple[float, float], end: tuple[float, float], depart: float | N
         if c in via:
             e, inside, out_m = via[c]
             pe = [round(e[1], 7), round(e[0], 7)]
-            return ([_Step([p[1], p[0]], pe, "11", inside, 0)] if inside > 1 else []) + \
+            return ([_Step([p[1], p[0]], pe, INDOOR, inside, 0)] if inside > 1 else []) + \
                    ([_Step(pe, pc, "11", out_m, 0)] if out_m > 1 else [])
         return [_Step([p[1], p[0]], pc, "11", c[0], 0)] if c[0] > 1 else []
     direct = None   # 같은 선 위의 출발·도착: 그 선을 따라 곧장
@@ -982,7 +984,8 @@ def walk(start: tuple[float, float], end: tuple[float, float], depart: float | N
         pieces.append(["11", [[start[1], start[0]], [end[1], end[0]]], 0.0])
     total = sum(m for *_, m in pieces)
     features = [{"type": "Feature", "geometry": {"type": "LineString", "coordinates": coords},
-                 "properties": {"index": i, "distance": round(m, 1), "facilityType": kind, "source": "osm"}}
+                 "properties": {"index": i, "distance": round(m, 1), "facilityType": "11" if kind == INDOOR else kind,
+                                "source": "osm", **({"indoor": True} if kind == INDOOR else {})}}
                 for i, (kind, coords, m) in enumerate(pieces)]
     return {"type": "FeatureCollection", "features": features,
             "properties": {"totalDistance": round(total, 1), "source": "osm", "graph": g.built}}
