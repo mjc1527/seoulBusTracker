@@ -43,10 +43,10 @@ export function Answer({ result, goTo = null }) {
         {/* 갈 곳 이름만. 앞의 화살표는 뺐다 (2026-12-04 사용자). 이름이 길면 옆에 끼우지 않고 한마디 아래 한 줄로 */}
         {goTo && a.answer !== "far" && <span className={`ron-goto${goTo.length > GOTO_BESIDE ? " wide" : ""}`}>{goTo}</span>}
       </p>
-      {/* 신호를 맞춰 고른 길(서버 runornot_api.greener)이면 덧붙인다. 지도의 걷는 길이 TMAP 길과 다를 수 있어서 */}
-      {(a.detail?.length > 0 || a.greenRoute) && (
-        <p className="ron-rest">{[...(a.detail ?? []), ...(a.greenRoute ? ["🟢 신호 맞춘 길"] : [])].join(" | ")}</p>
-      )}
+      {a.detail?.length > 0 && <p className="ron-rest">{a.detail.join(" | ")}</p>}
+      {/* 신호를 맞춰 고른 길(서버 runornot_api.greener)이면 문장으로 따로 한 줄 (2026-12-05 사용자: "🟢 신호 맞춘 길" 대신).
+          지도의 걷는 길이 TMAP 길과 다를 수 있어서 알린다 */}
+      {a.greenRoute && <p className="ron-rest">횡단보도 신호에 걸리지 않아요</p>}
       {/* 위치가 많이 틀리면 답도 틀린다. 이것만은 접어 두지 않는다. 정류소가 아주 멀 때는 뜻이 없으니 뺀다. */}
       {a.answer !== "far" && result.position.accuracy > WARN_ACCURACY_M && (
         <p className="ron-caution">내 위치가 정확하지 않아요 (약 {Math.round(result.position.accuracy)} m 오차)</p>
