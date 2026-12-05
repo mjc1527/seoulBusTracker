@@ -39,7 +39,8 @@ const WALK_STYLE = { color: "#6b7280", weight: 5, opacity: 0.85, lineCap: "round
 // 사용자: 고속터미널역에서 내려 목적지까지 걷는 길이 출구에서 시작해 역과 끊어져 보였다)
 const UNDER_STYLE = { ...WALK_STYLE, weight: 4, opacity: 0.7, dashArray: "2 9" };
 const UNDER_MIN_M = 10; // 역 가운데와 길 끝이 이보다 가까우면 잇지 않는다
-const UNDER_MAX_M = 400; // 이보다 멀면 그 역의 출구가 아니다
+const UNDER_MAX_M = 800; // 이보다 멀면 그 역의 출구가 아니다. 큰 역은 출구가 멀다 (고속터미널: 7호선 가운데 ↔ 신반포로 쪽 출구 약 450 m)
+const UNDER_SAME_M = 50; // 내린 곳과 다음에 탈 곳이 이보다 가까우면 같은 역에서 갈아탄다 (걷는 길 없음)
 // 고른 경로를 그리는 색. 구간(버스 한 번)마다 하나씩 차례로 쓴다.
 const LEG_COLORS = ["#1e6fd9", "#9333ea", "#ea580c"];
 const DEST_COLOR = "#dc2626";
@@ -961,10 +962,17 @@ export default function MapView({
   useEffect(() => () => buildingRef.current?.shape.remove(), []);
 
   // 걸어갈 길의 회색 선들 (첫 정류소까지, 갈아타러 걷는 길, 마지막 → 목적지). 횡단보도 아이콘 아래에 깔린다.
-  // 지하철 구간의 타는 역·내리는 역 가운데 (출구에서 끝나는 걷는 길을 점선으로 잇는다)
-  const stations = (trip?.legs ?? [])
-    .filter((l) => l.mode === "subway")
-    .flatMap((l) => [L.latLng(l.board.lat, l.board.lng), L.latLng(l.alight.lat, l.alight.lng)]);
+  // 걷는 길이 붙는 지하철역 가운데 (출구에서 끝나는 걷는 길을 점선으로 잇는다). 같은 역에서 지하철끼리 갈아타면 걷는 길이
+  // 없으니 뺀다: 타는 역은 첫 구간이거나 앞 구간에서 내린 곳과 떨어져 있을 때, 내리는 역은 끝 구간이거나 다음 구간 타는 곳과 떨어져 있을 때
+  const legsNow = trip?.legs ?? [];
+  const apart = (a, b) => !a || !b || L.latLng(a.lat, a.lng).distanceTo([b.lat, b.lng]) > UNDER_SAME_M;
+  const stations = legsNow.flatMap((l, i) => {
+    if (l.mode !== "subway") return [];
+    const out = [];
+    if (apart(legsNow[i - 1]?.alight, l.board)) out.push(L.latLng(l.board.lat, l.board.lng));
+    if (apart(l.alight, legsNow[i + 1]?.board)) out.push(L.latLng(l.alight.lat, l.alight.lng));
+    return out;
+  });
   const stationsKey = stations.map((p) => `${p.lat},${p.lng}`).join("|");
   const linesKey = walkLines.map((p) => `${p.length}:${p[0]}:${p[p.length - 1]}`).join("|");
   useEffect(() => {
