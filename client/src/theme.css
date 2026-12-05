@@ -594,7 +594,8 @@ body {
 }
 
 /* 탄 뒤: 가야 할 정류소를 한 줄로, 옆으로 넘겨 본다 (2026-12-05 사용자: "숭실대중문앞 | 빈 칸 | 숭실대입구역", 빈 칸이 사이).
-   가로선 위에 정류소마다 점, 그 아래 이름과 남은 시간. 맨 앞은 방금 지난 정류소(흐리게), 그다음 빈 칸에 지금 자리 표시 */
+   가로선 위에 정류소마다 점, 그 아래 이름과 남은 시간. 맨 앞은 방금 지난 정류소(흐리게), 그다음 빈 칸에 지금 자리 표시.
+   줄은 이 구간에서 내릴 곳(갈아타기·내리기)에서 끝난다 */
 .trip-ride {
   margin-top: 6px;
 }
@@ -625,8 +626,8 @@ body {
   flex-direction: column;
   align-items: center;
   gap: 2px;
-  width: 76px;
-  padding: 22px 2px 0;
+  min-width: 56px;            /* 칸 너비는 이름에 맞춘다: 이름은 언제나 한 줄 (2026-12-05 사용자: 두 줄은 안 예쁘다) */
+  padding: 22px 8px 0;
   font-size: 13px;
   text-align: center;
   scroll-snap-align: start;
@@ -668,14 +669,8 @@ body {
 }
 
 .trip-ride-name {
-  display: -webkit-box;
-  width: 100%;
-  overflow: hidden;
   line-height: 1.25;
-  word-break: keep-all;
-  overflow-wrap: anywhere;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  white-space: nowrap;
 }
 
 .trip-ride-time {
@@ -695,7 +690,8 @@ body {
 
 /* 지금: 이름 없는 빈 칸. 선 위에 지금 자리 표시(속이 빈 큰 점)만 */
 .trip-ride-stops li.gap {
-  width: 44px;
+  min-width: 44px;
+  padding: 22px 0 0;
 }
 
 .trip-ride-stops li.gap::before {
@@ -724,18 +720,6 @@ body {
 
 .trip-ride-stops li.off .trip-ride-time {
   color: var(--ink);
-}
-
-/* 뒤 구간의 시작 (갈아타서 탈 차) */
-.trip-ride-stops li.leg {
-  font-size: 12px;
-  color: var(--ink-soft);
-}
-
-.trip-ride-stops li.leg::after {
-  border-radius: 3px;
-  background: #fff;
-  box-shadow: 0 0 0 2px #94a3b8;
 }
 
 .trip-ride-tag {

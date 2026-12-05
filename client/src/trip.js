@@ -75,10 +75,13 @@ export async function refreshFrontier(position, dest, stopId, candidates, exitSe
 // prev: 버스가 마지막으로 지난 정류소 { seq, id, name } (모르면 null). 화면이 "지금 prev와 stops[0] 사이"를 띄운다.
 // 내 위치는 보내지 않는다 (그래서 주소에 넣어도 된다).
 let mockRideStart = null; // 목 모드: 처음 경유 정류소를 물은 때
-export async function fetchRide({ routeId, vehId, boardSeq, alightId }) {
+// alightName은 목 모드만 쓴다 (내릴 곳에서 목록을 끊는다. 서버는 alightId로 끊는다)
+export async function fetchRide({ routeId, vehId, boardSeq, alightId, alightName }) {
   if (USE_MOCK) {
     // 서버처럼: 처음 물은 때부터 시간이 흐르면 버스가 정류소를 지나 간다 (지난 것은 빼고 마지막으로 지난 것이 prev)
-    const names = ["숭실대중문앞", "숭실대입구역", "상도역", "장승배기", "노량진역", "한강대교남단", "용산역", "서울역버스환승센터"];
+    const line = ["숭실대중문앞", "숭실대입구역", "상도역", "장승배기", "노량진역", "한강대교남단", "용산역", "서울역버스환승센터"];
+    const end = line.indexOf(alightName);
+    const names = end > 0 ? line.slice(0, end + 1) : line;
     mockRideStart ??= Date.now();
     const t = (Date.now() - mockRideStart) / 1000;
     const all = names.map((name, k) => ({ seq: boardSeq + k, id: `m${k}`, name, etaSec: k === 0 ? -1 : 90 + (k - 1) * 120 - t,
@@ -94,20 +97,6 @@ export async function fetchRide({ routeId, vehId, boardSeq, alightId }) {
   }
   const q = new URLSearchParams({ routeId, vehId, boardSeq: String(boardSeq), alightId });
   return getJson(`/api/ride?${q}`);
-}
-
-// 노선의 정류소 목록 (아직 타지 않은 뒤 구간의 정류소를 띄울 때). { routeId, routeName, stops: [{ seq, id, name, lat, lng }] }
-// 서버가 하루에 한 번만 서울시에 묻는다
-const routeStopsCache = new Map();
-export async function fetchRouteStops(routeId) {
-  if (USE_MOCK) return { routeId, stops: [] };
-  if (!routeStopsCache.has(routeId)) {
-    routeStopsCache.set(routeId, getJson(`/api/stops/${routeId}`).catch((e) => {
-      routeStopsCache.delete(routeId);
-      throw e;
-    }));
-  }
-  return routeStopsCache.get(routeId);
 }
 
 // ---------------------------------------------------------------- 지하철 (2026-12-02)
@@ -140,6 +129,10 @@ export function vehicleWord(leg) {
 // 지하철 구간의 달릴지 말지. 버스의 askRunOrNot과 같은 모양의 답이 온다 (busVehId 자리에 열차 번호).
 // from: 지하철에서 내려 갈아탈 때의 앞 구간. 같은 역이면 서버가 역 안 환승 거리로 센다 (땅 위로 나가지 않는다).
 export async function askRunOrNotSubway({ leg, position, exitSec, from }) {
+  if (USE_MOCK) {
+    const c = (await getJson("/mock-trip.json")).candidates.find((x) => isSubway(x.legs[0]));
+    return { ...c.first, stop: { id: leg.board.id, seq: null, name: leg.board.name } };
+  }
   const st = (s) => ({ id: s.id, name: s.name, lat: s.lat, lng: s.lng });
   const via = isSubway(from) ? { fromLine: from.line, fromStation: from.alight.name } : {};
   return getJson("/api/run-or-not-subway", {
@@ -154,7 +147,19 @@ export async function askRunOrNotSubway({ leg, position, exitSec, from }) {
 
 // 탄 열차가 내릴 역까지 지나는 역과 역마다 닿는 시간. 버스의 fetchRide와 같은 모양으로 바꿔 돌려준다.
 // sinceBoardSec: 탄 뒤 지난 초. 서버가 탄 열차를 위치 응답에서 못 찾으면 이것으로 어림한다.
+let mockTrainStart = null; // 목 모드: 처음 탄 열차의 역을 물은 때
 export async function fetchSubwayRide({ leg, trainNo, sinceBoardSec }) {
+  if (USE_MOCK) {
+    // 서버처럼: 시간이 흐르면 열차가 역을 지나 간다. 역 사이 100초
+    mockTrainStart ??= Date.now();
+    const t = (Date.now() - mockTrainStart) / 1000;
+    const names = leg.stations?.length ? leg.stations : [leg.board.name, leg.alight.name];
+    const at = Math.min(names.length - 2, Math.floor(t / 100));
+    const stops = names.slice(at + 1).map((name, k) => ({
+      name, seq: k + 1, id: name, etaSec: Math.max(0, Math.round((at + 1 + k) * 100 - t)), estimated: true,
+    }));
+    return { alightSeq: stops.length || null, stops, trainAt: names[at], prev: { name: names[at] } };
+  }
   const q = new URLSearchParams({ line: leg.line, trainNo: trainNo ?? "0", board: leg.board.name, alight: leg.alight.name });
   if (sinceBoardSec != null) q.set("sinceBoard", String(Math.min(7200, Math.max(0, Math.round(sinceBoardSec)))));
   const data = await getJson(`/api/subway-ride?${q}`);
@@ -166,6 +171,7 @@ export async function fetchSubwayRide({ leg, trainNo, sinceBoardSec }) {
 // 노선 전체의 선 (열차를 누르면 점선으로 그린다). { path: [[[위도, 경도], [위도, 경도]], ...] } — 이웃한 두 역마다 한 토막
 // at·to(역 이름)를 주면 at역 → to역의 길 { path: [[위도, 경도], ...] } (열차가 탈 역까지 오는 길)
 export async function fetchSubwayLine(line, at, to) {
+  if (USE_MOCK) return { path: [] };
   const q = new URLSearchParams({ line });
   if (at && to) {
     q.set("at", at);
@@ -176,6 +182,7 @@ export async function fetchSubwayLine(line, at, to) {
 
 // 노선의 열차 위치를 지도에 놓을 수 있는 모양(버스와 같은 칸)으로. [{ vehId, lat, lng, bearing, ... }]
 export async function fetchTrains(line) {
+  if (USE_MOCK) return [{ vehId: "7352", plate: "7352", lat: 37.4962, lng: 126.9545, bearing: 120, stopped: false }];
   const data = await getJson(`/api/trains?line=${encodeURIComponent(line)}`);
   return (data.trains ?? []).map((t) => ({
     vehId: t.trainNo,
