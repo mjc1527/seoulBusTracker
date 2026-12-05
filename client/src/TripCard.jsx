@@ -23,6 +23,7 @@ import { closeJudge, judgeStats, openJudge, updateJudge } from "./judge.js";
 import { paceMeter } from "./mypace.js";
 import { report } from "./report.js";
 import { crossingWatch } from "./crossingWatch.js";
+import { trimWalk } from "./walkTrim.js";
 import { fetchBuses } from "./api.js";
 import {
   ALIGHT_NOTICE_M,
@@ -107,6 +108,9 @@ const SNIFF_MPS = 4.5;            // 16 km/h. 뛰는 사람보다 빠르다
 const SNIFF_TIMES = 2;
 const ARRIVED_M = 40;             // 목적지에서 이만큼 안이면 도착이다
 const ARRIVED_STAY_MS = 15_000;   // 탄 채로(아직 안 내렸다고 아는 채로) 닿았으면 이만큼 머물러야 도착 (지나가는 버스에서 끝내지 않게)
+const OFF_AT_M = 40;              // 마지막 구간: 내릴 곳에서 이만큼 안에 들면 "내려서 걸으세요"로 바꾼다 (2026-12-05 실제 서비스 시험:
+                                  // 내려서 걷는 내내 "다음에 내려요, 1정거장 남았어요"였다)
+const ARRIVED_SHOW_MS = 120_000;  // 도착 판을 이만큼 띄워 두고 첫 화면으로 돌아간다
 const LOST_AT_STOP_MS = 40_000; // 정류장에서 맨 앞 버스가 목록에서 빠져도 이만큼은 "놓쳤어요"라고 하지 않는다 (30초 확인 두 번째에 판단)
 
 export default function TripCard({ onPosition, onTripChange }) {
@@ -185,6 +189,13 @@ export default function TripCard({ onPosition, onTripChange }) {
   }
   // 저절로 경로나 탈 버스가 바뀌었을 때 카드 위에 잠깐(FLASH_MS) 띄우는 한 줄. { text, at }
   const [flash, setFlash] = useState(null);
+  // 목적지에 도착했다: { name }. 안내를 끝내고 처음 찾은 경로 목록 대신 이 판을 띄운다 (2026-12-05 실제 서비스 시험:
+  // 남성역에 닿았는데 숭실대에서 찾았던 "742 숭실대중문앞에서 타요" 목록이 다시 나왔다)
+  const [arrived, setArrived] = useState(null);
+  // 마지막 구간에서 내린 뒤 목적지까지 남은 거리(m). 내리기 전이면 null
+  const [endLeftM, setEndLeftM] = useState(null);
+  const offRef = useRef(false); // 마지막 구간에서 내릴 곳에 닿았는가 (위치를 받는 함수가 처음 렌더의 값을 쥐고 있어 ref로)
+  const offAtMRef = useRef(0); // 내린 뒤 걷는 길을 따라 지나온 거리
 
   // 즐겨찾기 목적지 (최대 5개, favorites.js의 MAX_FAVORITES). 첫 화면에 카드로, 도착 줄의 별로 넣고 뺀다. 잠금화면 알림에서 바로 연다.
   const [favs, setFavs] = useState(loadFavorites);
@@ -238,6 +249,14 @@ export default function TripCard({ onPosition, onTripChange }) {
     const timer = setTimeout(() => setFlash(null), FLASH_MS);
     return () => clearTimeout(timer);
   }, [flash]);
+  useEffect(() => {
+    if (!arrived) return;
+    const timer = setTimeout(() => setArrived(null), ARRIVED_SHOW_MS);
+    return () => clearTimeout(timer);
+  }, [arrived]);
+  useEffect(() => {
+    if (dest) setArrived(null); // 새 목적지를 고르면 도착 판을 치운다
+  }, [dest]);
   // 버스를 탔다: { legIndex, vehId }. 탄 뒤에는 지도에 버스를 띄우지 않고 경유 정류소와 도착 시각을 보여 준다.
   const [onBoard, setOnBoard] = useState(null);
   const [rideStops, setRideStops] = useState(null); // { alightSeq, stops, at } 경유 정류소
@@ -921,6 +940,9 @@ export default function TripCard({ onPosition, onTripChange }) {
     lastStopsRef.current = null;
     setBuilding(null);
     setMini(false);
+    setEndLeftM(null);
+    offRef.current = false;
+    offAtMRef.current = 0;
   }
 
   // 안내를 처음 시작할 때 내 위치가 건물 안인지 본다. 건물 안 = 위치 오차가 크다(GPS가 잘 안 잡힌다), 또는 이 장소에
@@ -1303,7 +1325,10 @@ export default function TripCard({ onPosition, onTripChange }) {
     const g = guideRef.current;
     if (!now || !g) return;
     if (arrive(now, position)) return;
-    if (now.done) return;
+    if (now.done) {
+      walkingOff(now, g, position);
+      return;
+    }
     // 건물 밖으로 나왔으면(오차가 작아지고 조금 움직였다) 건물 아이콘을 치운다. measureExit과 같은 기준이다.
     const b = buildingRef.current;
     // 걷는 길로 어림한 건물(byRoute)은 오차가 작은 채로 건물 안을 걸을 수 있어서 이 기준을 쓰지 않는다 (위의 효과가 치운다)
@@ -1355,9 +1380,35 @@ export default function TripCard({ onPosition, onTripChange }) {
       if (Date.now() - arriveSinceRef.current < ARRIVED_STAY_MS) return false;
     }
     tell(`${d.name}에 도착했어요.`, BUZZ.notice);
-    endRide();
-    setFlash({ text: "도착했어요. 안내를 끝냈습니다.", at: Date.now() });
+    // 안내를 끝내고 목적지·찾은 경로도 비운다. 남겨 두면 처음 찾은 경로 목록(출발지 기준)이 다시 나왔다
+    reset();
+    setWord(""); // 검색칸에 다 온 목적지 이름이 남아 있으면 또 찾으라는 것처럼 보인다
+    setArrived({ name: d.name });
     return true;
+  }
+
+  // 마지막 구간에서 내릴 때가 된 뒤: 내릴 곳에 닿았으면 "내려서 걸으세요"로 바꾸고, 그 뒤로는 목적지까지 남은 거리를 센다.
+  // 남은 거리는 걷는 길(endPath)을 따라 잰다(지도의 회색 선을 지우는 것과 같은 방식). 길에서 벗어났으면 곧은 거리
+  function walkingOff(now, g, position) {
+    const leg = g.legs[now.legIndex];
+    if (!offRef.current) {
+      if (!leg || distanceTo(position, leg.alight) > OFF_AT_M) return;
+      offRef.current = true;
+    }
+    const d = destRef.current;
+    const path = g.endPath;
+    let left = null;
+    const cut = (path?.length ?? 0) >= 2 ? trimWalk(path, position, offAtMRef.current) : null;
+    if (cut) {
+      offAtMRef.current = cut.atM;
+      left = 0;
+      for (let k = 1; k < cut.path.length; k++) {
+        left += distanceTo({ lat: cut.path[k - 1][0], lng: cut.path[k - 1][1] }, { lat: cut.path[k][0], lng: cut.path[k][1] });
+      }
+    } else if (d) {
+      left = distanceTo(position, d);
+    }
+    if (left != null) setEndLeftM(Math.round(left / 10) * 10);
   }
 
   // 판정이 맞았으면 잠깐 알린다 (모으는 재미. 맞은 수는 첫 화면의 🎯에 쌓인다, judge.js)
@@ -1474,6 +1525,16 @@ export default function TripCard({ onPosition, onTripChange }) {
 
   // ---------------------------------------------------------------- 화면
   const plannedAt = front?.at ?? plan?.plannedAt ?? Date.now();
+  // 시간 막대를 어디부터 그릴까(초). 탄 뒤에는 지나간 걷기·기다림을 빼고 탄 구간도 흘러간 만큼 줄인다.
+  // 내린 뒤에는 남은 걷기만 (2026-12-05 실제 서비스 시험: 타고 가는 내내, 내린 뒤에도 "7분 버스"가 그대로였다)
+  const barFrom = (() => {
+    if (!ride || !guide || !(riding || ride.done)) return 0;
+    const leg = guide.legs[ride.legIndex];
+    if (leg?.boardInSec == null || leg.alightInSec == null) return 0;
+    if (ride.done && endLeftM != null) return leg.alightInSec;
+    const spent = (Date.now() - plannedAt) / 1000;
+    return Math.min(leg.alightInSec, Math.max(leg.boardInSec, spent));
+  })();
   const routeKey = (c) => c.legs.map((l) => l.routeName).join(">");
   const others = sameWay(candidates.map((c, i) => ({ c, i })).filter(({ c }) => !guide || routeKey(c) !== routeKey(guide)));
   const backups = front && ride?.legIndex === 0 && !riding && !ride.done ? front.options.slice(1, 3) : []; // 탄 뒤·내릴 때는 보이지 않는다
@@ -1646,6 +1707,18 @@ export default function TripCard({ onPosition, onTripChange }) {
           {flash.text}
         </p>
       )}
+      {arrived && !dest && (
+        <div className="ron-head trip-alight trip-arrived" role="status">
+          <p className="trip-alight-head">
+            <span className="ron-icon">🏁</span>
+            도착했어요
+          </p>
+          <p className="trip-alight-sub">{arrived.name}</p>
+          <button type="button" className="trip-arrived-close" aria-label="닫기" onClick={() => setArrived(null)}>
+            ×
+          </button>
+        </div>
+      )}
       {ride && topBox && (
         // 완충 박스: 방금 "못 탐"으로 빠진 차. 정말 놓쳤는지는 곧 다시 본다. 그 사이 쫓아갈지는 사용자가 정한다
         <p className="trip-box" role="status">
@@ -1671,7 +1744,7 @@ export default function TripCard({ onPosition, onTripChange }) {
                 : `약 ${guide.apiMinutes}분 예상`}
             </span>
           </p>
-          <TimeBar c={guide} />
+          <TimeBar c={guide} from={barFrom} />
           <ol className="trip-legs">
             {guide.legs.map((leg, i) => (
               <li key={i} className={i === ride.legIndex ? "now" : i < ride.legIndex ? "past" : ""}>
@@ -1686,6 +1759,7 @@ export default function TripCard({ onPosition, onTripChange }) {
               endWalkSec={guide.endWalkSec}
               endPath={guide.endPath}
               dest={dest}
+              leftM={endLeftM}
             />
           ) : riding ? (
             <RideStops leg={guide.legs[ride.legIndex]} data={rideStops} transfer={ride.legIndex < guide.legs.length - 1} />
@@ -2114,11 +2188,16 @@ function Candidate({ c, at, picked, onPick }) {
 //            기다림 = 버스가 오기까지 남은 것. 다 늦는 답이면 기다림이 없다
 //   갈아탈 때 걷기 = 내린 곳 → 다음 정류소(역 안 포함), 기다림 = waitSec
 //   마지막   걷기 = 내린 곳 → 목적지 (endWalkSec)
-function timeParts(c) {
+// from: 이 시각(초, 출발 기준) 앞은 지나갔으니 빼고 그린다. 걸친 조각은 남은 만큼만
+function timeParts(c, from = 0) {
   if (c?.totalSec == null) return null;
   const parts = [];
+  let at = 0; // 조각이 시작하는 시각
   const add = (kind, sec, leg) => {
-    if (sec != null && sec >= 30) parts.push({ kind, sec, leg });   // 30초 안 되는 조각은 그리지 않는다
+    if (sec == null || sec <= 0) return;
+    at += sec;
+    const left = Math.min(sec, at - from);
+    if (left >= 30) parts.push({ kind, sec: left, leg });   // 30초 안 되는 조각은 그리지 않는다
   };
   let t = 0; // 지금까지 센 시각
   for (const leg of c.legs) {
@@ -2142,8 +2221,8 @@ function partColor(leg) {
   return "#33a23d";
 }
 
-function TimeBar({ c }) {
-  const parts = timeParts(c);
+function TimeBar({ c, from = 0 }) {
+  const parts = timeParts(c, from);
   if (!parts?.length) return null;
   const label = (p) => `${Math.max(1, Math.round(p.sec / 60))}분`;
   const what = (p) =>
@@ -2264,9 +2343,21 @@ function LegChain({ legs }) {
 // 내릴 때가 됐다 (마지막 구간). 다른 안내와 같은 색 판에 "다음에 내려요"·"곧 내려요"와 내릴 곳·남은 정거장 수를,
 // 판 밑에 내려서 목적지까지 걷는 길 한 줄을 둔다 (2026-12-04 사용자: "🏁 곧 내려요"만 크게 있어 어디서 내리는지 몰랐다)
 // 남은 정거장: 마지막으로 받은 경유 정류소에서 아직 닿지 않은 것(내릴 곳 포함). 못 받았으면 내릴 곳 이름만
-function AlightSoon({ leg, stops, endWalkSec, endPath, dest }) {
+// leftM: 내릴 곳에 닿은 뒤(내린 뒤) 목적지까지 남은 거리. 그때는 "내려서 걸으세요"와 남은 거리만 보여 준다 (2026-12-05)
+function AlightSoon({ leg, stops, endWalkSec, endPath, dest, leftM = null }) {
   useTick(10_000);
   const sub = isSubway(leg);
+  if (leftM != null) {
+    return (
+      <div className="ron-head trip-alight trip-off" role="status">
+        <p className="trip-alight-head">
+          <span className="ron-icon">🚶</span>
+          내려서 걸으세요
+        </p>
+        <p className="trip-alight-sub">{dest?.name ?? "목적지"}까지 {meters(leftM)}</p>
+      </div>
+    );
+  }
   let left = null;
   if (stops?.stops?.length) {
     const passed = (Date.now() - stops.at) / 1000;

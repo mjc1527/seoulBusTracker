@@ -77,7 +77,11 @@ export default function App() {
   // 지도에 그릴 것 { dest, legs }. 목적지를 고르면 목적지를, 경로까지 고르면 그 경로도 그린다.
   // 바뀔 때만 새로 만든다(지도가 다시 그리고, 내 위치와 함께 보이게 다시 맞춘다).
   const dest = trip?.dest ?? null;
-  const drawn = useMemo(() => (dest ? { dest, legs: legs ?? [] } : null), [legs, dest]);
+  // legAt·onBus: 지금 몇 번째 구간인가, 그 차에 타 있는가. 지도가 지나온 노선 선을 지우고 탄 구간은 지나온 만큼 자른다.
+  // (2026-12-05 실제 서비스 시험: 이 둘을 넘기지 않아 선이 한 번도 잘리지 않았다)
+  const legAt = trip?.legAt ?? null;
+  const onBus = Boolean(trip?.onBus);
+  const drawn = useMemo(() => (dest ? { dest, legs: legs ?? [], legAt, onBus } : null), [legs, dest, legAt, onBus]);
 
   // 내 위치 ({ lat, lng, accuracy }). 지도에 파란 점으로 찍는다. 이 브라우저 안에서만 쓰고 서버로 보내지 않는다.
   // 화면을 열면 한 번 청해서 내 주변부터 보여 준다. (처음 열 때 브라우저가 위치 권한을 묻는다)

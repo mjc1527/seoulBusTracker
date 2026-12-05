@@ -679,9 +679,17 @@ body {
   color: var(--ink-soft);
 }
 
-/* 방금 지난 정류소 */
+/* 방금 지난 정류소. 이름이 길면 줄인다: 길게 다 보여 주면 가장 중요한 다음 정류소가 오른쪽 끝에서 잘렸다
+   (2026-12-05 실제 서비스 시험: "사당롯데캐슬골든포레.사당해그린" 때문에 "신남성초등…"이 잘렸다) */
 .trip-ride-stops li.prev {
+  max-width: 88px;
   color: var(--ink-soft);
+}
+
+.trip-ride-stops li.prev .trip-ride-name {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .trip-ride-stops li.prev::after {

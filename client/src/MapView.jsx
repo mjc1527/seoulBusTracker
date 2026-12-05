@@ -20,6 +20,7 @@ const MAX_GLIDE_M = 2000; // 이보다 멀리 뛰면 이동이 아니라 초기�
 // 내 위치 표시
 const LOCATE_ZOOM = 16;
 const FOLDED_ZOOM = 17; // 휴대폰에서 카드를 접으면 내 위치를 이만큼 확대해 보여 준다 (주변 길과 정류소가 보이는 정도) // "내 위치" 단추를 눌렀을 때 적어도 이만큼은 확대한다 (정류소와 길이 보이는 정도)
+const FOLLOW_PAUSE_MS = 30_000; // 손으로 지도를 끈 뒤 이만큼은 타고 가는 동안에도 내 위치로 옮기지 않는다
 const ME_COLOR = "#1e6fd9";
 const ME_ICON = L.divIcon({
   className: "me-icon",
@@ -475,6 +476,25 @@ export default function MapView({
   // 사용자가 손으로 확대·축소했는가 (두 손가락, 휠, 두 번 누르기, +/− 단추). 새 경로에 맞추면 다시 false.
   // 그랬으면 카드를 접을 때 배율을 바꾸지 않는다 (2026-12-03 폰: 확대해 둔 지도를 접을 때 또 확대했다)
   const userZoomedRef = useRef(false);
+  const userMovedAtRef = useRef(0); // 사용자가 손으로 지도를 끈 때(ms). 그 뒤 잠깐은 지도를 내 위치로 옮기지 않는다
+  const tripRef = useRef(trip);
+  tripRef.current = trip;
+  // 차에 타 있는 동안 내 위치가 보이는 곳(카드가 가리지 않는 곳) 밖으로 나가면 지도를 옮겨 따라간다 (2026-12-05 실제 서비스 시험).
+  // 화면 안에 있으면 옮기지 않는다(지도가 계속 흔들리지 않게). 손으로 지도를 끌었으면 FOLLOW_PAUSE_MS 동안은 두고 본다
+  function keepMeInView(map, at) {
+    if (!tripRef.current?.onBus || Date.now() - userMovedAtRef.current < FOLLOW_PAUSE_MS) return;
+    const pad = cardPadding(map);
+    const size = map.getSize();
+    const p = map.latLngToContainerPoint(at);
+    const [left, top] = pad.paddingTopLeft;
+    const [right, bottom] = pad.paddingBottomRight;
+    if (p.x >= left && p.y >= top && p.x <= size.x - right && p.y <= size.y - bottom) return;
+    // 보이는 칸의 가운데로 옮긴다: 지도 가운데에서 보이는 칸 가운데까지 어긋난 만큼 더해 준다
+    const dx = (left - right) / 2;
+    const dy = (top - bottom) / 2;
+    const center = map.containerPointToLatLng(p.subtract(L.point(dx, dy)));
+    map.panTo(center, { animate: !document.hidden });
+  }
   const wantPathRef = useRef(false); // 지금 버스가 골라져 있는가 (팝업이 열려 있는가)
   const targetVehIdRef = useRef(targetVehId);
   targetVehIdRef.current = targetVehId;
@@ -523,6 +543,7 @@ export default function MapView({
     box.addEventListener("dblclick", touched);
     box.addEventListener("touchstart", (e) => e.touches.length >= 2 && touched(), { passive: true });
     box.querySelector(".leaflet-control-zoom")?.addEventListener("click", touched);
+    map.on("dragstart", () => (userMovedAtRef.current = Date.now()));
 
     // 앱으로 돌아오면 지도를 한 번 다시 그린다 (2026-12-03 폰: 잠금화면·다른 앱에서 돌아오니 선이 아주 굵고 지도가 흐렸다).
     // 뒤에 있는 동안은 화면 그리기(requestAnimationFrame)가 멈춰서, 확대 애니메이션이 중간에 멈춘 채 선과 타일을
@@ -795,13 +816,16 @@ export default function MapView({
         return;
       }
       // 노선 선은 받아 와야 한다. 오기 전에는 두 정류소를 잇는 점선을 그려 둔다.
+      // 점선도 지나온 구간이면 지우고 탄 구간이면 지나온 만큼 자른다 (노선 선을 끝내 못 받으면 이것이 그 구간의 선이다)
       const guess = L.polyline([board, alight], { color, weight: 3, opacity: 0.6, dashArray: "6 6", interactive: false }).addTo(layer);
+      keep(i, guess, [board, alight]);
       loadPathRef.current?.(leg.routeId)
         .then((path) => {
           if (cancelled) return;
           const part = slicePath(path, board, alight);
           if (!part) return; // 경로에서 두 정류소를 찾지 못했다. 점선을 그대로 둔다
           guess.remove();
+          routeTrimRef.current = routeTrimRef.current.filter((r) => r.line !== guess);
           keep(i, L.polyline(part, { color, weight: 6, opacity: 0.8, interactive: false }).addTo(layer), part);
         })
         .catch(() => {}); // 경로를 못 받으면 점선을 그대로 둔다
@@ -831,6 +855,7 @@ export default function MapView({
       centeredRef.current = true;
       map.setView(at, Math.max(map.getZoom(), LOCATE_ZOOM));
     }
+    keepMeInView(map, at);
     if (meRef.current) {
       meRef.current.ring.setLatLng(at).setRadius(radius);
       meRef.current.dot.setLatLng(at);

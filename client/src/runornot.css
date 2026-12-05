@@ -588,3 +588,11 @@
 .trip-alight-head { margin: 0; font-size: 28px; font-weight: 800; letter-spacing: -1px; line-height: 1.2; }
 .trip-alight-sub { margin: 6px 0 0; font-size: 16px; font-weight: 600; letter-spacing: 0; opacity: 0.9; }
 .trip-alight-walk { margin: 10px 2px 0; font-size: 15px; font-weight: 600; }
+/* 내린 뒤 목적지까지 걷는 중: "걸으세요" 답과 같은 초록 */
+.trip-alight.trip-off { background: linear-gradient(135deg, #059669, #22c55e); }
+/* 목적지에 도착했다 (TripCard.jsx의 arrived) */
+.trip-arrived { position: relative; padding-right: 48px; background: linear-gradient(135deg, #059669, #22c55e); }
+.trip-arrived-close {
+  position: absolute; top: 12px; right: 12px; width: 32px; height: 32px; border: 0; border-radius: 50%;
+  background: rgba(255, 255, 255, 0.2); color: #fff; font-size: 18px; line-height: 32px; cursor: pointer;
+}
