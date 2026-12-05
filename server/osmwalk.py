@@ -363,6 +363,9 @@ INDOOR = "11in"             # 건물 안에서 입구까지 걷는 조각. 답�
                             # (건물 나오는 시간이 들어가면 이 조각 대신 그 시간을 쓴다 — runornot_api.ground_times)
 PLAIN_CROSS = "16"          # 표시 없이 좁은 길을 건너는 선 (build_walk_graph.PLAIN_CROSS)
 MEDIAN_M = 20.0             # 횡단보도 사이를 이만큼 안에서 이어 건너면 한 번 건넌 것 (상·하행 사이 가운데, 회전 차로)
+CROSS_TURN_DEG = 60.0       # 이어지는 두 횡단보도의 건너는 방향이 이보다 다르면 다른 길을 건너는 것: 묶지 않는다.
+                            # 2026-12-05 사당로 숭실대후문: 옆 골목 어귀(보행등 없음)와 사당로(보행등 있음)를 잇달아 건너는 것이
+                            # 60 m 대각선 횡단보도 하나로 묶여 "신호등 없음"이 됐다
 SIDE_MIN_M = 3.0            # 큰길 가운데 선에서 이보다 떨어져야 어느 쪽인지 정한다
 MATCH_M = 40.0              # 끼워 넣을 실제 횡단보도는 큰길 구간에서 이 거리 안
 OVERSHOOT_MAX_M = 80.0      # 구간 끝을 지나 이보다 더 가야 하는 횡단보도는 쓰지 않는다
@@ -787,6 +790,22 @@ def _split_crossing(steps: list, i: int, w: float) -> None:
     steps.insert(i + 1, _Step(a, b, FACILITY_CROSSWALK, cut1 + cut2, 1))
 
 
+def _axis(st) -> float | None:
+    """조각의 방향 (북쪽에서 시계 방향 0~180도, p·q = [경도, 위도]). 0.5 m보다 짧으면 None."""
+    dy = (st.q[1] - st.p[1]) * 111_320.0
+    dx = (st.q[0] - st.p[0]) * 111_320.0 * math.cos(math.radians(st.p[1]))
+    return None if math.hypot(dx, dy) < 0.5 else math.degrees(math.atan2(dx, dy)) % 180.0
+
+
+def _turned(a, b) -> bool:
+    """두 횡단보도 조각의 건너는 방향이 CROSS_TURN_DEG보다 다른가 (방향을 모르면 False)."""
+    x, y = _axis(a), _axis(b)
+    if x is None or y is None:
+        return False
+    d = abs(x - y) % 180.0
+    return min(d, 180.0 - d) > CROSS_TURN_DEG
+
+
 def _join_crossings(steps: list) -> list:
     """횡단보도 선 사이가 MEDIAN_M 안의 보도뿐이면 (상·하행 사이 가운데·회전 차로 섬) 한 횡단보도로 묶는다.
     길이는 건너는 선과 그 사이를 모두 더한 것이다. TMAP처럼 큰 교차로를 건너는 긴 횡단보도 하나가 된다.
@@ -805,13 +824,13 @@ def _join_crossings(steps: list) -> list:
             while k < n and steps[k].kind != FACILITY_CROSSWALK and gap + steps[k].m <= MEDIAN_M:
                 gap += steps[k].m
                 k += 1
-            if k < n and steps[k].kind == FACILITY_CROSSWALK:
+            if k < n and steps[k].kind == FACILITY_CROSSWALK and not _turned(st, steps[k]):
                 group.extend(steps[j:k + 1])
                 j = k + 1
             else:
                 break
         for x in group:   # 사이의 보도도 횡단보도로 쳐서 모양은 그대로 두고 한 선으로 이어지게 한다
-            out.append(_Step(x.p, x.q, FACILITY_CROSSWALK, x.m, 0))
+            out.append(_Step(x.p, x.q, FACILITY_CROSSWALK, x.m, 0 if x.kind == FACILITY_CROSSWALK else -1))
         i = j
     return out
 
@@ -1242,8 +1261,12 @@ def walk(start: tuple[float, float], end: tuple[float, float], depart: float | N
         steps = _join_crossings(steps)
     # 같은 종류가 이어지는 것끼리 한 선으로
     pieces: list[list] = []
+    prev = None   # 바로 앞 조각 (진짜 횡단보도끼리 방향이 꺾이면 한 선으로 잇지 않는다, CROSS_TURN_DEG)
     for st in steps:
-        if pieces and pieces[-1][0] == st.kind and pieces[-1][1][-1] == st.p:
+        split = (st.kind == FACILITY_CROSSWALK and prev is not None and prev.kind == FACILITY_CROSSWALK
+                 and prev.road != -1 and st.road != -1 and _turned(prev, st))
+        prev = st
+        if pieces and pieces[-1][0] == st.kind and pieces[-1][1][-1] == st.p and not split:
             pieces[-1][1].append(st.q)
             pieces[-1][2] += st.m
         else:

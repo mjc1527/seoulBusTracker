@@ -660,6 +660,18 @@ def test_joined_crossing_keeps_its_shape():
     assert [s.kind for s in out] == ["15"] * 3 and out[1].p == [127.0001, 37.5]   # 꺾인 모양 그대로, 셋 다 횡단보도
 
 
+def test_crossings_in_different_directions_are_not_joined():
+    # 2026-12-05 사당로 숭실대후문: 옆 골목 어귀(동쪽으로)를 건너고 바로 사당로(남쪽으로)를 건너는 것이 한 횡단보도로 묶였다
+    east = _step([127.0, 37.5], [127.00015, 37.5], kind="15", road=0, m=13)
+    walk = _step([127.00015, 37.5], [127.0002, 37.5], kind="11", road=0, m=5)
+    south = _step([127.0002, 37.5], [127.0002, 37.49978], kind="15", road=0, m=25)
+    assert osmwalk._turned(east, south) and not osmwalk._turned(east, east)
+    out = osmwalk._join_crossings([east, walk, south])
+    assert [s.kind for s in out] == ["15", "11", "15"]   # 사이의 보도는 그대로 걷는 길
+    tilted = _step([127.0002, 37.5], [127.00032, 37.49992], kind="15", road=0, m=13)   # 약 40도: 가운데 섬에서 조금 꺾인 같은 건넘
+    assert not osmwalk._turned(east, tilted)
+
+
 def test_start_is_not_snapped_onto_a_crosswalk(tmp_path, monkeypatch):
     p = _graph(tmp_path, monkeypatch)
     g = osmwalk.graph()
