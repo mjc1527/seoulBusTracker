@@ -125,6 +125,8 @@ export default function TripCard({ onPosition, onTripChange }) {
   const [ride, setRide] = useState(null); // 안내 중 { legIndex, answer, position, exitSec, askedAt, done }
   // 걸어서만 가는 길을 안내 중인가 (2026-12-04). 길은 plan.walk (서버 trip_api._walk_only: 실제 걷는 길 + 횡단보도 신호 대기)
   const [walking, setWalking] = useState(false);
+  const [walkLeftM, setWalkLeftM] = useState(null); // 걸어서만 갈 때 목적지까지 남은 거리(걷는 길 따라, 10 m 단위)
+  const walkAtMRef = useRef(0); // 걷는 길에서 지나온 거리 (trimWalk가 뒤로 돌아가지 않게)
   const [busy, setBusyState] = useState(null); // 하는 중인 일의 이름. "찾는 중…" 등
   const [error, setError] = useState(null);
   const [note, setNote] = useState(null); // 건물 나오는 시간 저장 같은 안내
@@ -534,11 +536,37 @@ export default function TripCard({ onPosition, onTripChange }) {
     const ticket = walkingPlan.ticket ?? null;
     const crossed = crossingWatch(() => walkMarksRef.current, () => ticket);
     const meter = paceMeter(distanceTo);
+    walkAtMRef.current = 0;
+    setWalkLeftM(null);
     return watchPosition((p) => {
       lastPosRef.current = p;
       onPosition?.(p);
       meter(p);
       crossed(p);
+      // 목적지에 닿았으면 끝낸다. 전에는 걸어서만 갈 때 도착을 보지 않아 다 와서도 "2분"에 멈춰 있었다
+      // (2026-12-05 실제 서비스 시험, 숭실대 → 스타벅스 숭실대입구역점)
+      const d = destRef.current;
+      if (d && (p.accuracy ?? Infinity) <= 50 && distanceTo(p, d) <= ARRIVED_M) {
+        tell(`${d.name}에 도착했어요.`, BUZZ.notice);
+        reset();
+        setWord("");
+        setArrived({ name: d.name });
+        return;
+      }
+      // 남은 거리: 걷는 길을 따라 잰다(지도의 회색 선을 지우는 것과 같은 방식). 길에서 벗어났으면 곧은 거리
+      const path = walkingPlan.path;
+      const cut = (path?.length ?? 0) >= 2 ? trimWalk(path, p, walkAtMRef.current) : null;
+      let left = null;
+      if (cut) {
+        walkAtMRef.current = cut.atM;
+        left = 0;
+        for (let k = 1; k < cut.path.length; k++) {
+          left += distanceTo({ lat: cut.path[k - 1][0], lng: cut.path[k - 1][1] }, { lat: cut.path[k][0], lng: cut.path[k][1] });
+        }
+      } else if (d) {
+        left = distanceTo(p, d);
+      }
+      if (left != null) setWalkLeftM(Math.round(left / 10) * 10);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [walkingPlan]);
@@ -1818,7 +1846,7 @@ export default function TripCard({ onPosition, onTripChange }) {
 
       {/* 걸어서 가는 길 (2026-12-04): 추천 줄 · 걷는 길 한 줄. 횡단보도와 신호 대기는 걷는 길 줄을 눌러 자세히 보기를 펼쳐야 보인다(2026-12-04 사용자 결정). 길과 횡단보도 신호는 지도에 */}
       {walking && plan?.walk && (
-        <WalkGuide walk={plan.walk} at={plan.plannedAt} dest={dest} open={showMore} onToggle={() => setShowMore(!showMore)} />
+        <WalkGuide walk={plan.walk} at={plan.plannedAt} dest={dest} leftM={walkLeftM} open={showMore} onToggle={() => setShowMore(!showMore)} />
       )}
 
       {/* 안내를 시작하지 못했을 때(위치를 못 받았거나 서버 오류): 후보를 눌러 다시 시작할 수 있다 */}
@@ -2078,7 +2106,8 @@ function useTick(ms) {
 
 // 걸어서 가는 길 안내. 추천 줄은 버스 안내와 같은 꼴(추천 · 도착 시각 · 걸리는 시간)이다.
 // 걸리는 시간에는 실제 걷는 길(TMAP)과 횡단보도 신호 대기가 들어 있다. 신호 대기는 걷는 길 줄을 눌러 펼친 자세히에만 보인다
-function WalkGuide({ walk, at, dest, open, onToggle }) {
+// leftM: 걷기 시작한 뒤 목적지까지 남은 거리. 아직 모르면 전체 거리
+function WalkGuide({ walk, at, dest, leftM = null, open, onToggle }) {
   useTick(15_000);
   const left = Math.max(0, (at + walk.totalSec * 1000 - Date.now()) / 1000);
   const waitMin = Math.round(walk.waitSec / 60);
@@ -2105,7 +2134,7 @@ function WalkGuide({ walk, at, dest, open, onToggle }) {
       >
         <ol className="trip-legs">
           <li className="now">
-            🚶 <b>걸어서</b> {dest?.name ?? "목적지"}까지 {meters(walk.walkM)}
+            🚶 <b>걸어서</b> {dest?.name ?? "목적지"}까지 {meters(leftM ?? walk.walkM)}
           </li>
         </ol>
       </div>

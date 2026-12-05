@@ -447,7 +447,9 @@ async def _walk_only(start: tuple[float, float], dest: tuple[float, float], now:
         "totalSec": round(total),
         "walkM": g["walkM"],
         "waitSec": round(max(0.0, total - plain)),
-        "crosswalkCount": len(g["crosswalks"]),
+        # 지도에 그리는 건넘(신호등·신호등 없음·신호 모름) 모두를 센다. 신호를 아는 것(crosswalks)만 세면
+        # 신호 모름 둘을 건너며 대기 약 2분을 더하고도 "건너는 횡단보도 없음"이라고 했다 (2026-12-05 숭실대 → 스타벅스 숭실대입구역점)
+        "crosswalkCount": max(len(g["crossings"] or ()), len(g["crosswalks"])),
         "unknownSignals": g["unknownSignals"],
         "source": g["walkSource"],
         "path": g["walkPath"],

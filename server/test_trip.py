@@ -957,3 +957,24 @@ def test_paced_walk_is_the_slowest_pace_that_makes_it():
     assert trip.paced_walk(my, 1000) == 953     # 걸어도 된다
     assert trip.paced_walk(my, 600) == 546      # 전속력이면 된다
     assert trip.paced_walk(my, 300) == 546      # 다 늦으면 전속력
+
+
+def test_walking_route_counts_crossings_whose_signal_is_unknown(client, monkeypatch):
+    # 횡단보도 자료가 없어 신호를 모르는 건넘도 센다. 대기를 어림해 더하면서 "건너는 횡단보도 없음"이라 하지 않게 (2026-12-05)
+    import runornot_api as ron
+    from test_walkroute import ROUTE
+
+    async def tmap_walk(client, start, end):
+        return ROUTE
+    monkeypatch.setattr(ron, "fetch_walk", tmap_walk)
+    real = ron.ground_times
+
+    def unknown_only(*a, **k):
+        # 실제 화면처럼: 신호를 아는 횡단보도는 없고, 신호 모름 건넘 둘에 어림 대기를 더했다
+        my, g = real(*a, **k)
+        g["crosswalks"] = []
+        g["crossings"] = [{"kind": "unknown", "atM": 151}, {"kind": "unknown", "atM": 204}]
+        return my, g
+    monkeypatch.setattr(ron, "ground_times", unknown_only)
+    got = client.post("/api/trip", json={"lat": 37.49620, "lng": 126.95750, "destLat": 37.49519, "destLng": 126.95710}).json()
+    assert got["walk"]["crosswalkCount"] == 2
