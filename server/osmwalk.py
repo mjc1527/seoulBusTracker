@@ -780,6 +780,38 @@ def _cross(p, q, r, s) -> bool:
     return o(p, q, r) * o(p, q, s) < 0 and o(r, s, p) * o(r, s, q) < 0
 
 
+JUMP_ROAD = 2               # 출발·도착 자리에서 후보 선까지 곧은 선이 이 급 이상의 길(가운데 선·보도)을 넘으면 그 후보는 버린다
+
+
+def _jumps_road(g: Graph, p, sn) -> bool:
+    """자리 p(위도, 경도)에서 후보 sn이 붙은 선 위 자리까지 곧은 선이 다른 큰길 선(급 JUMP_ROAD 이상, 건너는 선 제외)을 넘나.
+    넘으면 그 후보는 길 건너편이다: 그리로 붙이면 횡단보도 없이 찻길을 건너는 셈이 된다 (2026-12-05 사당로: 남쪽 건물에서
+    출발했는데 북쪽 보도에서 시작해 숭실대입구 앞 횡단보도가 길에서 빠졌다)."""
+    _, u, v, j, t = sn
+    q = (float(g.lat[u] + (g.lat[v] - g.lat[u]) * t), float(g.lng[u] + (g.lng[v] - g.lng[u]) * t))
+    if math.hypot((q[0] - p[0]) * g.m_lat, (q[1] - p[1]) * g.m_lng) < 1.0:
+        return False
+    cy0, cy1 = sorted((math.floor(p[0] / CELL_DEG), math.floor(q[0] / CELL_DEG)))
+    cx0, cx1 = sorted((math.floor(p[1] / CELL_DEG), math.floor(q[1] / CELL_DEG)))
+    cand = [g.cells.get((y << 32) + x) for y in range(cy0 - 1, cy1 + 2) for x in range(cx0 - 1, cx1 + 2)]
+    cand = [c for c in cand if c is not None]
+    if not cand:
+        return False
+    us = np.concatenate(cand)
+    counts = g.indptr[us + 1] - g.indptr[us]
+    js = np.concatenate([np.arange(g.indptr[w], g.indptr[w + 1]) for w in us])
+    if len(js) == 0:
+        return False
+    u_of = np.repeat(us, counts)
+    v_of = g.nbr[js]
+    keep = (g.road[js] >= JUMP_ROAD) & (g.kind[js] != 15) & (g.kind[js] != 16) & (u_of < v_of)
+    keep &= ~(((u_of == u) & (v_of == v)) | ((u_of == v) & (v_of == u)))
+    for a, b in zip(u_of[keep], v_of[keep]):
+        if _cross(p, q, (float(g.lat[a]), float(g.lng[a])), (float(g.lat[b]), float(g.lng[b]))):
+            return True
+    return False
+
+
 def _exits(g: Graph, k: int, p) -> list:
     """건물 k 안의 자리 p에서 나가는 출발 후보: [(후보 (거리, u, v, j, t), (입구 위도, 경도), 건물 안 m, 입구에서 길까지 m)].
     거리 = 건물 안 곧은 거리 × INDOOR_FACTOR + 입구에서 길까지. 입구에서 길까지의 곧은 선이 건물을 다시 뚫으면 버린다."""
@@ -819,6 +851,8 @@ def _exits(g: Graph, k: int, p) -> list:
         if sn[0] > 0.5:
             mid = ((e[0] + q[0]) / 2, (e[1] + q[1]) / 2)
             if _in_poly(mid[1], mid[0], [(x, y) for y, x in poly]) or any(_cross(e, q, r, s) for r, s in edges)                     or any(_cross(e, q, r, s) for r, s in walls):
+                continue
+            if _jumps_road(g, e, sn):   # 입구에서 길 건너편 보도로 붙지 않는다
                 continue
         inside = math.hypot((e[0] - p[0]) * g.m_lat, (e[1] - p[1]) * g.m_lng)
         d = inside * INDOOR_FACTOR + sn[0]
@@ -888,7 +922,7 @@ def walk(start: tuple[float, float], end: tuple[float, float], depart: float | N
                 return [c for c, *_ in ex]
         out = [sn]
         for c in g.snap_many(*p, sn[0] + CAND_SLACK_M, CAND_MAX):
-            if {c[1], c[2]} != {sn[1], sn[2]}:
+            if {c[1], c[2]} != {sn[1], sn[2]} and not _jumps_road(g, p, c):
                 out.append(c)
         k = g.pocket_of(*p) if getattr(g, "b_cells", None) else None
         if k is not None:   # 큰 건물의 안뜰: 사실은 건물 안일 수 있어 건물 입구들도 후보로 (가까운 길도 그대로 둔다)
