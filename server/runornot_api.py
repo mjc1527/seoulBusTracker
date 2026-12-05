@@ -915,7 +915,16 @@ async def signal_now(itst: str = Query(pattern=r"^[0-9]{1,10}$"),
         clock = clock_row(item.name, now, item.itst_id)
         light = None if clock is None else light_now(clock, now, (item.lat, item.lng), ends, now)
         if light is None:
-            return {"live": False, "reason": "fetch" if got_row is None else "no-countdown"}
+            # 색이 바뀌는 순간이라 값을 버려서 못 골랐으면(다시 받아도 그랬으면) "changing". 화면이 몇 초 뒤 다시 묻는다.
+            # "no-countdown"은 남은 시간을 아예 안 주는 교차로라 화면이 그만 묻는다 (2026-12-05 숭실대후문 2590: 바뀌는
+            # 순간에 누르면 no-countdown이 와서 그 뒤로 회색에 머물렀을 수 있다)
+            if got_row is None:
+                reason = "fetch"
+            elif any_dropped(got_row[1], got_row[0]):
+                reason = "changing"
+            else:
+                reason = "no-countdown"
+            return {"live": False, "reason": reason}
         return {"live": True, "green": light["green"], "remainSec": light["remainSec"], "pattern": None,
                 "source": "clock"}
     pattern = get_pattern(signal_store(), itst, light["code"], now)

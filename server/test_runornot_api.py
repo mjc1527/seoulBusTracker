@@ -499,6 +499,18 @@ def test_signal_endpoint_says_when_the_intersection_gives_no_countdown(client, m
     assert got == {"live": False, "reason": "no-countdown"}
 
 
+def test_signal_endpoint_says_changing_when_the_light_is_turning(client, monkeypatch):
+    # 색이 바뀌는 순간(남은 시간 1초)의 값은 버린다. 다시 받아도 그러면 "changing" — 화면이 몇 초 뒤 다시 묻는다.
+    # 남은 시간을 아예 안 주는 교차로(no-countdown)와 갈라야 한다. 그쪽은 화면이 그만 묻는다 (2026-12-05 숭실대후문)
+    async def turning(_client, itst_id, fresh=False):
+        now = runornot_api.time.time()
+        return now, tdata_row(now, nt=("stop-And-Remain", 10), st=("stop-And-Remain", 10))
+    monkeypatch.setattr(runornot_api, "fetch_signal", turning)
+    monkeypatch.setattr(runornot_api, "SIGNAL_RETRY_WAIT_SEC", 0)
+    got = client.get("/api/signal", params={"itst": "2589", **ENDS}).json()
+    assert got == {"live": False, "reason": "changing"}
+
+
 def test_fetch_walk_reuses_route_while_i_walk_along_it(monkeypatch):
     # 안내 중 30초마다 다시 구해도, 받은 길 위에 있으면 TMAP을 다시 부르지 않는다 (하루 1,000번)
     import asyncio

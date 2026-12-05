@@ -443,7 +443,9 @@ function liveSignal(marker, c, look) {
     paint();
     render();
     // 남은 시간을 주지 않는 교차로(no-countdown, 예: 숭실대입구역)는 다시 물어도 같으니 그만 묻는다. 받지 못한 것만 1분 뒤 다시
+    // 색이 바뀌는 순간이라 못 고른 것(changing)은 3초 뒤 다시 (2026-12-05 숭실대후문: 그 순간에 받으면 계속 회색일 수 있었다)
     if (state.live) later(Math.max(3, left()) * 1000 + 300);
+    else if (state.reason === "changing") later(3_000);
     else if (state.reason !== "no-countdown") later(60_000);
   };
   marker.on("popupopen", () => {
