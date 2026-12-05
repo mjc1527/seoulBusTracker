@@ -20,4 +20,4 @@ typing_extensions==4.16.0
 uvicorn==0.54.0
 numpy>=2.0
 shapely>=2.0
-seoul-crosswalk-signal @ https://github.com/seokhyeon20261691-jpg/seoul-signal-clock/archive/a245c0c3dd5a5e1808561851a185090bb9166c71.zip
+seoul-crosswalk-signal @ https://github.com/seokhyeon20261691-jpg/seoul-signal-clock/archive/3926fee8a03f23b0088db6b9befe63d4a24c360e.zip

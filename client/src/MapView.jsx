@@ -388,9 +388,27 @@ function liveText(state) {
   if (!state.live) return null;
   const left = Math.max(0, Math.ceil(state.remainSec - (Date.now() - state.at) / 1000));
   const calc = state.source && state.source !== "live" ? " calc" : "";
-  return state.green
-    ? `<div class="mark-live"><span class="sig-chip green${calc}">초록 ${left}초</span></div>`
-    : `<div class="mark-live"><span class="sig-chip red${calc}">빨강 ${left}초</span></div>`;
+  const chip = state.green
+    ? `<span class="sig-chip green${calc}">초록 ${left}초</span>`
+    : `<span class="sig-chip red${calc}">빨강 ${left}초</span>`;
+  return `<div class="mark-live">${chip}</div>${slotText(state)}`;
+}
+
+// 계산한 신호가 어느 시간표로 나왔는지 한 줄 (2026-12-05 사용자 요청: 우리 시간표가 실제로 쓰이고 맞는지 보이게)
+//   clock   지난 기록 시간표: "19:30–21:00 시간표" + 실시간으로 맞았던 때(신호가 바뀔 때 서버가 실시간과 견준다) 또는 "확인 전"
+//   learned 걸은 기록으로 배운 것: 실시간이 없어 확인할 수 없으므로 "≈"를 붙이고 "추정"이라고 쓴다
+function slotText(state) {
+  const hm = (sec) => new Date(sec * 1000).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit", hour12: false });
+  const span = state.slot ? `${state.slot.from}–${state.slot.to} ` : "";
+  if (state.source === "learned") {
+    return `<div class="sig-slot guess">≈ ${span}걸은 기록으로 추정 · 실시간 확인 안 됨</div>`;
+  }
+  if (state.source !== "clock") return "";
+  const what = state.slot ? `${span}시간표` : "경찰청 시간표";
+  const checked = state.check
+    ? `실시간${state.check.how === "color" ? " 색" : ""}으로 맞음 ${hm(state.check.at)}`
+    : "실시간 확인 전";
+  return `<div class="sig-slot${state.check ? " ok" : ""}">${what} · ${checked}</div>`;
 }
 
 // 신호등 횡단보도: 지도에 그리자마자 지금 신호를 받아 아이콘을 빨강·초록으로 칠한다 (2026-12-04 사용자 요청).

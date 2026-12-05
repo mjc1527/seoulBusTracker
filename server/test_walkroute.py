@@ -80,6 +80,17 @@ def test_parse_route_without_crosswalk():
     assert route.crossings == ()
 
 
+def test_parse_skips_a_crosswalk_that_is_not_there():
+    # 2026-12-05 사당로 숭실대정문 동쪽 골목 어귀: 길 안내는 8 m 횡단보도라고 하지만 실제로는 없다 (NOT_CROSSWALKS).
+    # 거리는 그대로 걷고, 횡단보도로는 세지 않는다
+    data = {"features": [line(1, [(37.49521, 126.95690), (37.49522, 126.95667)], 20),
+                         line(3, [(37.49522, 126.95667), (37.495232, 126.95658)], 8, facility="15"),
+                         line(5, [(37.495232, 126.95658), (37.49524, 126.95630)], 25)]}
+    route = parse_tmap_route(data)
+    assert route.total_m == 53
+    assert route.crossings == ()
+
+
 def test_parse_counts_slow_sections_as_longer_flat_distance():
     # 지하보도 90 m는 평지보다 느리게 간다(설정값의 비율) → 평지 90 ÷ 비율만큼을 걷는 것과 같다.
     data = {"features": [line(1, [(37.4963, 126.9537), (37.4956, 126.9542)], 90, facility="14"),

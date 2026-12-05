@@ -870,17 +870,20 @@ async def signal_learned(key: str = Query(pattern=r"^[0-9A-Za-z가-힣@.,-]{1,60
     """지도에서 누른, 직접 재서 배운 신호등(실시간이 없는 곳)의 지금 신호 (signal_taps, 2026-12-04).
 
     받는 것   key(배운 신호등 번호). 지도의 횡단보도 표시(walkroute.crossing_mark)의 learnedKey다
-    돌려주는 것 {"live": true, "green": false, "remainSec": 18.0, "pattern": null, "source": "learned"}
+    돌려주는 것 {"live": true, "green": false, "remainSec": 18.0, "pattern": null, "source": "learned",
+                 "slot": {"from": "13:00", "to": "17:00"}}   (slot: 배운 결과의 시간대 칸. 실시간이 없어 확인은 못 한다)
                 지금 시간대에 배운 결과가 없으면 {"live": false, "reason": "no-countdown"}
     계산만 하고 T Data를 부르지 않는다. 모르는 번호면 404.
     """
     await crossing_log.refresh()
     if not signal_taps.known(key):
         raise HTTPException(404, "Unknown signal")
-    got = signal_taps.light(key, time.time())
+    now = time.time()
+    got = signal_taps.light(key, now)
     if got is None:
         return {"live": False, "reason": "no-countdown"}
-    return {"live": True, "green": got["green"], "remainSec": got["remainSec"], "pattern": None, "source": "learned"}
+    return {"live": True, "green": got["green"], "remainSec": got["remainSec"], "pattern": None, "source": "learned",
+            "slot": signal_taps.slot(key, now)}
 
 
 @router.get("/api/signal")
@@ -891,6 +894,9 @@ async def signal_now(itst: str = Query(pattern=r"^[0-9]{1,10}$"),
 
     받는 것   itst(교차로 번호), 건너는 길의 처음(a)과 끝(b). 지도의 횡단보도 표시(walkroute.crossing_mark)에 있는 값이다
     돌려주는 것 {"live": true, "green": false, "remainSec": 18.0, "pattern": [[22, 62], ...] 또는 null}
+                시간표로 계산했으면 source "clock"과 함께 slot {"from": "19:30", "to": "21:00"}(지난 기록 시간표가 이어지는
+                동안, 경찰청 시간표면 null)과 check {"how": "time" | "color", "at": 에포크 초}(최근 3시간 안에 실시간으로
+                맞았던 때, 아직 확인 전이면 null) (signal_clock.explain, 2026-12-05)
                 못 받았으면 {"live": false, "reason": "fetch"}, 받았는데 남은 시간이 없거나(36001처럼 값 없음) 이 횡단보도의
                 값을 고를 수 없으면 {"live": false, "reason": "no-countdown"} (2026-12-03 숭실대입구역 교차로가 그랬다)
     내 위치는 받지 않는다. 같은 교차로는 5초 동안 기억한다(fetch_signal). T Data 하루 상한을 같이 쓴다.
@@ -905,7 +911,7 @@ async def signal_now(itst: str = Query(pattern=r"^[0-9]{1,10}$"),
         light = light_now(checked, now, (item.lat, item.lng), ends, now)
         if light is not None:
             return {"live": True, "green": light["green"], "remainSec": light["remainSec"], "pattern": None,
-                    "source": "clock"}
+                    "source": "clock", **signal_clock.explain(item.itst_id, light["code"], now)}
     async with httpx.AsyncClient(timeout=TIMEOUT_SEC, follow_redirects=False) as client:
         got_row = await usable_signal(client, itst)
     now = time.time()
@@ -926,7 +932,7 @@ async def signal_now(itst: str = Query(pattern=r"^[0-9]{1,10}$"),
                 reason = "no-countdown"
             return {"live": False, "reason": reason}
         return {"live": True, "green": light["green"], "remainSec": light["remainSec"], "pattern": None,
-                "source": "clock"}
+                "source": "clock", **signal_clock.explain(item.itst_id, light["code"], now)}
     pattern = get_pattern(signal_store(), itst, light["code"], now)
     return {"live": True, "green": light["green"], "remainSec": light["remainSec"],
             "pattern": [[g, r] for g, r in pattern] if pattern else None, "source": "live"}

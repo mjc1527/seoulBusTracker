@@ -132,6 +132,16 @@ def light(key: str, at: float) -> dict | None:
     return {"green": state.green, "remainSec": round(state.remain_sec, 1)}
 
 
+def slot(key: str, at: float) -> dict | None:
+    """그 시각에 쓰는 배운 결과의 시간대 칸 {"from": "13:00", "to": "17:00"}. 없으면 None."""
+    clock, _ = _load()
+    span = clock.span(key, at) if clock is not None and hasattr(clock, "span") else None
+    if span is None:
+        return None
+    hm = lambda x: f"{int(x) // 3600:02d}:{int(x) % 3600 // 60:02d}"
+    return {"from": hm(span[0]), "to": hm(span[1])}
+
+
 def for_walk(key: str, departed_at: float, arrive_by: float) -> tuple[Signal, float, float] | None:
     """걷는 시간 계산에 넣을 (출발한 순간의 신호(t=0), 초록, 빨강). 초록은 앞뒤로 MARGIN_SEC씩 좁힌 값이다.
 

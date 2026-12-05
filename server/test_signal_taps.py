@@ -90,7 +90,8 @@ def test_endpoint_answers_learned_signals_without_calling(client, tmp_path, monk
     _write(tmp_path, monkeypatch, at=DEPARTED)
     monkeypatch.setattr(runornot_api.time, "time", lambda: DEPARTED + 30)
     got = client.get("/api/signal-learned", params={"key": KEY}).json()
-    assert got == {"live": True, "green": False, "remainSec": CYCLE - 30, "pattern": None, "source": "learned"}
+    assert got == {"live": True, "green": False, "remainSec": CYCLE - 30, "pattern": None, "source": "learned",
+                   "slot": {"from": "10:00", "to": "13:00"}}
     assert client.get("/api/signal-learned", params={"key": "06-9"}).status_code == 404
     assert client.get("/api/signal-learned", params={"key": "a b"}).status_code == 422
 

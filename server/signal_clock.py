@@ -155,6 +155,28 @@ def clock_row(name: str, now: float, itst_id: str | None = None, checked_only: b
     return row
 
 
+def _hhmm(second: float) -> str:
+    second = int(round(second))
+    return f"{second // 3600:02d}:{second % 3600 // 60:02d}"
+
+
+def explain(itst_id: str | None, code: str, now: float) -> dict:
+    """시간표로 계산한 그 보행 신호(code, 예: "sw")가 어느 시간표 칸이고 실시간으로 확인됐는지 — 화면의 "19:30–21:00 시간표" 줄.
+    {"slot": {"from", "to"} 또는 None, "check": {"how", "at"} 또는 None}. 모르면 둘 다 None."""
+    s = signals() if itst_id is not None else None
+    got = None
+    if s is not None:
+        try:
+            got = s.explain(str(itst_id), code + "Pdsg", now)
+        except (AttributeError, TypeError, ValueError, KeyError):   # 옛 라이브러리(explain 없음)이거나 시간표 모양이 이상하다
+            got = None
+    if not got:
+        return {"slot": None, "check": None}
+    span, check = got.get("span"), got.get("check")
+    return {"slot": {"from": _hhmm(span[0]), "to": _hhmm(span[1])} if span else None,
+            "check": {"how": getattr(check, "how", "time"), "at": round(check.at)} if check is not None else None}
+
+
 CROSS_MPS = 1.2   # 횡단보도를 건너는 걷는 속도 (osmwalk.WALK_MPS와 같다)
 
 

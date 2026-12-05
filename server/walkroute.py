@@ -41,6 +41,24 @@ FACILITY_CROSSWALK = "15"  # TMAP의 시설물 유형: 15 = 횡단보도 (11 일
 # 장소마다 실제로 다른 부분(계단 수, 오르막인지 내리막인지, 에스컬레이터)은 이 값으로 맞출 수 없다.
 SLOW_FACTOR = {"12": 0.80, "14": 0.72, "17": 0.80}
 
+# 길 안내(TMAP·OSM)는 횡단보도라고 하지만 실제로는 횡단보도가 없는 곳 (위도, 경도, 까닭). 이 둘레 NOT_CROSSWALK_M 안에
+# 가운데가 있는 건넘은 보통 길로 본다 — 지도에 표시하지 않고, 신호를 기다리지 않는다.
+# 자료만으로는 가를 수 없어(TMAP·전국 자료가 모두 횡단보도라고 한다) 사용자가 본 것을 하나씩 적는다.
+NOT_CROSSWALKS = (
+    (37.495226, 126.956625, "2026-12-05 사당로 숭실대정문(2589) 동쪽 골목 어귀 8 m. 사용자: 여기 횡단보도 없다. "
+                            "TMAP은 횡단보도, 전국 자료 06-0000006275(사당로 18-1, 7.7 m, 보행등)가 13 m 옆"),
+)
+NOT_CROSSWALK_M = 10.0
+
+
+def not_crosswalk(path) -> bool:
+    """건너는 길(path)의 가운데가 NOT_CROSSWALKS 둘레에 있나."""
+    if not path:
+        return False
+    first, last = path[0], path[-1]
+    mid = ((first[0] + last[0]) / 2, (first[1] + last[1]) / 2)
+    return any(distance_m(mid[0], mid[1], lat, lng) <= NOT_CROSSWALK_M for lat, lng, _ in NOT_CROSSWALKS)
+
 
 class Crossing(NamedTuple):
     at_m: float      # 출발한 곳에서 이 횡단보도의 시작까지, 평지로 친 거리(m)
@@ -115,7 +133,8 @@ def parse_tmap_route(data: dict, slow_factor: dict[str, float] | None = None) ->
                     continue
                 if math.isfinite(lat) and math.isfinite(lng):
                     path.append((lat, lng))
-            crossings.append(Crossing(at_m=flat, length_m=distance, path=tuple(path)))
+            if not not_crosswalk(path):   # 실제로는 횡단보도가 없는 곳이면 보통 길로 (NOT_CROSSWALKS)
+                crossings.append(Crossing(at_m=flat, length_m=distance, path=tuple(path)))
         walked += distance
         flat += distance / factor
     return WalkRoute(total_m=walked, flat_m=flat, crossings=tuple(crossings))
