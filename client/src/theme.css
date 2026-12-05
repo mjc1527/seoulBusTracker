@@ -896,17 +896,26 @@ body {
   color: #15803d;
 }
 /* 계산한 신호의 출처 한 줄 (MapView.jsx의 slotText): 시간표 칸·확인. 걸은 기록 추정은 기울임 */
+/* 팝업의 작은 태그 "19:55–22:00 계산"·"실시간" (MapView.jsx의 slotText) */
 .sig-slot {
-  margin: 6px 0 0;
+  display: inline-block;
+  margin: 0;
+  padding: 2px 7px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
   color: #64748b;
   font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
+  vertical-align: middle;
 }
 .sig-slot.ok {
+  border-color: #86efac;
   color: #15803d;
 }
 .sig-slot.guess {
-  font-style: italic;
+  border-color: #fcd34d;
+  color: #92400e;
 }
 
 /* 저절로 경로·탈 버스가 바뀌었을 때 잠깐 뜨는 한 줄 (TripCard.jsx의 flash) */

@@ -381,34 +381,21 @@ function crossingText(c) {
   return '<div class="mark-live wait">지금 신호를 알 수 없어요.</div>';
 }
 
-// 팝업 맨 위의 "지금 신호" 한 줄. 남은 시간은 받은 때부터 흘러간 만큼 뺀다. 모르면 null
-// 실시간(API, source "live")은 꽉 찬 색 칩, 우리가 계산한 값(clock·learned)은 옅은 바탕에 점선 테두리 칩. 글자는 같다
+// 팝업: 지금 신호의 색·남은 초는 지도의 신호등 표시기(secIcon)에만 있다. 팝업에는 그 값이 어디서 왔는지만
+// (2026-12-05 사용자: 초가 두 번 보여 별로 → "빨간불" 칩도 없앰). 실시간이면 "실시간", 계산이면 시간표 칸 태그. 모르면 null
 function liveText(state) {
   if (!state) return '<div class="mark-live wait">신호를 받고 있습니다.</div>';
   if (!state.live) return null;
-  const left = Math.max(0, Math.ceil(state.remainSec - (Date.now() - state.at) / 1000));
-  const calc = state.source && state.source !== "live" ? " calc" : "";
-  const chip = state.green
-    ? `<span class="sig-chip green${calc}">초록 ${left}초</span>`
-    : `<span class="sig-chip red${calc}">빨강 ${left}초</span>`;
-  return `<div class="mark-live">${chip}</div>${slotText(state)}`;
+  return `<div class="mark-live">${slotText(state) || '<span class="sig-slot ok">실시간</span>'}</div>`;
 }
 
-// 계산한 신호가 어느 시간표로 나왔는지 한 줄 (2026-12-05 사용자 요청: 우리 시간표가 실제로 쓰이고 맞는지 보이게)
-//   clock   지난 기록 시간표: "19:30–21:00 시간표" + 실시간으로 맞았던 때(신호가 바뀔 때 서버가 실시간과 견준다) 또는 "확인 전"
-//   learned 걸은 기록으로 배운 것: 실시간이 없어 확인할 수 없으므로 "≈"를 붙이고 "추정"이라고 쓴다
+// 계산한 신호가 어느 시간표로 나왔는지, 작은 태그로 "19:55–22:00 계산" (2026-12-05 사용자: 긴 한 줄은 "이쁘지 않다" → 안 B,
+// 시간표 칸은 남김). 신호가 바뀔 때 실시간과 맞았으면 ✓와 초록, 걸은 기록으로 배운 것(learned)은 "추정". 실시간이면 없음
 function slotText(state) {
-  const hm = (sec) => new Date(sec * 1000).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit", hour12: false });
+  if (state.source !== "clock" && state.source !== "learned") return "";
   const span = state.slot ? `${state.slot.from}–${state.slot.to} ` : "";
-  if (state.source === "learned") {
-    return `<div class="sig-slot guess">≈ ${span}걸은 기록으로 추정 · 실시간 확인 안 됨</div>`;
-  }
-  if (state.source !== "clock") return "";
-  const what = state.slot ? `${span}시간표` : "경찰청 시간표";
-  const checked = state.check
-    ? `실시간${state.check.how === "color" ? " 색" : ""}으로 맞음 ${hm(state.check.at)}`
-    : "실시간 확인 전";
-  return `<div class="sig-slot${state.check ? " ok" : ""}">${what} · ${checked}</div>`;
+  if (state.source === "learned") return `<span class="sig-slot guess">${span}추정</span>`;
+  return `<span class="sig-slot${state.check ? " ok" : ""}">${span}계산${state.check ? " ✓" : ""}</span>`;
 }
 
 // 신호등 횡단보도: 지도에 그리자마자 지금 신호를 받아 아이콘을 빨강·초록으로 칠한다 (2026-12-04 사용자 요청).
