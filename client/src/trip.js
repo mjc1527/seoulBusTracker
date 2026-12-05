@@ -202,6 +202,7 @@ export async function fetchTrains(line) {
     express: t.express,
     last: t.last,
     ahead: t.ahead ?? [], // [[지금부터 초, 위도, 경도], ...] 다음 응답까지 마커가 따라갈 길
+    band: t.band ?? [], // [[지금부터 초, [[위도, 경도], ...]], ...] 열차가 있을 만한 노선 위 범위 (버스의 띠와 같다)
   }));
 }
 

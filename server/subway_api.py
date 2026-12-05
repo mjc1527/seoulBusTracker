@@ -7,9 +7,10 @@
 
     GET  /api/trains?line=7
     받는 것     {"trains": [{"trainNo", "lat", "lng", "bearing", "toward", "dest", "status", "express", "last", "ageSec",
-                             "line", "station", "ahead"}]}   지도에 놓을 열차들 (응답은 30초 동안 기억한다)
-                lat·lng는 응답이 찍힌 뒤 지난 시간만큼 역 사이 시간으로 앞으로 옮긴 "지금" 자리,
-                ahead는 [[지금부터 초, 위도, 경도], ...] — 다음에 다시 받을 때까지 화면이 이 길을 따라 옮긴다
+                             "line", "station", "ahead", "band"}]}   지도에 놓을 열차들 (응답은 30초 동안 기억한다)
+                lat·lng는 응답이 찍힌 뒤 지난 시간만큼 역 사이 시간으로 앞으로 옮긴 "지금" 자리(다음 역에서 멈추지 않고
+                종착역 쪽으로 몇 역 더 따라간다), ahead는 [[지금부터 초, 위도, 경도], ...] — 다음에 다시 받을 때까지 화면이
+                이 길을 따라 옮긴다, band는 [[지금부터 초, [[위도, 경도], ...]], ...] — 열차가 있을 만한 노선 위 범위(버스의 띠와 같다)
 
     GET  /api/subway-ride?line=7&trainNo=7352&board=숭실대입구&alight=고속터미널
     받는 것     {"stops": [{"name", "etaSec", "estimated"}], "trainAt": "남성"}   탄 열차가 내릴 역까지 지나는 역과
@@ -447,7 +448,8 @@ async def trains(line: str = Query(min_length=1, max_length=10)) -> dict:
                         "bearing": None if p.bearing is None else round(p.bearing), "toward": p.toward, "dest": p.dest,
                         "status": p.status, "express": p.express, "last": p.is_last, "ageSec": round(p.age_sec),
                         "line": line, "station": p.station_name,
-                        "ahead": [[s, round(a, 6), round(b, 6)] for s, a, b in p.ahead]} for p in got]}
+                        "ahead": [[s, round(a, 6), round(b, 6)] for s, a, b in p.ahead],
+                        "band": [[s, [[round(a, 6), round(b, 6)] for a, b in pts]] for s, pts in p.band]} for p in got]}
 
 
 def ride_progress(net, line: str, path: list[str] | None, train_at: str | None, status: str | None,
