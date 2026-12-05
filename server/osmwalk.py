@@ -363,6 +363,7 @@ INDOOR = "11in"             # 건물 안에서 입구까지 걷는 조각. 답�
                             # (건물 나오는 시간이 들어가면 이 조각 대신 그 시간을 쓴다 — runornot_api.ground_times)
 PLAIN_CROSS = "16"          # 표시 없이 좁은 길을 건너는 선 (build_walk_graph.PLAIN_CROSS)
 MEDIAN_M = 20.0             # 횡단보도 사이를 이만큼 안에서 이어 건너면 한 번 건넌 것 (상·하행 사이 가운데, 회전 차로)
+JOIN_BENT_M = 6.0           # 묶은 횡단보도 선이 처음─끝 곧은 선에서 이보다 벗어나면 묶지 않는다 (아래 _bent)
 CROSS_TURN_DEG = 60.0       # 이어지는 두 횡단보도의 건너는 방향이 이보다 다르면 다른 길을 건너는 것: 묶지 않는다.
                             # 2026-12-05 사당로 숭실대후문: 옆 골목 어귀(보행등 없음)와 사당로(보행등 있음)를 잇달아 건너는 것이
                             # 60 m 대각선 횡단보도 하나로 묶여 "신호등 없음"이 됐다
@@ -876,6 +877,29 @@ def _turned(a, b) -> bool:
     return min(d, 180.0 - d) > CROSS_TURN_DEG
 
 
+def _bent(coords) -> bool:
+    """점들([경도, 위도])이 처음─끝 곧은 선에서 JOIN_BENT_M보다 벗어나는가. 지도는 횡단보도를 처음과 끝을 잇는 곧은
+    줄무늬로 그리고 신호 방향도 처음·끝으로 고른다. 교차로 모서리에서 두 횡단보도를 ㄱ자·ㄷ자로 이어 건넌 것이 하나로 묶이면
+    줄무늬가 걷는 길을 벗어나 길 한가운데를 비스듬히 가로질렀다 (2026-12-05 사용자 화면, 숭실대입구역 상도로 교차로:
+    북서쪽 18 m + 동쪽 18 m가 40 m 횡단보도 하나로, 줄무늬는 그 사이를 곧게)."""
+    if len(coords) < 3:
+        return False
+    a, b = coords[0], coords[-1]
+    k = math.cos(math.radians(a[1])) * 111_320.0
+    bx, by = (b[0] - a[0]) * k, (b[1] - a[1]) * 111_320.0
+    length = math.hypot(bx, by)
+    for p in coords[1:-1]:
+        px, py = (p[0] - a[0]) * k, (p[1] - a[1]) * 111_320.0
+        if length < 0.5:
+            off = math.hypot(px, py)
+        else:
+            t = max(0.0, min(1.0, (px * bx + py * by) / (length * length)))
+            off = math.hypot(px - bx * t, py - by * t)
+        if off > JOIN_BENT_M:
+            return True
+    return False
+
+
 def _join_crossings(steps: list) -> list:
     """횡단보도 선 사이가 MEDIAN_M 안의 보도뿐이면 (상·하행 사이 가운데·회전 차로 섬) 한 횡단보도로 묶는다.
     길이는 건너는 선과 그 사이를 모두 더한 것이다. TMAP처럼 큰 교차로를 건너는 긴 횡단보도 하나가 된다.
@@ -894,7 +918,9 @@ def _join_crossings(steps: list) -> list:
             while k < n and steps[k].kind != FACILITY_CROSSWALK and gap + steps[k].m <= MEDIAN_M:
                 gap += steps[k].m
                 k += 1
-            if k < n and steps[k].kind == FACILITY_CROSSWALK and not _turned(st, steps[k]):
+            joined = [*group, *steps[j:k + 1]]
+            if (k < n and steps[k].kind == FACILITY_CROSSWALK and not _turned(st, steps[k])
+                    and not _bent([joined[0].p, *(x.q for x in joined)])):
                 group.extend(steps[j:k + 1])
                 j = k + 1
             else:
@@ -1210,6 +1236,31 @@ def _off_islands(g: Graph, start, end, a, b):
     return (resnap(start, a) if isl_a is not None else a), resnap(end, b)
 
 
+def _pieces(steps: list) -> list:
+    """같은 종류가 이어지는 걸음끼리 한 선으로: [종류, [[경도, 위도], ...], 거리 m] 목록."""
+    pieces: list[list] = []
+    prev = None   # 바로 앞 조각 (진짜 횡단보도끼리 방향이 꺾이면 한 선으로 잇지 않는다, CROSS_TURN_DEG)
+    for st in steps:
+        split = (st.kind == FACILITY_CROSSWALK and prev is not None and prev.kind == FACILITY_CROSSWALK
+                 and ((prev.road != -1 and st.road != -1 and _turned(prev, st))
+                      or (pieces and pieces[-1][0] == st.kind and _bent([*pieces[-1][1], st.p, st.q]))))
+        # 횡단보도 바로 뒤 횡단보도가 조금 떨어져 시작하면(사이의 보도가 건넘 폭에 먹혀 0 m라 빠졌다) 한 선으로 잇는다.
+        # 2026-12-05 숭실대입구역: 상도로를 건너는 점 둘(12 m 사이)이 끊긴 횡단보도 둘(12 m·6 m)로 나와 아이콘이 둘 떴다
+        bridge = (pieces and st.kind == FACILITY_CROSSWALK and pieces[-1][0] == st.kind and prev is not None
+                  and prev.kind == st.kind and not split
+                  and _flat_m(pieces[-1][1][-1], st.p) <= MEDIAN_M)
+        prev = st
+        if pieces and pieces[-1][0] == st.kind and pieces[-1][1][-1] == st.p and not split:
+            pieces[-1][1].append(st.q)
+            pieces[-1][2] += st.m
+        elif bridge:
+            pieces[-1][1] += [st.p, st.q]
+            pieces[-1][2] += st.m
+        else:
+            pieces.append([st.kind, [st.p, st.q], st.m])
+    return pieces
+
+
 def walk(start: tuple[float, float], end: tuple[float, float], depart: float | None = None, wait=None,
          crosswalks=None) -> dict | None:
     """start → end의 걷는 길을 TMAP 응답 모양으로. 도로망이 없거나 길을 못 찾으면 None.
@@ -1347,26 +1398,7 @@ def walk(start: tuple[float, float], end: tuple[float, float], depart: float | N
         # 표시 없이 좁은 길을 건너는 선(build_walk_graph.PLAIN_CROSS)은 걷는 길(11)로 답하되 "plain"을 달아 따로 둔다.
         # 시간 계산(TMAP처럼 횡단보도로 세지 않는다)은 그대로고, 지도가 "횡단보도 없는 차도 건넘"으로 그린다 (2026-12-05)
         steps = _join_crossings(steps)
-    # 같은 종류가 이어지는 것끼리 한 선으로
-    pieces: list[list] = []
-    prev = None   # 바로 앞 조각 (진짜 횡단보도끼리 방향이 꺾이면 한 선으로 잇지 않는다, CROSS_TURN_DEG)
-    for st in steps:
-        split = (st.kind == FACILITY_CROSSWALK and prev is not None and prev.kind == FACILITY_CROSSWALK
-                 and prev.road != -1 and st.road != -1 and _turned(prev, st))
-        # 횡단보도 바로 뒤 횡단보도가 조금 떨어져 시작하면(사이의 보도가 건넘 폭에 먹혀 0 m라 빠졌다) 한 선으로 잇는다.
-        # 2026-12-05 숭실대입구역: 상도로를 건너는 점 둘(12 m 사이)이 끊긴 횡단보도 둘(12 m·6 m)로 나와 아이콘이 둘 떴다
-        bridge = (pieces and st.kind == FACILITY_CROSSWALK and pieces[-1][0] == st.kind and prev is not None
-                  and prev.kind == st.kind and not split
-                  and _flat_m(pieces[-1][1][-1], st.p) <= MEDIAN_M)
-        prev = st
-        if pieces and pieces[-1][0] == st.kind and pieces[-1][1][-1] == st.p and not split:
-            pieces[-1][1].append(st.q)
-            pieces[-1][2] += st.m
-        elif bridge:
-            pieces[-1][1] += [st.p, st.q]
-            pieces[-1][2] += st.m
-        else:
-            pieces.append([st.kind, [st.p, st.q], st.m])
+    pieces = _pieces(steps)
     if not pieces:
         pieces.append(["11", [[start[1], start[0]], [end[1], end[0]]], 0.0])
     total = sum(m for *_, m in pieces)

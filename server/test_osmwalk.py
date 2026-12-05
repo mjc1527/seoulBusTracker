@@ -591,8 +591,16 @@ def test_crossing_width_from_lanes_oneway_and_links():
 
 
 def test_crossings_split_by_a_short_median_are_one():
-    z = lambda m: _step([127.0, 37.5], [127.0001, 37.5], kind="15", road=0, m=m)  # noqa: E731
-    w = lambda m: _step([127.0001, 37.5], [127.0002, 37.5], kind="11", road=0, m=m)  # noqa: E731
+    # 한 줄로 이어진 걸음들 (동쪽으로, 거리만큼). 곧게 이어 건너므로 _bent에 걸리지 않는다
+    at = [0.0]
+
+    def leg(kind, m):
+        x0 = at[0]
+        at[0] += m
+        return _step([127.0 + x0 / 88_000, 37.5], [127.0 + at[0] / 88_000, 37.5], kind=kind, road=0, m=m)
+
+    z = lambda m: leg("15", m)  # noqa: E731
+    w = lambda m: leg("11", m)  # noqa: E731
     out = osmwalk._join_crossings([w(50), z(13), w(8), z(13), w(60), z(10), w(30)])
     assert [s.kind for s in out] == ["11", "15", "15", "15", "11", "15", "11"]   # 13 + 8 + 13이 한 횡단보도, 60 m 뒤 또 하나
     assert sum(x.m for x in out[1:4]) == pytest.approx(13 + 8 + 13)
@@ -658,6 +666,23 @@ def test_joined_crossing_keeps_its_shape():
     z2 = _step([127.0001, 37.5001], [127.0002, 37.5001], kind="15", road=0, m=13)
     out = osmwalk._join_crossings([z, w, z2])
     assert [s.kind for s in out] == ["15"] * 3 and out[1].p == [127.0001, 37.5]   # 꺾인 모양 그대로, 셋 다 횡단보도
+
+
+def test_crossings_around_a_corner_are_not_one_bent_crosswalk():
+    # 2026-12-05 숭실대입구역 상도로 교차로: 북서쪽으로 18 m 건너고 모서리에서 동쪽으로 18 m 건넌 것(약 57도 꺾임)이
+    # 40 m 횡단보도 하나로 묶여 지도 줄무늬가 처음─끝을 곧게 이어 길 한가운데를 가로질렀다
+    nw = _step([126.9543278, 37.4952764], [126.954153, 37.495458], kind="15", road=0, m=25)
+    east = _step([126.954153, 37.495458], [126.954356, 37.495475], kind="15", road=0, m=18)
+    assert not osmwalk._turned(nw, east)            # 방향만 보면 묶일 만하다
+    assert osmwalk._bent([nw.p, nw.q, east.q])
+    out = osmwalk._join_crossings([_step([126.9545, 37.4951], nw.p, kind="11", road=0, m=20), nw, east])
+    w = parse_tmap_route({"type": "FeatureCollection", "features": [
+        {"type": "Feature", "geometry": {"type": "LineString", "coordinates": coords}, "properties": {"index": i, "distance": m, "facilityType": kind}}
+        for i, (kind, coords, m) in enumerate(osmwalk._pieces(out))]})
+    assert len(w.crossings) == 2                     # 곧은 횡단보도 둘
+    assert all(len(c.path) == 2 for c in w.crossings)
+    # 가운데 섬에서 몇 m 어긋난 같은 건넘은 그대로 하나 (test_joined_crossing_keeps_its_shape)
+    assert not osmwalk._bent([[127.0, 37.5], [127.0001, 37.5], [127.0001, 37.5001], [127.0002, 37.5001]])
 
 
 def test_crossings_in_different_directions_are_not_joined():
