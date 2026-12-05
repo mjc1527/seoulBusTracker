@@ -121,6 +121,29 @@ def parse_tmap_route(data: dict, slow_factor: dict[str, float] | None = None) ->
     return WalkRoute(total_m=walked, flat_m=flat, crossings=tuple(crossings))
 
 
+def road_crossing_marks(data: dict | None) -> list[dict]:
+    """걷는 길에서 횡단보도 없이 차도(골목)를 건너는 곳의 지도 표시들 (osmwalk가 "plain"을 단 조각, 2026-12-05).
+    시간 계산에는 넣지 않는다(기다리지 않는다). 지도가 횡단보도와 다르게 그리게 kind는 "road"다.
+    {"lat", "lng"(가운데), "kind": "road", "lengthM", "ends": [[위도, 경도], [위도, 경도]]}"""
+    out = []
+    for feature in (data.get("features") if isinstance(data, dict) else None) or []:
+        props = feature.get("properties") if isinstance(feature, dict) else None
+        geometry = feature.get("geometry") if isinstance(feature, dict) else None
+        if not (isinstance(props, dict) and props.get("plain") and isinstance(geometry, dict)):
+            continue
+        coords = geometry.get("coordinates") or []
+        try:
+            pts = [[round(float(c[1]), 6), round(float(c[0]), 6)] for c in coords]
+        except (TypeError, ValueError, IndexError):
+            continue
+        if len(pts) < 2:
+            continue
+        a, b = pts[0], pts[-1]
+        out.append({"lat": round((a[0] + b[0]) / 2, 6), "lng": round((a[1] + b[1]) / 2, 6), "kind": "road",
+                    "source": None, "lengthM": round(_num(props.get("distance")) or 0.0), "ends": [a, b]})
+    return out
+
+
 def walk_line(data: dict | None) -> list[list[float]]:
     """TMAP 보행자 경로 안내의 응답에서 걷는 길 전체를 [[위도, 경도], ...]로 (가는 순서). 지도에 회색 선으로 그린다.
     모양이 다르거나 선이 없으면 빈 목록. 이어지는 같은 점은 한 번만 넣는다."""

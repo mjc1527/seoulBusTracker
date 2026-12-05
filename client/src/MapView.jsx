@@ -38,6 +38,7 @@ const WALK_STYLE = { color: "#6b7280", weight: 5, opacity: 0.85, lineCap: "round
 // 지하철역 가운데(지도의 마름모) ↔ 걷는 길이 시작·끝나는 출구: 역 안(땅 밑)이라 길 모양을 모른다. 점선으로 잇는다 (2026-12-05
 // 사용자: 고속터미널역에서 내려 목적지까지 걷는 길이 출구에서 시작해 역과 끊어져 보였다)
 const UNDER_STYLE = { ...WALK_STYLE, weight: 4, opacity: 0.7, dashArray: "2 9" };
+const BUILDING_ASK_M = 20; // 건물 밖에서 이만큼 움직이면 내 자리의 건물을 다시 묻는다
 const UNDER_MIN_M = 10; // 역 가운데와 길 끝이 이보다 가까우면 잇지 않는다
 const UNDER_MAX_M = 800; // 이보다 멀면 그 역의 출구가 아니다. 큰 역은 출구가 멀다 (고속터미널: 7호선 가운데 ↔ 신반포로 쪽 출구 약 450 m)
 const UNDER_SAME_M = 50; // 내린 곳과 다음에 탈 곳이 이보다 가까우면 같은 역에서 갈아탄다 (걷는 길 없음)
@@ -244,86 +245,100 @@ function popupHtml(bus, passedSec = 0) {
 }
 
 // ---------------------------------------------------------------- 가는 길목의 횡단보도, 건물
-// 횡단보도는 도로에 칠한 줄무늬처럼, 건너는 방향에 맞춰 돌려 그리고 줄무늬를 지금 신호 색으로 칠한다 (2026-12-05 사용자: 지도답게, 제안 2).
-//   실시간(API)으로 받은 불 = 빨강·초록 줄무늬 + 남은 초 · 우리가 계산한 불(신호 시계·배운 신호) = 옅은 줄무늬 + 점선 테두리 + 남은 초
-//   신호등은 있는데 지금 불을 모름 = 회색 줄무늬 · 신호등 없는 횡단보도 = 흰 줄무늬
+// 횡단보도는 걷는 길 선 위에, 실제로 건너는 구간을 굵은 줄무늬 선으로 칠한다. 선이 길을 따라가니 방향·길이가 지도와 맞는다
+// (2026-12-05 사용자: 지도답게. 처음엔 돌린 네모 아이콘이었는데 "안 예뻐" — 길과 어긋나 보이고 옆 횡단보도와 겹쳤다).
+//   실시간(API)으로 받은 불 = 빨강·초록 줄무늬 + 남은 초 · 우리가 계산한 불(신호 시계·배운 신호) = 옅은 빨강·초록 + 남은 초
+//   신호등은 있는데 지금 불을 모름 = 회색 줄무늬
+//   신호등 없이 차도를 건너는 곳(신호등 없는 횡단보도, 횡단보도 없는 골목) = 옅은 노란 띠 위 주황 점선 하나로.
+//   (2026-12-05 사용자: "신호 없는 횡단보도는 (즉, 차도로 건너는 길) 달리 표기해". 처음엔 신호등 없는 횡단보도를 흰 줄무늬로
+//   따로 두었더니 "두 표기가 헷갈린다" — 걷는 사람에겐 둘 다 신호 없이 차를 보고 건너는 곳이다)
 // 멀리 볼 때(FAR_ZOOM 아래)는 줄무늬 대신 작은 점: 실시간 = 꽉 찬 점, 계산값 = 옅은 점 + 점선 테두리, 모름 = 회색 점,
-// 신호 없음 = 작은 흰 줄무늬. 누르면 지금 불과 남은 시간이 나온다. 건물은 아이콘 없이 그 건물을 칠한다(2026-12-05)
-const FAR_ZOOM = 16;
+// 신호 없음·차도 건넘 = 점 없음. 누르면 지금 불과 남은 시간이 나온다. 건물은 아이콘 없이 그 건물을 칠한다(2026-12-05)
+const FAR_ZOOM = 17; // 16에서는 줄무늬가 실제 크기라 몇 px뿐이었다 (11 m 횡단보도 = 6 px)
 const RED = "#dc2626";
 const GREEN = "#16a34a";
 const CROSS_LOOK = {
-  // 줄무늬 색, 줄무늬 테두리, 바깥 점선 테두리 색(계산값만), 글자 색
-  red: { bar: RED, edge: "#fff", text: "#7f1d1d" },
-  green: { bar: GREEN, edge: "#fff", text: "#14532d" },
-  "red-calc": { bar: "#f87171", edge: "#fff", dash: RED, text: "#7f1d1d" },
-  "green-calc": { bar: "#4ade80", edge: "#fff", dash: GREEN, text: "#14532d" },
-  unknown: { bar: "#9ca3af", edge: "#fff" },
-  free: { bar: "#fff", edge: "#6b7280" },
+  // bar: 줄무늬 색, under: 줄무늬 사이(바탕) 색, w: 굵기(px), op: 줄무늬 불투명도, text: 남은 초 글자 색
+  red: { bar: RED, under: "#fff", w: 11, op: 1, text: "#991b1b" },
+  green: { bar: GREEN, under: "#fff", w: 11, op: 1, text: "#166534" },
+  "red-calc": { bar: RED, under: "#fff", w: 11, op: 0.5, text: "#991b1b" },
+  "green-calc": { bar: GREEN, under: "#fff", w: 11, op: 0.5, text: "#166534" },
+  unknown: { bar: "#9ca3af", under: "#fff", w: 11, op: 1 },
+  // dash·cap: 끊는 모양 (기본 "3 3"·butt = 줄무늬). 둥근 끝 + 아주 짧은 칸 = 점선
+  road: { bar: "#d97706", under: "#fef3c7", w: 7, op: 1, dash: "0.1 9", cap: "round" },
 };
-// 건너는 방향이 위(북쪽)인 줄무늬를 bearing(도, 북쪽에서 시계 방향)만큼 돌린다. 막대는 도로와 나란하고 걷는 방향으로 늘어선다
-function zebraSvg(look, bearing, size) {
-  const n = 5;
-  const gap = size / n;
-  let bars = "";
-  for (let i = 0; i < n; i++) {
-    bars += `<rect x="${size * 0.12}" y="${(i * gap + gap * 0.18).toFixed(1)}" width="${size * 0.76}" height="${(gap * 0.62).toFixed(1)}" rx="0.8"/>`;
-  }
-  const dash = look.dash
-    ? `<rect x="0.8" y="0.8" width="${size - 1.6}" height="${size - 1.6}" rx="3" fill="none" stroke="${look.dash}" stroke-width="1.6" stroke-dasharray="3 2.2"/>`
-    : "";
-  return (
-    `<svg viewBox="0 0 ${size} ${size}" width="${size}" height="${size}" style="transform:rotate(${bearing.toFixed(0)}deg)" aria-hidden="true">` +
-    `${dash}<g fill="${look.bar}" stroke="${look.edge}" stroke-width="${look.edge === "#fff" ? 0.5 : 0.9}">${bars}</g></svg>`
-  );
-}
-function dotSvg(key) {
+CROSS_LOOK.free = CROSS_LOOK.road; // 신호등 없는 횡단보도도 같은 모양
+const NO_DOT = new Set(["free", "road"]); // 멀리 볼 때 점을 그리지 않는 것
+const CROSS_MAX_M = 14; // 그리는 줄무늬는 횡단보도 점에서 양쪽으로 이만큼까지 (긴 걷는 길 선분이 통째로 칠해지지 않게)
+const CROSS_MIN_M = 4; // 걷는 길 선분이 짧아도 양쪽으로 이만큼은 그린다
+const ROAD_MIN_M = 6; // 차도 건넘은 점선이라 짧으면 점 두어 개뿐이다: 양쪽으로 이만큼은
+
+// 멀리 볼 때의 점. 신호 없는 횡단보도는 그리지 않는다
+function dotIcon(key) {
   const look = CROSS_LOOK[key];
   const calc = key.endsWith("-calc");
   const fill = calc ? (key.startsWith("red") ? "#fee2e2" : "#dcfce7") : look.bar;
-  const stroke = calc ? look.dash : "#fff";
+  const stroke = calc ? look.bar : "#fff";
   const dash = calc ? ' stroke-dasharray="3 2"' : "";
-  return `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="${fill}" stroke="${stroke}" stroke-width="2"${dash}/></svg>`;
+  const html = `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="${fill}" stroke="${stroke}" stroke-width="2"${dash}/></svg>`;
+  return L.divIcon({ className: "mark-icon cross far", html, iconSize: [16, 16], iconAnchor: [8, 8], popupAnchor: [0, -8] });
 }
-// key: CROSS_LOOK의 열쇠, sec: 남은 초(모르면 null), far: 멀리 보는 중
-function crossIcon(key, bearing, far, sec) {
+// 가까이 볼 때: 줄무늬는 선으로 그리고, 표시(누르면 팝업이 뜨는 자리)에는 남은 초 글자만 둔다
+function secIcon(key, sec) {
   const look = CROSS_LOOK[key];
-  if (far) {
-    const html = key === "free" ? zebraSvg(look, bearing, 10) : dotSvg(key);
-    const s = key === "free" ? 10 : 16;
-    return L.divIcon({ className: "mark-icon cross far", html, iconSize: [s, s], iconAnchor: [s / 2, s / 2], popupAnchor: [0, -s / 2] });
-  }
-  // 신호 없는 횡단보도는 볼 것(불·초)이 없으니 작게 둔다 (2026-12-05 사용자: "신호 없는 거가 너무 커")
-  const s = key === "free" ? 18 : 30;
-  const label = sec == null || !look.text ? "" : `<span class="cross-sec" style="color:${look.text}">${sec}초</span>`;
-  return L.divIcon({
-    className: "mark-icon cross",
-    html: zebraSvg(look, bearing, s) + label,
-    iconSize: [s, s],
-    iconAnchor: [s / 2, s / 2],
-    popupAnchor: [0, -s / 2],
-  });
+  const html = sec == null || !look.text ? "" : `<span class="cross-sec" style="color:${look.text}">${sec}초</span>`;
+  return L.divIcon({ className: "mark-icon cross", html, iconSize: [0, 0], iconAnchor: [0, 0], popupAnchor: [0, -8] });
 }
-// 횡단보도 점 (lat, lng)에서 가장 가까운 걷는 길 선분의 방향(도). 30 m 안에 걷는 길이 없으면 0 (북쪽)
-function crossingBearing(c, lines) {
+const NO_ICON = L.divIcon({ className: "mark-icon cross", html: "", iconSize: [0, 0] });
+
+// 횡단보도 점에서 가장 가까운 걷는 길 선분 위의, 점 양쪽 CROSS_MAX_M까지의 구간 [[위도, 경도], [위도, 경도]].
+// 30 m 안에 걷는 길이 없으면 null
+function crossingSegment(c, lines) {
+  const M = 111320;
   const k = Math.cos((c.lat * Math.PI) / 180);
+  // 서버가 건너는 길의 처음과 끝(ends)을 주면 그대로 쓴다. 걷는 길 선은 토막이 잘아 가까운 토막 하나로는 몇 m만 칠해졌다
+  // (2026-12-05 실제 경로: 큰길 횡단보도가 6 px). 너무 짧으면 가운데를 두고 양쪽으로 CROSS_MIN_M까지 늘린다
+  if (c.ends?.length === 2) {
+    const [[ay, ax], [by, bx]] = c.ends;
+    const dx = (bx - ax) * k * M;
+    const dy = (by - ay) * M;
+    const len = Math.hypot(dx, dy);
+    const min = c.kind === "road" || c.kind === "free" ? ROAD_MIN_M : CROSS_MIN_M;
+    if (len >= 2 * min) return c.ends;
+    if (len > 0.5) {
+      const my = (ay + by) / 2;
+      const mx = (ax + bx) / 2;
+      const s = min / len;
+      return [
+        [my - (dy * s) / M, mx - (dx * s) / (k * M)],
+        [my + (dy * s) / M, mx + (dx * s) / (k * M)],
+      ];
+    }
+  }
   let best = null;
   for (const p of lines) {
     for (let i = 1; i < p.length; i++) {
       const [ay, ax] = p[i - 1];
       const [by, bx] = p[i];
-      const dx = (bx - ax) * k;
-      const dy = by - ay;
-      const len2 = dx * dx + dy * dy;
-      if (!len2) continue;
-      const px = (c.lng - ax) * k;
-      const py = c.lat - ay;
-      const t = Math.max(0, Math.min(1, (px * dx + py * dy) / len2));
-      const d = (px - t * dx) ** 2 + (py - t * dy) ** 2;
-      if (!best || d < best.d) best = { d, deg: (Math.atan2(dx, dy) * 180) / Math.PI };
+      // 횡단보도 점을 원점으로 둔 m 좌표
+      const a = [(ax - c.lng) * k * M, (ay - c.lat) * M];
+      const b = [(bx - c.lng) * k * M, (by - c.lat) * M];
+      const dx = b[0] - a[0];
+      const dy = b[1] - a[1];
+      const len = Math.hypot(dx, dy);
+      if (!len) continue;
+      const t = Math.max(0, Math.min(len, -(a[0] * dx + a[1] * dy) / len)); // 점을 선분에 내린 자리(a에서 m)
+      const foot = [a[0] + (dx / len) * t, a[1] + (dy / len) * t];
+      const d = Math.hypot(foot[0], foot[1]);
+      if (!best || d < best.d) best = { d, a, dx: dx / len, dy: dy / len, t, len };
     }
   }
-  return best && best.d < (30 / 111320) ** 2 ? best.deg : 0;
+  if (!best || best.d > 30) return null;
+  const { a, dx, dy, t, len } = best;
+  const from = Math.min(t - CROSS_MIN_M, Math.max(0, t - CROSS_MAX_M));
+  const to = Math.max(t + CROSS_MIN_M, Math.min(len, t + CROSS_MAX_M));
+  const at = (s) => [c.lat + (a[1] + dy * s) / M, c.lng + (a[0] + dx * s) / (k * M)];
+  return [at(from), at(to)];
 }
 
 const divIcon = (className, html, w, h) =>
@@ -353,7 +368,7 @@ function stopIcon(mode, color) {
 // 팝업에는 걷는 사람에게 필요한 것만 둔다: 지금 불과 남은 시간 (2026-12-04 사용자: "빨간불인지 초록불인지만 중요").
 // 지금 불을 모르면 짧게 한 줄. 신호 주기·자료 숫자는 보여 주지 않는다.
 function crossingText(c) {
-  if (c.kind === "free") return '<div class="mark-live wait">신호등이 없는 횡단보도입니다.</div>';
+  if (c.kind === "free" || c.kind === "road") return '<div class="mark-live wait">신호등 없이 차도를 건너요. 차를 조심하세요.</div>';
   return '<div class="mark-live wait">지금 신호를 알 수 없어요.</div>';
 }
 
@@ -962,16 +977,35 @@ export default function MapView({
     if (!crossings.length) return;
     const layer = L.layerGroup();
     const stops = [];
-    const drawn = []; // { marker, bearing, key, sec }
+    const drawn = []; // { marker, seg, lines, key, sec }
     const isFar = () => map.getZoom() < FAR_ZOOM;
-    const redraw = (d) => d.marker.setIcon(crossIcon(d.key, d.bearing, isFar(), d.sec));
+    // 가까이: 걷는 길 위에 줄무늬 선(바탕 선 + 끊어 그린 색 선 = 줄무늬) + 표시에는 남은 초만. 멀리: 점만
+    // 걷는 길을 못 찾은 횡단보도(seg 없음)는 가까이서도 점으로 둔다
+    const redraw = (d) => {
+      d.lines?.remove();
+      d.lines = null;
+      const look = CROSS_LOOK[d.key];
+      if (isFar() || !d.seg) {
+        d.marker.setIcon(NO_DOT.has(d.key) ? NO_ICON : dotIcon(d.key));
+        return;
+      }
+      const open = () => d.marker.openPopup();
+      // "cross" 칸: 걷는 길 선(overlayPane)보다 위, 마커보다 아래. 걷는 길을 나중에 다시 그려도 줄무늬를 덮지 않는다
+      if (!map.getPane("cross")) map.createPane("cross").style.zIndex = 450;
+      d.lines = L.layerGroup([
+        L.polyline(d.seg, { pane: "cross", color: look.under, weight: look.w + 2, opacity: 1, lineCap: "butt" }),
+        L.polyline(d.seg, { pane: "cross", color: look.bar, weight: look.w, opacity: look.op, lineCap: look.cap ?? "butt", dashArray: look.dash ?? "3 3" }),
+      ]);
+      d.lines.eachLayer((l) => l.on("click", open));
+      d.lines.addTo(layer);
+      d.marker.setIcon(secIcon(d.key, d.sec));
+    };
     for (const c of crossings) {
-      const hasSignal = c.kind === "signal" || c.itstId;
-      // 신호등이 있는 곳(자료에 있거나, 곁에 신호 교차로가 있다)은 처음엔 회색 줄무늬, 나머지는 흰 줄무늬
-      const d = { bearing: crossingBearing(c, walkLines), key: hasSignal ? "unknown" : "free", sec: null };
-      d.marker = L.marker([c.lat, c.lng], { icon: crossIcon(d.key, d.bearing, isFar(), null), zIndexOffset: 300 }).bindPopup(
-        crossingText(c),
-      );
+      const road = c.kind === "road";
+      const hasSignal = !road && (c.kind === "signal" || c.itstId);
+      // 신호등이 있는 곳(자료에 있거나, 곁에 신호 교차로가 있다)은 처음엔 회색 줄무늬, 신호등 없는 곳은 주황 점선
+      const d = { seg: crossingSegment(c, walkLines), key: road ? "road" : hasSignal ? "unknown" : "free", sec: null, lines: null };
+      d.marker = L.marker([c.lat, c.lng], { icon: NO_ICON, zIndexOffset: 300 }).bindPopup(crossingText(c));
       drawn.push(d);
       // 지금 신호를 알 수 있는 곳(교차로 번호나 배운 신호가 있다)만 빨강·초록으로 칠한다.
       // 색이 바뀌면 아이콘을 새로 만들고, 초만 바뀌면 글자만 고친다 (1초마다 아이콘을 새로 만들면 누르기가 끊긴다)
@@ -987,8 +1021,9 @@ export default function MapView({
           else if (!isFar()) redraw(d);
         }
       };
-      if (c.kind !== "free" && (c.itstId || c.learnedKey)) stops.push(liveSignal(d.marker, c, look));
+      if (c.kind !== "free" && !road && (c.itstId || c.learnedKey)) stops.push(liveSignal(d.marker, c, look));
       d.marker.addTo(layer);
+      redraw(d);
     }
     // 멀리 보다가 가까이 보면(또는 반대로) 줄무늬 ↔ 점을 바꾼다
     let wasFar = isFar();
@@ -1007,12 +1042,19 @@ export default function MapView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [marksKey]);
 
-  // 처음에 건물 안일 때 내 자리가 든 건물을 파랗게 칠한다 (2026-12-05, 건물 아이콘 대신). 누르면 나오는 시간.
-  // 자리가 옮겨져도 칠한 건물 안이면 글만 바꾸고, 밖으로 옮겨지면 그 자리의 건물을 다시 묻는다.
-  // 지도 자료에 없는 건물(또는 건물 밖으로 잡힌 자리)이면 칠하지 않는다
+  // 내 자리(파란 점)가 지도 자료의 건물 안이면 그 건물을 파랗게 칠한다 (2026-12-05, 건물 아이콘 대신).
+  // 처음엔 "건물 안이라고 볼 때"(GPS 오차가 크다·잰 나오는 시간·서버 어림 = building)만 칠했는데, 오차가 작으면 건물 안에서도
+  // 칠하지 않았다 (2026-12-05 사용자: "건물 안인데 왜 파란색 안 해줘"). 이제 오차와 상관없이 점이 건물 테두리 안이면 칠한다.
+  // building이 있으면 그 자리를 쓰고 누르면 나오는 시간이 뜬다. 칠한 건물 안에서 점이 움직이면 묻지 않고,
+  // 건물 밖(지도 자료에 없는 곳 포함)이면 BUILDING_ASK_M 넘게 움직였을 때만 다시 묻는다 (걸을 때 서버를 덜 부르게)
   const buildingRef = useRef(null); // { shape: L.polygon, ring: [[위도, 경도], ...] }
+  const askedRef = useRef(null); // 마지막으로 물어본 자리 {lat, lng}
   const destOutlineRef = useRef({ key: "", ring: null }); // 목적지가 든 건물의 테두리 (위 안내 그리기에서 씀)
-  const buildingKey = building ? `${building.lat},${building.lng},${building.exitSec}` : "";
+  const spot = building ?? myPosition;
+  const buildingKey =
+    (building ? `${building.lat},${building.lng},${building.exitSec}` : "") +
+    "#" +
+    (spot ? `${spot.lat.toFixed(5)},${spot.lng.toFixed(5)}` : "");
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -1020,21 +1062,24 @@ export default function MapView({
       buildingRef.current?.shape.remove();
       buildingRef.current = null;
     };
-    if (!building) return clear();
+    if (!spot) return clear();
     const now = buildingRef.current;
-    if (now && inRing(building.lat, building.lng, now.ring)) {
-      now.shape.setPopupContent(buildingText(building));
+    if (now && inRing(spot.lat, spot.lng, now.ring)) {
+      if (building) now.shape.bindPopup(buildingText(building)).setPopupContent(buildingText(building));
+      else now.shape.unbindPopup();
       return;
     }
+    const asked = askedRef.current;
+    if (!now && asked && L.latLng(asked.lat, asked.lng).distanceTo([spot.lat, spot.lng]) < BUILDING_ASK_M) return;
+    clear();
+    askedRef.current = { lat: spot.lat, lng: spot.lng };
     let live = true;
-    fetchBuildingOutline(building)
+    fetchBuildingOutline(spot)
       .then((ring) => {
-        if (!live) return;
+        if (!live || !ring || ring.length < 3) return;
         clear();
-        if (!ring || ring.length < 3) return;
-        const shape = L.polygon(ring, { color: "#2563eb", weight: 2, fillColor: "#3b82f6", fillOpacity: 0.25 })
-          .bindPopup(buildingText(building))
-          .addTo(map);
+        const shape = L.polygon(ring, { color: "#2563eb", weight: 2, fillColor: "#3b82f6", fillOpacity: 0.25 }).addTo(map);
+        if (building) shape.bindPopup(buildingText(building));
         shape.bringToBack(); // 걷는 길 선 아래
         buildingRef.current = { shape, ring };
       })

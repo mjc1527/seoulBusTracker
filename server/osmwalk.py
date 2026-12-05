@@ -738,7 +738,8 @@ def _node_cross(g: Graph, prev: int, u: int, nxt: int, zebras) -> float:
 
     가로지른다 = 골목 가지가 들어온 방향과 나가는 방향의 양쪽에 다 있다 (따로 그린 보도가 골목을 지나는 점,
     작은 길 네거리를 곧게 지나는 점). 꺾어 들어가는 것은 어느 쪽 길가로 걷느냐에 달려 세지 않는다.
-    근거가 있어야 센다: OSM 횡단보도 점(highway=crossing), 또는 가로지른 골목 가지 NODE_ZEBRA_M 안의 횡단보도 자료.
+    근거가 있어야 횡단보도로 센다: OSM 횡단보도 점(highway=crossing), 또는 가로지른 골목 가지 NODE_ZEBRA_M 안의 횡단보도 자료.
+    근거가 없으면 -NODE_CROSS_W_M: 횡단보도 없이 차도를 건너는 곳이다 (2026-12-05 사용자: "횡단보도 없어. 근데 차도야 — 넣어").
     (2026-12-04 TMAP 40쌍: 우리 길이 TMAP 횡단보도 양 끝을 다 지나는데 안 센 22곳 가운데 이런 곳이 있었다.)"""
     if u in g.mouths or prev == nxt:
         return 0.0
@@ -773,11 +774,12 @@ def _node_cross(g: Graph, prev: int, u: int, nxt: int, zebras) -> float:
             t = max(0.0, min(1.0, (px * ax + py * ay) / (ax * ax + ay * ay or 1.0)))
             if math.hypot(px - t * ax, py - t * ay) <= NODE_ZEBRA_M:
                 return z.length_m if z.length_m > 0 else NODE_CROSS_W_M
-    return 0.0
+    return -NODE_CROSS_W_M
 
 
-def _split_crossing(steps: list, i: int, w: float) -> None:
-    """steps[i]가 끝나고 steps[i + 1]이 시작하는 점에 길이 w의 건넘을 끼운다: 두 조각에서 w/2씩(조각의 45%까지) 떼어 낸다."""
+def _split_crossing(steps: list, i: int, w: float, kind: str = FACILITY_CROSSWALK) -> None:
+    """steps[i]가 끝나고 steps[i + 1]이 시작하는 점에 길이 w의 건넘을 끼운다: 두 조각에서 w/2씩(조각의 45%까지) 떼어 낸다.
+    kind: 횡단보도(15) 또는 표시 없이 차도를 건넘(PLAIN_CROSS)"""
     s1, s2 = steps[i], steps[i + 1]
     cut1, cut2 = min(w / 2, 0.45 * s1.m), min(w / 2, 0.45 * s2.m)
 
@@ -787,7 +789,70 @@ def _split_crossing(steps: list, i: int, w: float) -> None:
     a = along(s1.p, s1.q, 1 - cut1 / s1.m) if s1.m > 0 else s1.q
     b = along(s2.p, s2.q, cut2 / s2.m) if s2.m > 0 else s2.p
     s1.q, s1.m, s2.p, s2.m = a, s1.m - cut1, b, s2.m - cut2
-    steps.insert(i + 1, _Step(a, b, FACILITY_CROSSWALK, cut1 + cut2, 1))
+    steps.insert(i + 1, _Step(a, b, kind, cut1 + cut2, 1))
+
+
+PLAIN_NEAR_M = 10.0         # 이 거리 안에 이미 건넘(횡단보도·표시 없는 건넘)이 있으면 선이 엇갈려도 새로 끼우지 않는다
+
+
+def _plain_crossings(g: Graph, steps: list) -> None:
+    """보도 조각(종류 11, 급 0)이 골목 가운데 선(급 1, 진입로·주차장 통로 제외)과 점을 나누지 않고 엇갈리면 그 자리에
+    표시 없는 건넘(PLAIN_CROSS)을 끼운다. _node_cross는 점에서 갈라지는 골목만 보므로, 경로의 처음·끝 조각처럼 선 중간에서
+    골목을 지나는 곳을 놓친다 (2026-12-05 사당로 북쪽 보도 끝 골목: 도착 자리까지 곧은 선이 골목을 건넜다)."""
+    marks = [st for st in steps if st.kind in (FACILITY_CROSSWALK, PLAIN_CROSS)]
+
+    def near_mark(x):
+        return any(_flat_m(x, m.p) <= PLAIN_NEAR_M or _flat_m(x, m.q) <= PLAIN_NEAR_M for m in marks)
+
+    i = 0
+    while i < len(steps):
+        st = steps[i]
+        if st.kind != "11" or st.road != 0 or st.m < 2:
+            i += 1
+            continue
+        p, q = (st.p[1], st.p[0]), (st.q[1], st.q[0])   # (위도, 경도)
+        cy0, cy1 = sorted((math.floor(p[0] / CELL_DEG), math.floor(q[0] / CELL_DEG)))
+        cx0, cx1 = sorted((math.floor(p[1] / CELL_DEG), math.floor(q[1] / CELL_DEG)))
+        cand = [g.cells.get((y << 32) + x) for y in range(cy0, cy1 + 1) for x in range(cx0, cx1 + 1)]
+        cand = [c for c in cand if c is not None]
+        hits = []
+        if cand:
+            us = np.concatenate(cand)
+            js = np.concatenate([np.arange(g.indptr[w], g.indptr[w + 1]) for w in us])
+            u_of = np.repeat(us, g.indptr[us + 1] - g.indptr[us])
+            v_of = g.nbr[js]
+            keep = (g.road[js] == 1) & (g.kind[js] == 11) & (g.side[js] != 4) & (u_of < v_of)
+            for a, b in zip(u_of[keep], v_of[keep]):
+                r, s = (float(g.lat[a]), float(g.lng[a])), (float(g.lat[b]), float(g.lng[b]))
+                if not _cross(p, q, r, s):
+                    continue
+                # 엇갈린 자리 (pq 위 비율 f)
+                d1 = (q[0] - p[0], q[1] - p[1])
+                d2 = (s[0] - r[0], s[1] - r[1])
+                den = d1[0] * d2[1] - d1[1] * d2[0]
+                if not den:
+                    continue
+                f = ((r[0] - p[0]) * d2[1] - (r[1] - p[1]) * d2[0]) / den
+                if f * st.m < 1 or (1 - f) * st.m < 1:   # 조각 끝(선 위 자리)에서 그 선 자신과 엇갈린 것으로 잡힌 오차
+                    continue
+                x = [round(st.p[0] + (st.q[0] - st.p[0]) * f, 7), round(st.p[1] + (st.q[1] - st.p[1]) * f, 7)]
+                if not near_mark(x) and all(abs(f - h) * st.m > PLAIN_NEAR_M for h, _ in hits):
+                    hits.append((f, x))
+        if not hits:
+            i += 1
+            continue
+        # 엇갈린 자리마다 조각을 나누고 그 사이에 건넘을 끼운다 (거리 합은 그대로)
+        hits.sort()
+        parts, prev_f, cur = [], 0.0, st.p
+        for f, x in hits:
+            parts.append(_Step(cur, x, st.kind, st.m * (f - prev_f), st.road))
+            cur, prev_f = x, f
+        parts.append(_Step(cur, st.q, st.kind, st.m * (1 - prev_f), st.road))
+        steps[i:i + 1] = parts
+        for k in range(len(hits) - 1, -1, -1):
+            _split_crossing(steps, i + k, NODE_CROSS_W_M, PLAIN_CROSS)
+            marks.append(steps[i + k + 1])
+        i += 2 * len(hits) + 1
 
 
 def _axis(st) -> float | None:
@@ -1049,8 +1114,19 @@ def _outdoor(g: Graph, a: int, cap: float) -> dict[int, float]:
     return best
 
 
+THROUGH_SAVE_M = 50.0       # 건물을 가로지르는 덧선은 바깥 길보다 이만큼 넘게,
+THROUGH_SAVE_FRAC = 0.3     # 그리고 이 비율 넘게 짧을 때만 둔다. 나란한 보도가 곁에 있는데 건물을 뚫지 않게 (2026-12-05 사당로 북쪽 숭실대 건물)
+
+
+def _on_main_road(g: Graph, n: int) -> bool:
+    """점 n이 큰길(2급 이상: 가운데 선·만든 보도·건너는 선)에 붙어 있나. 건물 덧선의 두 끝은 캠퍼스 안 길이어야 한다:
+    큰길 보도에서 들어가 큰길 보도로 나오는 건 캠퍼스를 가로지르는 게 아니라 길가 건물을 뚫는 것이다 (2026-12-05)."""
+    return bool((g.road[int(g.indptr[n]):int(g.indptr[n + 1])] >= 2).any())
+
+
 def build_through(g: Graph, rings: list, progress=None) -> dict:
-    """캠퍼스 테두리(rings) 안 큰 건물을 가로지르는 덧선 가운데, 바깥 길로 가는 것보다 싼 것만 모은다 (through.npz로 저장)."""
+    """캠퍼스 테두리(rings) 안 큰 건물을 가로지르는 덧선 가운데, 두 끝이 큰길이 아니고 바깥 길보다 확실히 짧은 것만 모은다
+    (through.npz로 저장). 확실히 = THROUGH_SAVE_M 넘게, THROUGH_SAVE_FRAC 넘게."""
     set_campuses(rings)
     g.__dict__.pop("_passable", None)   # 앞서 다른 캠퍼스로 가린 결과를 버린다
     rows = []
@@ -1060,10 +1136,14 @@ def build_through(g: Graph, rings: list, progress=None) -> dict:
         for (a, b), item in _building_links(g, k).items():
             by_src.setdefault(a, []).append((b, item))
         for a, items in by_src.items():
-            near = _outdoor(g, a, max(item[0] for _, item in items))
+            if _on_main_road(g, a):
+                continue
+            near = _outdoor(g, a, max(max(item[0] + THROUGH_SAVE_M, item[0] / (1 - THROUGH_SAVE_FRAC)) for _, item in items))
             for b, (cost, fm, pieces) in items:
-                if cost < near.get(b, math.inf):
-                    rows.append((a, b, cost, fm, pieces))
+                out_cost = near.get(b, math.inf)
+                if _on_main_road(g, b) or cost > out_cost - THROUGH_SAVE_M or cost > out_cost * (1 - THROUGH_SAVE_FRAC):
+                    continue
+                rows.append((a, b, cost, fm, pieces))
         g.__dict__.get("_link_cache", {}).pop(k, None)
         if progress and (n + 1) % 100 == 0:
             progress(n + 1, len(ks), len(rows))
@@ -1255,14 +1335,17 @@ def walk(start: tuple[float, float], end: tuple[float, float], depart: float | N
                      if seq[k] != seq[k + 2] else 0.0)
                 if w > 0:
                     _split_crossing(steps, end_at[k], w)
+                elif w < 0:   # 횡단보도 없이 골목(차도)을 가로지른다: 표시 없는 건넘으로 끼운다 (시간은 그대로, 지도에만 다르게)
+                    _split_crossing(steps, end_at[k], -w, PLAIN_CROSS)
     steps = [st for st in steps if st.m > 0.05]
     steps += [_Step(st.q, st.p, st.kind, st.m, st.road) for st in reversed(access(end, b, pb))]
+    if g.sided:   # 선 중간에서 골목 가운데 선과 엇갈리는 곳 (출발·도착 자리에서 길까지 곧은 선 포함)
+        _plain_crossings(g, steps)
     if not g.sided:
         steps = _infer_crossings(g, steps, crosswalks)
     else:
-        for st in steps:   # 표시 없이 좁은 길을 건너는 선(build_walk_graph.PLAIN_CROSS)은 그냥 걷는 길로 답한다
-            if st.kind == PLAIN_CROSS:
-                st.kind = "11"
+        # 표시 없이 좁은 길을 건너는 선(build_walk_graph.PLAIN_CROSS)은 걷는 길(11)로 답하되 "plain"을 달아 따로 둔다.
+        # 시간 계산(TMAP처럼 횡단보도로 세지 않는다)은 그대로고, 지도가 "횡단보도 없는 차도 건넘"으로 그린다 (2026-12-05)
         steps = _join_crossings(steps)
     # 같은 종류가 이어지는 것끼리 한 선으로
     pieces: list[list] = []
@@ -1288,8 +1371,9 @@ def walk(start: tuple[float, float], end: tuple[float, float], depart: float | N
         pieces.append(["11", [[start[1], start[0]], [end[1], end[0]]], 0.0])
     total = sum(m for *_, m in pieces)
     features = [{"type": "Feature", "geometry": {"type": "LineString", "coordinates": coords},
-                 "properties": {"index": i, "distance": round(m, 1), "facilityType": "11" if kind == INDOOR else kind,
-                                "source": "osm", **({"indoor": True} if kind == INDOOR else {})}}
+                 "properties": {"index": i, "distance": round(m, 1), "facilityType": "11" if kind in (INDOOR, PLAIN_CROSS) else kind,
+                                "source": "osm", **({"indoor": True} if kind == INDOOR else {}),
+                                **({"plain": True} if kind == PLAIN_CROSS else {})}}
                 for i, (kind, coords, m) in enumerate(pieces)]
     return {"type": "FeatureCollection", "features": features,
             "properties": {"totalDistance": round(total, 1), "source": "osm", "graph": g.built}}

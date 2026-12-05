@@ -79,8 +79,8 @@ import crossing_log
 from signal_clock import clock_row
 from signals import Intersection, any_dropped, load_intersections, pedestrian_readings, pick_for_crossing
 from signalstore import get_pattern, load_store
-from walkroute import (crosswalks_with_signals, intersections_on_route, parse_tmap_route, trim_start_loop, walk_from,
-                       walk_line)
+from walkroute import (crosswalks_with_signals, intersections_on_route, parse_tmap_route, road_crossing_marks,
+                       trim_start_loop, walk_from, walk_line)
 
 log = logging.getLogger("run-or-not")
 router = APIRouter()
@@ -601,6 +601,7 @@ def ground_times(start: tuple[float, float], target: tuple[float, float], walk_j
         guesses: list = []
         crosswalks, unknown = crosswalks_with_signals(route, infos, intersections, store, received, now, marks=marks,
                                                       guesses=guesses)
+        marks += road_crossing_marks(walk_json)   # 횡단보도 없이 차도를 건너는 곳 (지도 표시만)
         walk_m, flat_m, source = route.total_m, route.flat_m, "tmap"
     else:
         # 걷는 길을 못 받았다. 남북 거리 + 동서 거리로 대신한다. 어느 횡단보도를 건너는지 알 수 없어서
