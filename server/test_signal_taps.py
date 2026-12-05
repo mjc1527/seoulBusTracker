@@ -90,6 +90,8 @@ def test_endpoint_answers_learned_signals_without_calling(client, tmp_path, monk
     _write(tmp_path, monkeypatch, at=DEPARTED)
     monkeypatch.setattr(runornot_api.time, "time", lambda: DEPARTED + 30)
     got = client.get("/api/signal-learned", params={"key": KEY}).json()
+    # 앞으로의 불(신호 시계): 지금 빨강이 끝나면 초록 23초, 빨강 107초 ... (배운 한 바퀴 130초)
+    assert got.pop("ahead")[:2] == [[True, GREEN], [False, CYCLE - GREEN]]
     assert got == {"live": True, "green": False, "remainSec": CYCLE - 30, "pattern": None, "source": "learned",
                    "slot": {"from": "10:00", "to": "13:00"}}
     assert client.get("/api/signal-learned", params={"key": "06-9"}).status_code == 404
