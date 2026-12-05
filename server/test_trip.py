@@ -830,6 +830,41 @@ def test_trip_to_a_near_place_gives_the_walking_route_with_its_crossings(client,
     assert walk["totalSec"] >= walk["waitSec"] >= 0 and got["walkSec"] == walk["totalSec"]
 
 
+def test_walk_only_asks_the_live_signals_on_its_route(client, monkeypatch):
+    # 2026-12-05: 걷기만 하는 길도 버스 답처럼 길 위 신호 교차로의 지금 신호를 받아 계산에 넣는다 (전에는 빈 값)
+    import crossing_log
+    import runornot_api as ron
+    from signals import Intersection
+    from test_walkroute import ROUTE
+
+    async def tmap_walk(client, start, end):
+        return ROUTE
+    item = Intersection("9999", "가짜교차로", 37.4957, 126.9573)
+    asked, seen = [], []
+
+    async def fake_gather(c, items, received, now):
+        asked.extend(i.itst_id for i in items)
+        received["9999"] = (now, {"marker": True})
+
+    real_ground = ron.ground_times
+
+    def spy_ground(start, target, walk_json, infos, intersections, store, received, *a, **k):
+        seen.append(dict(received))
+        return real_ground(start, target, walk_json, infos, intersections, store, {}, *a, **k)
+
+    async def no_refresh():
+        return None
+    monkeypatch.setattr(ron, "fetch_walk", tmap_walk)
+    monkeypatch.setattr(ron, "signal_intersections", lambda: [item])
+    monkeypatch.setattr(ron, "intersections_on_route", lambda route, inters, infos=None: list(inters))
+    monkeypatch.setattr(ron, "_gather_signals", fake_gather)
+    monkeypatch.setattr(ron, "ground_times", spy_ground)
+    monkeypatch.setattr(crossing_log, "refresh", no_refresh)
+    got = client.post("/api/trip", json={"lat": 37.49620, "lng": 126.95750, "destLat": 37.49519, "destLng": 126.95710})
+    assert got.status_code == 200 and got.json()["walk"]["source"] == "tmap"
+    assert asked == ["9999"] and "9999" in seen[0]
+
+
 def test_trip_to_a_near_place_without_a_walking_route_guesses_from_the_distance(client):
     got = client.post("/api/trip", json={"lat": 37.4963, "lng": 126.9575, "destLat": 37.4965, "destLng": 126.9577}).json()
     assert got["walk"]["source"] == "straight" and got["walk"]["path"] == [] and got["walk"]["waitSec"] == 0

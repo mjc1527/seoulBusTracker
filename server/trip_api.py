@@ -49,6 +49,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
+import crossing_log
 import runornot
 import runornot_api as ron
 import usage_log
@@ -418,13 +419,22 @@ async def _walk_only(start: tuple[float, float], dest: tuple[float, float], now:
     돌려주는 것: {"totalSec", "walkM", "waitSec", "crosswalkCount", "unknownSignals", "source", "path", "crossings",
     "exitSec", "insideGuess", "ticket"}. 길을 전혀 못 받으면 곧은 거리로 어림하고 source가 "straight"다.
     ticket: 걸으며 건넌 횡단보도 기록(POST /api/crossings)에 붙일 표. 버스 답의 표와 달리 판정이 없어 said는 "walkonly"다."""
-    async with httpx.AsyncClient(timeout=ron.TIMEOUT_SEC, follow_redirects=False) as client:
-        walk_json = await ron.fetch_walk(client, start, dest)
     # 횡단보도 자료는 길 가운데에서 CROSSWALK_RADIUS_M(1.5 km) 안을 본다. WALK_ONLY_MAX_M(곧은 거리 2 km) 안의 길은 다 들어온다.
     # 기억 열쇠는 가운데를 소수 셋째 자리(약 100 m)로 묶는다 — 내 위치를 그대로 열쇠로 쓰지 않는다 (osm_walk와 같다)
     mid = ((start[0] + dest[0]) / 2, (start[1] + dest[1]) / 2)
-    infos = await asyncio.to_thread(ron.crosswalks_near, f"walk:{mid[0]:.3f},{mid[1]:.3f}", mid[0], mid[1])
-    my, g = ron.ground_times(start, dest, walk_json, infos, ron.signal_intersections(), ron.signal_store(), {}, now,
+    intersections = ron.signal_intersections()
+    received: dict = {}
+    async with httpx.AsyncClient(timeout=ron.TIMEOUT_SEC, follow_redirects=False) as client:
+        walk_json = await ron.fetch_walk(client, start, dest)
+        await crossing_log.refresh()   # 사용자들이 걸으며 잡은 기록으로 배운 신호 (10분마다 읽는다)
+        infos = await asyncio.to_thread(ron.crosswalks_near, f"walk:{mid[0]:.3f},{mid[1]:.3f}", mid[0], mid[1])
+        # 버스 답(run_or_not)처럼 걷는 길 위 신호 교차로의 지금 신호를 받는다 (2026-12-05).
+        # 전에는 빈 값을 넘겨 C-ITS 교차로 곁 횡단보도도 "모름"으로 어림했다 (대표 길 790개에서 신호등 횡단보도의 41%)
+        route = ron.parse_tmap_route(walk_json) if walk_json else None
+        asked = (ron.intersections_on_route(route, intersections, infos=infos)[:ron.MAX_SIGNAL_INTERSECTIONS]
+                 if route is not None else [])
+        await ron._gather_signals(client, asked, received, now)
+    my, g = ron.ground_times(start, dest, walk_json, infos, intersections, ron.signal_store(), received, now,
                              exit_sec, guess_inside=True)
     total = my["walk"]
     # 신호 대기 = 전체 − (기다림 없이 걷는 시간 + 건물 나오는 시간). 걷는 길의 평지 거리로 센다
