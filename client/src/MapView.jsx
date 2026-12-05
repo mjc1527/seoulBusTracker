@@ -287,9 +287,15 @@ function dotIcon(key) {
   return L.divIcon({ className: "mark-icon cross far", html, iconSize: [16, 16], iconAnchor: [8, 8], popupAnchor: [0, -8] });
 }
 // 가까이 볼 때: 줄무늬는 선으로 그리고, 표시(누르면 팝업이 뜨는 자리)에는 남은 초 글자만 둔다
+// 남은 초는 거리의 보행 신호등 잔여시간 표시기처럼: 검은 상자에 불빛 하나 + 숫자 (2026-12-05 사용자, 안 D).
+// 계산한 값(-calc)은 불빛을 속 빈 고리로 그린다 (팝업의 점선 칩과 같은 뜻)
 function secIcon(key, sec) {
   const look = CROSS_LOOK[key];
-  const html = sec == null || !look.text ? "" : `<span class="cross-sec" style="color:${look.text}">${sec}초</span>`;
+  const tone = key.startsWith("green") ? "green" : "red";
+  const html =
+    sec == null || !look.text
+      ? ""
+      : `<span class="cross-sec ${tone}${key.endsWith("-calc") ? " calc" : ""}"><i class="lamp"></i><b class="n">${sec}</b></span>`;
   return L.divIcon({ className: "mark-icon cross", html, iconSize: [0, 0], iconAnchor: [0, 0], popupAnchor: [0, -8] });
 }
 const NO_ICON = L.divIcon({ className: "mark-icon cross", html: "", iconSize: [0, 0] });
@@ -1028,8 +1034,8 @@ export default function MapView({
           redraw(d);
         } else if (sec !== d.sec) {
           d.sec = sec;
-          const el = d.marker.getElement()?.querySelector(".cross-sec");
-          if (el) el.textContent = `${sec}초`;
+          const el = d.marker.getElement()?.querySelector(".cross-sec .n");
+          if (el) el.textContent = `${sec}`;
           else if (!isFar()) redraw(d);
         }
       };
