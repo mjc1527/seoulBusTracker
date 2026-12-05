@@ -1740,8 +1740,8 @@ export default function TripCard({ onPosition, onTripChange }) {
             <span className="oth-time">{guide.totalSec != null ? clockAfter(plannedAt, guide.totalSec) : "—"}</span>
             <span className="oth-dur">
               {guide.totalSec != null
-                ? `${minutes(Math.max(0, (plannedAt + guide.totalSec * 1000 - Date.now()) / 1000))} 예상`
-                : `약 ${guide.apiMinutes}분 예상`}
+                ? minutes(Math.max(0, (plannedAt + guide.totalSec * 1000 - Date.now()) / 1000))
+                : `약 ${guide.apiMinutes}분`}
             </span>
           </p>
           <TimeBar c={guide} from={barFrom} />
@@ -1844,7 +1844,7 @@ export default function TripCard({ onPosition, onTripChange }) {
           </button>
           {showOthers && (
             <ul className="trip-list" aria-label="다른 경로">
-              {others.map(({ c, i, names }, k) => (
+              {others.map(({ c, i }, k) => (
                 <Fragment key={i}>
                   {k === walkAt && (
                     <li>
@@ -1852,7 +1852,7 @@ export default function TripCard({ onPosition, onTripChange }) {
                     </li>
                   )}
                   <li>
-                    <OtherRoute c={c} names={names} at={plan.plannedAt} onPick={() => switchTo(i)} />
+                    <OtherRoute c={c} at={plan.plannedAt} onPick={() => switchTo(i)} />
                   </li>
                 </Fragment>
               ))}
@@ -2023,11 +2023,12 @@ function when(sec) {
 // "다른 경로"의 한 줄: "501 숭실대입구역 | 13:51 도착 (53분)". 누르면 그 경로로 다시 계산해서 안내한다.
 // 도착 시각은 처음 찾을 때(at) 구한 시각이고, 괄호 안의 분은 지금부터 그 시각까지 남은 시간이다.
 // 도착 시각을 구하지 못한 경로는 서울시가 준 소요 시간을 쓴다.
-// 다른 경로 한 줄: 도착 시각 · 타는 것들 · 걸리는 시간. "11:10  5511 → 9호선  49분"
-// 눈이 먼저 가는 도착 시각을 맨 앞에, 걸리는 시간을 맨 끝에 두고, 가운데(노선)만 길면 줄인다.
-// 타는 정류소 이름은 빼고 title에 둔다 (누르면 안내에 나온다). 계산하지 못한 경로는 흐리게, 서울시 예상 시간으로.
-// 같은 길(구간마다 타는 곳·내리는 곳이 같은 것)은 한 줄로 합친다. 가장 일찍 닿는 것을 대표로 두고(누르면 그것으로 안내),
-// 구간마다 다른 번호를 "6019·753"처럼 잇는다. 서버의 trip.path_shape와 같은 기준이다.
+// 다른 경로 한 줄: 도착 시각 · 타는 곳들 · 걸리는 시간. "11:10  숭실대중문앞 → 9호선  49분"
+// 눈이 먼저 가는 도착 시각을 맨 앞에, 걸리는 시간을 맨 끝에 두고, 가운데만 길면 줄인다.
+// 가운데는 버스면 타는 정류장 이름, 지하철이면 호선이다 (2026-12-05 사용자. 전에는 버스 번호를 "752·040·6019"처럼 이었다).
+// 계산하지 못한 경로는 흐리게, 서울시 예상 시간으로.
+// 같은 길(구간마다 타는 곳·내리는 곳이 같은 것)은 한 줄로 합친다. 가장 일찍 닿는 것을 대표로 둔다(누르면 그것으로 안내).
+// 서버의 trip.path_shape와 같은 기준이다.
 function sameWay(rows) {
   const wayKey = (c) => c.legs.map((l) => `${l.mode}:${l.board.id}>${l.alight.id}`).join("|");
   const groups = new Map();
@@ -2041,13 +2042,7 @@ function sameWay(rows) {
   const unsure = (c) => (c.totalSec != null && c.unsureLegs?.length ? 1 : 0);
   const before = (a, b) => unsure(a) - unsure(b) || at(a) - at(b);
   return [...groups.values()]
-    .map((g) => {
-      const best = g.reduce((a, b) => (before(b.c, a.c) < 0 ? b : a));
-      // 대표와 같은 정도로 아는 경로의 번호만 잇는다 (정보가 없거나 실제 차가 안 보이는 버스를 탈 수 있는 것처럼 보이지 않게)
-      const known = best.c.totalSec == null ? g : g.filter((r) => r.c.totalSec != null && unsure(r.c) === unsure(best.c));
-      const names = best.c.legs.map((_, k) => [...new Set(known.map((r) => r.c.legs[k].routeName))].join("·"));
-      return { ...best, names };
-    })
+    .map((g) => g.reduce((a, b) => (before(b.c, a.c) < 0 ? b : a)))
     .sort((a, b) => before(a.c, b.c) || a.i - b.i);
 }
 
@@ -2086,7 +2081,7 @@ function WalkGuide({ walk, at, dest, open, onToggle }) {
       <p className="trip-pick">
         <span className="ron-route">추천</span>
         <span className="oth-time">{clockAfter(at, walk.totalSec)}</span>
-        <span className="oth-dur">{minutes(left)} 예상</span>
+        <span className="oth-dur">{minutes(left)}</span>
       </p>
       <div
         className={`trip-walk-row${open ? " open" : ""}`}
@@ -2132,7 +2127,7 @@ function WalkRoute({ walk, at, onPick }) {
   );
 }
 
-function OtherRoute({ c, names, at, onPick }) {
+function OtherRoute({ c, at, onPick }) {
   const known = c.totalSec != null;
   const left = known ? Math.max(0, (at + c.totalSec * 1000 - Date.now()) / 1000) : null;
   return (
@@ -2147,7 +2142,8 @@ function OtherRoute({ c, names, at, onPick }) {
         {known && unsureNote(c) ? " ⚠️" : ""}
       </span>
       <span className="oth-legs">
-        <LegChain legs={names ? c.legs.map((l, k) => ({ ...l, routeName: names[k] })) : c.legs} />
+        {/* 버스는 타는 정류장 이름, 지하철은 호선 (2026-12-05 사용자: 번호를 여럿 잇는 것보다 어디서 타는지가 낫다) */}
+        <LegChain legs={c.legs} stops />
       </span>
       <span className="oth-dur">{known ? minutes(left) : `약 ${c.apiMinutes}분`}</span>
     </button>
@@ -2330,12 +2326,12 @@ function frontCands(f) {
   return cands;
 }
 
-// "752 → 7호선" (버스는 번호만, 지하철은 노선 색 띠)
-function LegChain({ legs }) {
+// "752 → 7호선" (버스는 번호만, 지하철은 노선 색 띠). stops면 버스는 번호 대신 타는 정류장 이름: "숭실대중문앞 → 7호선"
+function LegChain({ legs, stops = false }) {
   return legs.map((l, i) => (
     <span key={i}>
       {i > 0 && " → "}
-      <LegName leg={l} brief />
+      {stops && !isSubway(l) ? <b>{stopLabel(l, l.board.name)}</b> : <LegName leg={l} brief />}
     </span>
   ));
 }
