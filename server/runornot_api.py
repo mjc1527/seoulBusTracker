@@ -266,6 +266,12 @@ async def fetch_walk(client: httpx.AsyncClient, start: tuple[float, float], end:
     return await osm_walk(start, end) or await tmap_walk(client, start, end)
 
 
+def walk_source(walk_json: dict) -> str:
+    """걷는 길을 구한 곳: 우리 도로망(osmwalk)이면 "osm", 아니면 "tmap"."""
+    props = walk_json.get("properties") if isinstance(walk_json, dict) else None
+    return "osm" if isinstance(props, dict) and props.get("source") == "osm" else "tmap"
+
+
 async def tmap_walk(client: httpx.AsyncClient, start: tuple[float, float], end: tuple[float, float]) -> dict | None:
     """TMAP의 걷는 길. 키가 없거나 하루 한도·실패면 None. 같은 도착점으로 받은 길을 WALK_KEEP_SEC 동안 서버 메모리에
     두고, 지금 위치가 그 길 위(walkroute.WALK_REUSE_M 안)면 TMAP을 부르지 않고 그 길을 지금 위치부터 잘라 쓴다
@@ -602,7 +608,8 @@ def ground_times(start: tuple[float, float], target: tuple[float, float], walk_j
         crosswalks, unknown = crosswalks_with_signals(route, infos, intersections, store, received, now, marks=marks,
                                                       guesses=guesses)
         marks += road_crossing_marks(walk_json)   # 횡단보도 없이 차도를 건너는 곳 (지도 표시만)
-        walk_m, flat_m, source = route.total_m, route.flat_m, "tmap"
+        # 어느 길찾기가 답했나: osm = 우리 도로망(osmwalk), tmap = TMAP. 예전에는 둘 다 "tmap"이라 헷갈렸다 (2026-12-05 사용자)
+        walk_m, flat_m, source = route.total_m, route.flat_m, walk_source(walk_json)
     else:
         # 걷는 길을 못 받았다. 남북 거리 + 동서 거리로 대신한다. 어느 횡단보도를 건너는지 알 수 없어서
         # 횡단보도에서 기다리는 시간이 빠진다. 답이 실제보다 빠르게 나올 수 있다.
@@ -683,7 +690,7 @@ def build_answer(
         "nextBusVehId": coming[1].veh_id if len(coming) > 1 else None,
         "mySec": {name: round(sec) for name, sec in my_sec.items()},
         "walkM": round(walk_m),
-        "walkSource": source,             # tmap: 걷는 길, straight: 남북 + 동서 거리로 대신함 (횡단보도 대기 없음)
+        "walkSource": source,             # osm: 우리 도로망의 걷는 길, tmap: TMAP의 걷는 길, straight: 남북 + 동서 거리로 대신함 (횡단보도 대기 없음)
         "crosswalks": [{"atM": round(c.at_m), "lengthM": round(c.length_m),
                         "signal": "live" if c.signal is not None else "range"} for c in crosswalks],
         # 지도에 띄울 걷는 길의 횡단보도 표시 (위치·길이·신호를 어디서 얻었나). walkroute.crossing_mark

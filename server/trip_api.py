@@ -70,6 +70,7 @@ PATH_OPS = ("getPathInfoByBus", "getPathInfoBySubway", "getPathInfoByBusNSub")
 MAX_SUBWAY_STATIONS = 8   # 한 번 물을 때 지하철 도착 정보를 받을 역의 수 상한
 # 갈아타러 걷는 길·마지막에 걷는 길을 걷는 길(TMAP)과 횡단보도·신호로 구하는 것은 순위 위쪽 후보 몇 개만 한다.
 # 나머지는 곧은 거리로 어림한다(trip.walk_sec). 정류소 → 정류소, 정류소 → 목적지 구간은 늘 같으므로 기억해 둔다.
+WALKED = ("osm", "tmap")      # 진짜 걷는 길로 구한 walkSource (우리 도로망·TMAP). straight·transfer는 어림
 TOP_WALK_CANDIDATES = 3
 WALK_SEG_TTL_SEC = 6 * 3600   # TMAP 자료는 24시간 넘게 두지 않기로 했다 (README "데이터와 지도 출처")
 SHORT_SEG_M = 10.0            # 이보다 가까우면(같은 자리) TMAP을 부르지 않고 어림한다.
@@ -387,7 +388,7 @@ async def _walk_segment(client: httpx.AsyncClient, seg: tuple, now: float, inter
         my, g = ron.ground_times(a, b, walk_json, infos, intersections, store, {}, now, 0.0)
     finally:
         runornot._my_speeds.reset(token)
-    if g["walkSource"] != "tmap":
+    if g["walkSource"] not in WALKED:
         return key, None
     value = {"sec": my["walk"], "crossings": g["crossings"], "path": g["walkPath"]}
     ron._remember("walkseg", key, value, WALK_SEG_TTL_SEC)
@@ -441,7 +442,7 @@ async def _walk_only(start: tuple[float, float], dest: tuple[float, float], now:
                              exit_sec, guess_inside=True)
     total = my["walk"]
     # 신호 대기 = 전체 − (기다림 없이 걷는 시간 + 건물 나오는 시간). 걷는 길의 평지 거리로 센다
-    route = ron.parse_tmap_route(walk_json) if g["walkSource"] == "tmap" else None
+    route = ron.parse_tmap_route(walk_json) if g["walkSource"] in WALKED else None
     plain = runornot.times_by_speed(route.flat_m if route else g["walkM"], g["exitSec"])["walk"]
     return {
         "totalSec": round(total),

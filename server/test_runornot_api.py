@@ -698,3 +698,10 @@ def test_building_gives_the_outline_of_the_building_around_me(monkeypatch):
     assert c.post("/api/building", json={"lat": 10.0, "lng": 127.0}).status_code == 422   # 한국 밖
     monkeypatch.setattr(osmwalk, "graph", lambda: None)   # 도로망 파일이 없다
     assert c.post("/api/building", json={"lat": 37.0005, "lng": 127.0005}).json() == {"outline": None}
+
+
+def test_walk_source_names_who_found_the_walk():
+    # 우리 도로망(osmwalk)의 답은 "osm", TMAP의 답은 "tmap" (2026-12-05: 둘 다 "tmap"이라 어느 쪽이 답했는지 몰랐다)
+    from runornot_api import walk_source
+    assert walk_source({"type": "FeatureCollection", "features": [], "properties": {"source": "osm"}}) == "osm"
+    assert walk_source({"type": "FeatureCollection", "features": []}) == "tmap"
