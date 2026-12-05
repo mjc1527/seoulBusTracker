@@ -743,6 +743,9 @@ class SubwayCtx(NamedTuple):
     depths: list                # subway_data.Depth 목록
     transfers: list             # subway_data.Transfer 목록
     trains: dict                # 역 이름(normalize) → subway.TrainArrival 목록 (그 역의 실시간 도착, 모든 방향)
+    # 지금이 지하철이 끊기는 시간대(trip_api.SUBWAY_OFF_HOURS)이고 실시간 한도가 남아 있는가. 그러면 받은 역에 그 방향 열차가
+    # 하나도 없을 때 "운행하지 않는다"로 본다. 아니면(낮) 배차 간격으로 어림한다 (2026-12-06 새벽 1시에 7호선 경로가 1등이던 것)
+    off_hours_check: bool = False
 
 
 class Catch(NamedTuple):
@@ -879,7 +882,8 @@ def plan(cand: Candidate, first: dict | None, arrivals_by_route: dict[str, list[
             out, t, guess, problem = _plan_subway_leg(cand, i, leg, first, first_bus, t, subway, walks)
             legs_out.append(out)
             if t is None:
-                return _result(cand, first, legs_out, None, True, problem=problem)
+                return _result(cand, first, legs_out, None, True, problem=problem,
+                               off_hours=bool(problem and problem.endswith("지금 운행하지 않아요")))
             estimated = estimated or guess
             continue
         items = arrivals_by_route.get(leg.route_id) or []
@@ -983,6 +987,9 @@ def _plan_subway_leg(cand: Candidate, i: int, leg: Leg, first: dict | None, firs
            "walkCrossings": None, "walkPath": None}
     if ctx is None:
         return out, None, True, "지하철 정보를 쓸 수 없어요"
+    if ctx.off_hours_check and not trains and normalize(leg.board_name) in ctx.trains:
+        # 새벽: 이 역에서 이 방향으로 오는 열차가 없다 = 막차가 지났다. 배차 간격으로 어림하면 다니지 않는 열차를 타는 경로가 1등이 된다
+        return out, None, True, f"{subway_route_name(leg.line)}은 지금 운행하지 않아요"
     if i == 0:
         if first is None or first.get("answer") in (None, "unknown", "far"):
             return out, None, True, None

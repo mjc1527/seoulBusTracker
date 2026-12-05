@@ -562,6 +562,30 @@ def test_plan_subway_without_ctx_says_why():
     assert p["totalSec"] is None and p["problem"]
 
 
+def test_plan_subway_at_night_without_trains_is_off_hours():
+    # 2026-12-06 01:16 숭실대레지던스홀 → 고속터미널: 7호선이 끊겼는데 배차 간격으로 어림해 1등이었다
+    first = {"answer": "walk", "mySec": {"walk": 400, "run": 250, "sprint": 200}}
+    cand = trip.Candidate((SUB_LEG,), 20, 3000)
+    night = _subway_ctx([_train("7002", 120, toward="상도 방면")])._replace(off_hours_check=True)
+    p = trip.plan(cand, first, {}, (37.4867, 126.9821), 0, subway=night)
+    assert p["totalSec"] is None and p["offHours"] and p["problem"] == "7호선은 지금 운행하지 않아요"
+    day = _subway_ctx([])                                 # 낮에는 열차가 안 보여도 배차 간격으로 어림한다 (API가 잠깐 비었을 수 있다)
+    assert trip.plan(cand, first, {}, (37.4867, 126.9821), 0, subway=day)["totalSec"] is not None
+    unasked = trip.SubwayCtx(night.net, None, [], [], {}, True)   # 실시간을 받지 않은 역이면 끊겼다고 단정하지 않는다
+    assert not trip.plan(cand, first, {}, (37.4867, 126.9821), 0, subway=unasked)["offHours"]
+    running = {"totalSec": 6000, "apiMinutes": 90, "legs": [{"routeName": "N64"}]}
+    assert trip.rank([p, running]) == [running]
+
+
+def test_subway_off_hours_window():
+    import trip_api
+    from datetime import datetime
+    import runornot_api as ron
+    at = lambda h, m: datetime(2026, 12, 6, h, m, tzinfo=ron.KST).timestamp()
+    assert trip_api.subway_off_hours(at(1, 16)) and trip_api.subway_off_hours(at(0, 0))
+    assert not trip_api.subway_off_hours(at(5, 30)) and not trip_api.subway_off_hours(at(23, 50))
+
+
 def test_catch_train_skips_trains_that_close_before_i_arrive():
     trains = [_train("a", 100), _train("b", 400)]
     assert trip.catch_train(trains, 300)[:2] == (430, "b")

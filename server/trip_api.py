@@ -234,7 +234,18 @@ async def _subway_ctx(client: httpx.AsyncClient, cands: list[Candidate], now: fl
     names = list(boards)[:MAX_SUBWAY_STATIONS]
     got = await asyncio.gather(*(subway_api.fetch_station_trains(client, boards[n].line, boards[n].board_name, now)
                                  for n in names))
-    return SubwayCtx(d.net, d.coords, d.depths, d.transfers, dict(zip(names, got)))
+    return SubwayCtx(d.net, d.coords, d.depths, d.transfers, dict(zip(names, got)),
+                     subway_off_hours(now) and not subway_api.quota_out(now))
+
+
+# 지하철이 끊기는 시각(한국 시간, 분). 막차는 역마다 00시~01시 사이, 첫차는 05시 반쯤이다. 이 안에서 실시간 도착에
+# 열차가 없으면 운행하지 않는다고 본다 (trip.SubwayCtx.off_hours_check). 밖에서는 열차가 없어도 배차 간격으로 어림한다
+SUBWAY_OFF_HOURS = (0, 5 * 60 + 30)
+
+
+def subway_off_hours(now: float) -> bool:
+    at = datetime.fromtimestamp(now, ron.KST)
+    return SUBWAY_OFF_HOURS[0] <= at.hour * 60 + at.minute < SUBWAY_OFF_HOURS[1]
 
 
 MAX_JOIN_ROUTES = 12   # 직접 잇기에 쓰는 버스 노선 수 상한 (출발 쪽·도착 쪽 따로). 노선마다 정류소 목록을 하루 한 번 받는다
