@@ -947,3 +947,13 @@ def test_frontier_at_the_stop_waits_for_the_bus_coming_soon():
     assert got[0]["vehId"] == "A" and got[0]["answer"] == "walk" and got[0]["headline"] == "정류장에서 기다리세요"
     away = frontier([ONE], "119000073", first("walk", walk=20), {"100100081": items}, DEST_AT_ALIGHT, NOW)
     assert away[0]["vehId"] == "A" and away[0]["answer"] != "walk"   # 정류소에 없으면 40초 버스는 뛰어야 한다
+
+
+def test_paced_walk_is_the_slowest_pace_that_makes_it():
+    # 2026-12-05: 뛰라는 답이면 걷기 시간(953초)이 열차 오는 시간(688초)보다 길어 시간 막대에서 기다림이 사라졌다.
+    # 열차 전에 닿는 가장 느린 걸음으로 센다: 뛰면 632초에 닿아 56초 기다린다
+    my = {"walk": 953, "run": 632, "sprint": 546}
+    assert trip.paced_walk(my, 688) == 632
+    assert trip.paced_walk(my, 1000) == 953     # 걸어도 된다
+    assert trip.paced_walk(my, 600) == 546      # 전속력이면 된다
+    assert trip.paced_walk(my, 300) == 546      # 다 늦으면 전속력

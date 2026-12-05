@@ -43,6 +43,17 @@ MAX_FRONTIER = 8              # 프런티어에 남기는 버스 수 상한
 CATCHES = ("walk", "run", "sprint", "tight")  # 이 답이면 이번 버스를 탄다고 본다 (tight는 빠듯하지만 "타라"는 답이다)
 
 
+def paced_walk(my_sec: dict, board_at: float) -> float:
+    """첫 정류소(승강장)까지 실제로 갈 시간: 버스(열차)가 오기 전에 닿는 가장 느린 걸음 (걷기 → 뛰기 → 전속력).
+    다 늦으면 전속력. 화면의 시간 막대가 걷기 다음 기다림을 이 값으로 나눈다 (2026-12-05 사용자: 뛰라는 답이면
+    걷기 시간이 버스 오는 시간보다 길어 기다림이 사라졌다 — "14분 걷기, 열차 13분 뒤")."""
+    for pace in ("walk", "run", "sprint"):
+        sec = my_sec.get(pace)
+        if sec is not None and sec <= board_at:
+            return sec
+    return my_sec.get("sprint", my_sec["walk"])
+
+
 class Place(NamedTuple):
     name: str
     lat: float
@@ -912,7 +923,7 @@ def plan(cand: Candidate, first: dict | None, arrivals_by_route: dict[str, list[
             else:
                 # 이번 버스는 놓친다. 걸어가서 탈 수 있는 다음 버스. (놓친다는 답이면 이번 버스는 여기서 걸러진다)
                 board_at, veh, guess = catch_after(coming, walk_to, behind)
-            out["walkToSec"] = round(walk_to)
+            out["walkToSec"] = round(paced_walk(first["mySec"], board_at))
         else:
             if not coming and wait is None:
                 # 갈아탈 노선에 지금 오고 있는 버스가 없고 "출발대기"도 아니다. 새벽처럼 지금은 다니지 않는 노선일 수 있다.
@@ -977,7 +988,7 @@ def _plan_subway_leg(cand: Candidate, i: int, leg: Leg, first: dict | None, firs
                                       trains[0].code == subway.POS_CODE)
         else:
             board_at, train, guess = catch_train(trains, walk_to)
-        out["walkToSec"] = round(walk_to)
+        out["walkToSec"] = round(paced_walk(first["mySec"], board_at))
     else:
         prev = cand.legs[i - 1]
         if prev.mode == "subway":
