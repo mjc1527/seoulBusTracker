@@ -477,6 +477,19 @@ def test_signal_endpoint_tells_the_light_now(client):
     assert ("tdata", "2589") in client.calls
 
 
+def test_ahead_lights_follow_the_timetable_after_the_light_now():
+    # 지도 팝업의 신호 시계: 지금 빨강 22초 남음, 시간표는 초록 30초·빨강 90초 되풀이 → 그 뒤 초록 30, 빨강 90, ...
+    def state_at(at):
+        x = (at + 98) % 120          # 지금(0초)은 바퀴의 98초째: 빨강(30~120초)이 22초 남았다
+        return {"green": True, "remainSec": 30 - x} if x < 30 else {"green": False, "remainSec": 120 - x}
+    got = runornot_api.ahead_lights(state_at, {"green": False, "remainSec": 22.0}, 0.0)
+    assert [g for g, _ in got[:3]] == [True, False, True]
+    assert got[0][1] == pytest.approx(30, abs=0.6) and got[1][1] == pytest.approx(90, abs=0.6)
+    # 시간표가 받은 지금 불과 어긋나면 쓰지 않는다
+    assert runornot_api.ahead_lights(state_at, {"green": True, "remainSec": 10.0}, 0.0) is None
+    assert runornot_api.ahead_lights(lambda at: None, {"green": False, "remainSec": 22.0}, 0.0) is None
+
+
 def test_signal_endpoint_refuses_unknown_intersections(client):
     assert client.get("/api/signal", params={"itst": "9999", **ENDS}).status_code == 404
     assert client.get("/api/signal", params={"itst": "abc", **ENDS}).status_code == 422
@@ -499,6 +512,18 @@ def test_signal_endpoint_says_when_the_intersection_gives_no_countdown(client, m
     assert got == {"live": False, "reason": "no-countdown"}
 
 
+def test_signal_endpoint_says_changing_when_the_light_is_turning(client, monkeypatch):
+    # 색이 바뀌는 순간(남은 시간 1초)의 값은 버린다. 다시 받아도 그러면 "changing" — 화면이 몇 초 뒤 다시 묻는다.
+    # 남은 시간을 아예 안 주는 교차로(no-countdown)와 갈라야 한다. 그쪽은 화면이 그만 묻는다 (2026-12-05 숭실대후문)
+    async def turning(_client, itst_id, fresh=False):
+        now = runornot_api.time.time()
+        return now, tdata_row(now, nt=("stop-And-Remain", 10), st=("stop-And-Remain", 10))
+    monkeypatch.setattr(runornot_api, "fetch_signal", turning)
+    monkeypatch.setattr(runornot_api, "SIGNAL_RETRY_WAIT_SEC", 0)
+    got = client.get("/api/signal", params={"itst": "2589", **ENDS}).json()
+    assert got == {"live": False, "reason": "changing"}
+
+
 def test_fetch_walk_reuses_route_while_i_walk_along_it(monkeypatch):
     # 안내 중 30초마다 다시 구해도, 받은 길 위에 있으면 TMAP을 다시 부르지 않는다 (하루 1,000번)
     import asyncio
@@ -511,6 +536,10 @@ def test_fetch_walk_reuses_route_while_i_walk_along_it(monkeypatch):
         calls.append(kw["json"]["startX"])
         return data
 
+    async def no_osm(start, end):   # 우리 도로망이 못 찾아 TMAP으로 받는 때
+        return None
+
+    monkeypatch.setattr(runornot_api, "osm_walk", no_osm)
     monkeypatch.setenv("TMAP_APP_KEY", "test")
     monkeypatch.setattr(runornot_api, "_json", fake_json)
     monkeypatch.setattr(runornot_api, "_walks", {})
@@ -551,8 +580,47 @@ def test_signals_are_fetched_per_district_and_shared(monkeypatch):
     assert calls == ["11210", "9999"]      # 같은 구의 두 교차로는 한 번에
 
 
-def test_fetch_walk_falls_back_to_osm_when_tmap_fails(monkeypatch):
-    # TMAP 하루 한도·실패·키 없음이면 OSM 도로망으로 직접 계산한 길을 쓴다 (osm_walk)
+def test_fetch_walk_uses_osm_first_and_tmap_only_when_osm_finds_nothing(monkeypatch):
+    # 2026-12-04부터 걷는 길은 우리 도로망(osm_walk) 먼저. 못 찾을 때(None)만 TMAP을 부른다
+    import asyncio
+    found = {"type": "FeatureCollection", "features": [], "properties": {"source": "osm"}}
+    tmap_data = {"type": "FeatureCollection", "features": [{"type": "Feature"}]}
+    osm_answers, tmap_calls = [found, None], []
+
+    async def osm(start, end):
+        return osm_answers.pop(0)
+
+    async def tmap(client, kind, method, url, **kw):
+        tmap_calls.append(1)
+        return tmap_data
+
+    monkeypatch.setattr(runornot_api, "WALK_FIRST", "osm")
+    monkeypatch.setattr(runornot_api, "osm_walk", osm)
+    monkeypatch.setattr(runornot_api, "_json", tmap)
+    monkeypatch.setattr(runornot_api, "trim_start_loop", lambda d, s: d)
+    monkeypatch.setattr(runornot_api, "_walks", {})
+    monkeypatch.setattr(runornot_api, "_tmap_down_until", 0.0)
+    monkeypatch.setenv("TMAP_APP_KEY", "test")
+    got = asyncio.run(runornot_api.fetch_walk(None, (37.5, 127.0), (37.501, 127.0)))
+    assert got is found and tmap_calls == []              # 우리 길을 찾으면 TMAP을 부르지 않는다
+    got = asyncio.run(runornot_api.fetch_walk(None, (37.5, 127.0), (37.501, 127.0)))
+    assert got is tmap_data and tmap_calls == [1]        # 못 찾으면 TMAP
+
+
+def test_fetch_walk_without_tmap_key_gives_none_when_osm_finds_nothing(monkeypatch):
+    import asyncio
+
+    async def none(start, end):
+        return None
+
+    monkeypatch.setattr(runornot_api, "WALK_FIRST", "osm")
+    monkeypatch.setattr(runornot_api, "osm_walk", none)
+    monkeypatch.delenv("TMAP_APP_KEY", raising=False)
+    assert asyncio.run(runornot_api.fetch_walk(None, (37.5, 127.0), (37.501, 127.0))) is None
+
+
+def test_fetch_walk_tmap_first_setting_falls_back_to_osm_when_tmap_fails(monkeypatch):
+    # WALK_FIRST=tmap(예전 방식): TMAP 하루 한도·실패·키 없음이면 OSM 도로망으로 직접 계산한 길을 쓴다
     import asyncio
     asked = []
 
@@ -563,6 +631,7 @@ def test_fetch_walk_falls_back_to_osm_when_tmap_fails(monkeypatch):
     async def quota(client, kind, method, url, **kw):
         return {"error": {"code": "QUOTA_EXCEEDED"}}
 
+    monkeypatch.setattr(runornot_api, "WALK_FIRST", "tmap")
     monkeypatch.setattr(runornot_api, "osm_walk", osm)
     monkeypatch.setattr(runornot_api, "_json", quota)
     monkeypatch.setattr(runornot_api, "_walks", {})
@@ -587,3 +656,52 @@ def test_osm_walk_wait_uses_signal_guess_when_clock_cannot(monkeypatch):
     assert wait(37.51, 127.01, path, 0.0) is None
     clock = runornot_api._osm_wait(lambda _i: (lambda *a: 5.0), inters)
     assert clock(37.5001, 127.0001, path, 0.0) == 5.0
+
+
+def test_exit_time_replaces_the_indoor_piece_of_the_walk():
+    # 건물 안에서 출발하면 osmwalk가 입구까지의 조각(indoor)을 넣는다. 건물 나오는 시간이 들어가면 그 조각은 빼고 센다
+    # (2026-12-05 레지던스홀: 걷기 61초에 나오는 시간 60초를 그대로 더해 건물 안을 두 번 셌다)
+    def line(a, b, m, indoor=False):
+        props = {"distance": m, "facilityType": "11", **({"indoor": True} if indoor else {})}
+        return {"type": "Feature", "geometry": {"type": "LineString", "coordinates": [a, b]}, "properties": props}
+    walk = {"type": "FeatureCollection", "features": [
+        line([127.0, 37.5], [127.0, 37.50027], 30.0, indoor=True), line([127.0, 37.50027], [127.0, 37.50117], 100.0)]}
+    assert runornot_api.start_indoor_m(walk) == 30.0
+    s, t = (37.5, 127.0), (37.50117, 127.0)
+    none, _ = runornot_api.ground_times(s, t, walk, [], [], {}, {}, 0.0, 0.0)
+    out, info = runornot_api.ground_times(s, t, walk, [], [], {}, {}, 0.0, 60.0)
+    assert none["walk"] == pytest.approx(130 / 1.2, abs=1)      # 나오는 시간이 없으면 건물 안도 걷는 길로
+    assert out["walk"] == pytest.approx(60 + 100 / 1.2, abs=1)  # 있으면 그 시간 + 건물 밖 길만
+    assert info["walkM"] == 130                                 # 화면의 거리는 그대로
+    # 건물 안 조각이 맨 앞이 아니면(도착 쪽 건물) 빼지 않는다
+    back = {"type": "FeatureCollection", "features": list(reversed(walk["features"]))}
+    assert runornot_api.start_indoor_m(back) == 0.0
+
+
+def test_building_gives_the_outline_of_the_building_around_me(monkeypatch):
+    import osmwalk
+
+    class FakeGraph:
+        def building_at(self, lat, lng):
+            return 7 if (37.0 < lat < 37.001 and 127.0 < lng < 127.001) else None
+
+        def outline(self, k):
+            return [(37.0, 127.0), (37.0, 127.001), (37.001, 127.001), (37.001, 127.0)]
+
+    monkeypatch.setattr(osmwalk, "graph", lambda: FakeGraph())
+    app = FastAPI()
+    app.include_router(router)
+    c = TestClient(app)
+    inside = c.post("/api/building", json={"lat": 37.0005, "lng": 127.0005}).json()
+    assert inside["outline"] == [[37.0, 127.0], [37.0, 127.001], [37.001, 127.001], [37.001, 127.0]]
+    assert c.post("/api/building", json={"lat": 37.01, "lng": 127.0005}).json() == {"outline": None}
+    assert c.post("/api/building", json={"lat": 10.0, "lng": 127.0}).status_code == 422   # 한국 밖
+    monkeypatch.setattr(osmwalk, "graph", lambda: None)   # 도로망 파일이 없다
+    assert c.post("/api/building", json={"lat": 37.0005, "lng": 127.0005}).json() == {"outline": None}
+
+
+def test_walk_source_names_who_found_the_walk():
+    # 우리 도로망(osmwalk)의 답은 "osm", TMAP의 답은 "tmap" (2026-12-05: 둘 다 "tmap"이라 어느 쪽이 답했는지 몰랐다)
+    from runornot_api import walk_source
+    assert walk_source({"type": "FeatureCollection", "features": [], "properties": {"source": "osm"}}) == "osm"
+    assert walk_source({"type": "FeatureCollection", "features": []}) == "tmap"

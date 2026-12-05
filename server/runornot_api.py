@@ -12,7 +12,7 @@
 이 파일이 하는 일은 값을 받아 오고, 이미 있는 계산 함수에 넣고, 답을 정리하는 것뿐이다.
     서울시 노선정보조회       정류소의 좌표 (하루에 한 번 받아 둔다)
     서울시 버스도착정보조회   이번 버스와 다음 버스가 오는 시간 (노선마다 20초 동안 기억한다)
-    TMAP 보행자 경로 안내     걷는 길과 가는 길의 횡단보도
+    TMAP 보행자 경로 안내     걷는 길과 가는 길의 횡단보도 — 우리 도로망(osmwalk)이 길을 못 찾을 때만
     서울 T Data               그 횡단보도 곁 신호 교차로의 실시간 보행 신호
 계산은 runornot.py, arrivals.py, walkroute.py, crosswalks.py, signals.py, signalstore.py가 한다.
 
@@ -21,7 +21,8 @@ main.py에는 이 파일의 router를 붙이는 줄을 넣었고, 브라우저�
 
 지키는 것:
     내 위치는 계산에만 쓰고 기록하지 않는다. 주소(URL)에 넣지 않으려고 GET이 아니라 POST로 받는다.
-    걷는 길을 구할 때 출발 위치가 TMAP(SK)으로 전달된다. TMAP에서 받은 길은 저장하지 않는다.
+    걷는 길은 서버 안의 도로망(osmwalk)으로 먼저 구한다. 그걸로 못 찾을 때만 출발 위치가 TMAP(SK)으로 전달된다.
+    TMAP에서 받은 길은 저장하지 않는다.
     인증키와 키가 들어간 주소는 로그에 남기지 않는다. 실패하면 오류의 종류만 남긴다.
     바깥 API가 실패하거나 이상한 모양으로 답해도 죽지 않는다.
         걷는 길이 없으면       남북 거리 + 동서 거리로 대신한다. 이때는 횡단보도에서 기다리는 시간이 빠진다
@@ -35,7 +36,8 @@ main.py에는 이 파일의 router를 붙이는 줄을 넣었고, 브라우저�
 
 설정 (.env):
     SEOUL_BUS_KEY        공공데이터포털 키 (main.py와 같은 것)
-    TMAP_APP_KEY         TMAP 앱키. 없으면 걷는 길 없이 계산한다
+    TMAP_APP_KEY         TMAP 앱키. 없으면 우리 도로망 길만 쓰고, 그것도 못 찾으면 걷는 길 없이 계산한다
+    WALK_FIRST           osm(기본): 우리 도로망 먼저, 못 찾으면 TMAP. tmap: TMAP 먼저, 실패하면 도로망
     TDATA_API_KEY        T Data 키. 없으면 실시간 신호 없이 계산한다
     CROSSWALK_CSV        전국횡단보도표준데이터 파일의 경로. 없으면 횡단보도 자료 없이 계산한다
     SIGNAL_INTERSECTIONS_CSV   신호 교차로 목록(itstId, itstNm, lat, lon)의 경로 (fetch_intersections.py가 만든다)
@@ -72,10 +74,13 @@ from geometry import distance_m
 import runornot
 from runornot import decide, detail_parts, find_stop, headline, manhattan_m, message, parse_stops, times_by_speed
 import signal_clock
+import signal_taps
+import crossing_log
 from signal_clock import clock_row
 from signals import Intersection, any_dropped, load_intersections, pedestrian_readings, pick_for_crossing
 from signalstore import get_pattern, load_store
-from walkroute import crosswalks_with_signals, intersections_on_route, parse_tmap_route, walk_from, walk_line
+from walkroute import (crosswalks_with_signals, intersections_on_route, parse_tmap_route, road_crossing_marks,
+                       trim_start_loop, walk_from, walk_line)
 
 log = logging.getLogger("run-or-not")
 router = APIRouter()
@@ -248,15 +253,34 @@ _tmap_down_until = 0.0   # TMAP이 실패하면 이 시각(monotonic)까지는 �
 _walks: dict[tuple, list[tuple[float, dict]]] = {}   # 도착점 -> [(기억이 끝나는 시각, 응답), ...] 서버 메모리에만, 로그에 남기지 않는다
 
 
+WALK_FIRST = os.getenv("WALK_FIRST", "osm")   # osm: 우리 도로망 먼저, 못 찾으면 TMAP (2026-12-04~). tmap: 예전처럼 TMAP 먼저
+
+
 async def fetch_walk(client: httpx.AsyncClient, start: tuple[float, float], end: tuple[float, float]) -> dict | None:
-    """TMAP의 걷는 길. 같은 도착점으로 받은 길을 WALK_KEEP_SEC 동안 서버 메모리에 두고, 지금 위치가 그 길 위
-    (walkroute.WALK_REUSE_M 안)면 TMAP을 부르지 않고 그 길을 지금 위치부터 잘라 쓴다 (walkroute.walk_from).
-    걷는 길에는 출발 위치가 들어 있어서 파일·로그에는 남기지 않고, 10분 뒤에 지운다.
+    """걷는 길. 우리 OSM 도로망(osmwalk)으로 먼저 구하고, 못 찾을 때만 TMAP을 부른다 (2026-12-04).
+    우리 길이 TMAP과 견줘 길이 중앙값 1.03배·37쌍 중 11쌍은 더 짧았고, 신호를 넣어 고른다 (_길찾기검증 "TMAP과 비교").
+    못 찾는 때: 출발·도착 150 m 안에 길이 없거나(osmwalk.SNAP_MAX_M) 길이 이어지지 않거나 도로망 파일이 없을 때.
+    WALK_FIRST=tmap이면 예전처럼 TMAP 먼저, 실패하면 우리 길."""
+    if WALK_FIRST == "tmap":
+        return await tmap_walk(client, start, end) or await osm_walk(start, end)
+    return await osm_walk(start, end) or await tmap_walk(client, start, end)
+
+
+def walk_source(walk_json: dict) -> str:
+    """걷는 길을 구한 곳: 우리 도로망(osmwalk)이면 "osm", 아니면 "tmap"."""
+    props = walk_json.get("properties") if isinstance(walk_json, dict) else None
+    return "osm" if isinstance(props, dict) and props.get("source") == "osm" else "tmap"
+
+
+async def tmap_walk(client: httpx.AsyncClient, start: tuple[float, float], end: tuple[float, float]) -> dict | None:
+    """TMAP의 걷는 길. 키가 없거나 하루 한도·실패면 None. 같은 도착점으로 받은 길을 WALK_KEEP_SEC 동안 서버 메모리에
+    두고, 지금 위치가 그 길 위(walkroute.WALK_REUSE_M 안)면 TMAP을 부르지 않고 그 길을 지금 위치부터 잘라 쓴다
+    (walkroute.walk_from). 걷는 길에는 출발 위치가 들어 있어서 파일·로그에는 남기지 않고, 10분 뒤에 지운다.
     TMAP이 실패하면 FAILED_TTL_SEC 동안은 TMAP을 건너뛴다 (다른 API들과 같다)."""
     global _tmap_down_until
     key = os.getenv("TMAP_APP_KEY")
     if not key:
-        return await osm_walk(start, end)
+        return None
     end_key = (round(end[0], 5), round(end[1], 5))
     now = time.monotonic()
     kept = [(until, d) for until, d in _walks.get(end_key, []) if until > now]
@@ -265,14 +289,15 @@ async def fetch_walk(client: httpx.AsyncClient, start: tuple[float, float], end:
         if reused is not None:
             return reused
     if now < _tmap_down_until:
-        return await osm_walk(start, end)
+        return None
     body = {"startX": start[1], "startY": start[0], "endX": end[1], "endY": end[0], "startName": "start",
             "endName": "end", "reqCoordType": "WGS84GEO", "resCoordType": "WGS84GEO", "searchOption": "0"}
     data = await _json(client, "tmap", "POST", TMAP_URL, params={"version": "1"},
                        headers={"appKey": key, "Accept": "application/json"}, json=body)
     if not isinstance(data, dict) or not data.get("features"):
         _tmap_down_until = now + FAILED_TTL_SEC
-        return await osm_walk(start, end)   # 하루 한도·실패: TMAP 없이 직접 계산한다
+        return None
+    data = trim_start_loop(data, start)   # 출발점이 건물 뒤 길에 붙어 한 바퀴 도는 것을 걷어 낸다
     if len(_walks) > 300:   # 너무 커지지 않게, 기억이 끝난 도착점을 치운다
         for k in [k for k, v in _walks.items() if all(until <= now for until, _ in v)]:
             del _walks[k]
@@ -301,7 +326,7 @@ def _osm_wait(crossing_wait, intersections):
 
 
 async def osm_walk(start: tuple[float, float], end: tuple[float, float]) -> dict | None:
-    """TMAP을 쓸 수 없을 때(키 없음·하루 한도·실패) OpenStreetMap 도로망으로 직접 계산한 걷는 길 (osmwalk.py).
+    """OpenStreetMap 도로망으로 직접 계산한 걷는 길 (osmwalk.py). 걷는 길은 이것을 먼저 쓴다 (fetch_walk).
     답은 TMAP과 같은 모양이다. 횡단보도마다 닿는 시각의 신호를 신호 시계로 물어 길을 고른다 (signal_clock.crossing_wait).
     numpy나 도로망 파일(WALK_GRAPH, 기본 deploy-data/walk_graph.npz)이 없으면 None."""
     try:
@@ -336,6 +361,12 @@ def is_osm(walk_json) -> bool:
     return isinstance(walk_json, dict) and (walk_json.get("properties") or {}).get("source") == "osm"
 
 
+def _weak_signals(answer: dict) -> int:
+    """답의 걷는 길에서 지금 신호를 모르고 자료 숫자로만 셈한 신호등(data)과 신호를 모르는 횡단보도(unknown)의 수."""
+    return sum(1 for m in answer.get("crossings") or ()
+               if m.get("kind") == "unknown" or (m.get("kind") == "signal" and m.get("source") == "data"))
+
+
 def greener(base: dict, alt: dict | None) -> bool:
     """신호를 넣어 고른 길의 답(alt)이 TMAP 길의 답(base)보다 나은가."""
     if not alt:
@@ -344,6 +375,10 @@ def greener(base: dict, alt: dict | None) -> bool:
     if a not in _ANSWER_RANK or b not in _ANSWER_RANK:
         return False
     if (alt.get("walkM") or 0) < (base.get("walkM") or 0) * GREEN_MIN_LENGTH:
+        return False
+    # 신호를 덜 아는 길은 고르지 않는다: 자료 숫자(data)·모르는 신호는 실제보다 짧게 잡힐 수 있어 거짓으로 이긴다
+    # (2026-12-04 사당로: TMAP 길은 실시간 빨강 67초, OSM 길은 같은 횡단보도를 자료 빨강 34초로 계산해 3번 중 2번 이겼다)
+    if _weak_signals(alt) > _weak_signals(base):
         return False
     if _ANSWER_RANK[a] != _ANSWER_RANK[b]:
         return _ANSWER_RANK[a] < _ANSWER_RANK[b]
@@ -544,6 +579,19 @@ INSIDE_GAP_M = 35.0
 INSIDE_GUESS_SEC = 120.0   # 아직 잰 적 없는 건물의 나오는 시간 (화면의 INSIDE_GUESS_SEC과 같다)
 
 
+def start_indoor_m(walk_json: dict | None) -> float:
+    """걷는 길 맨 앞의 건물 안 조각(osmwalk가 "indoor": true로 표시) 길이 합(m). 없으면 0 (TMAP 길도 0)."""
+    total = 0.0
+    for f in (walk_json or {}).get("features", []):
+        if (f.get("geometry") or {}).get("type") != "LineString":
+            continue
+        props = f.get("properties") or {}
+        if not props.get("indoor"):
+            break
+        total += float(props.get("distance") or 0.0)
+    return total
+
+
 def ground_times(start: tuple[float, float], target: tuple[float, float], walk_json: dict | None, infos: list,
                  intersections: list, store: dict, received: dict, now: float, exit_sec: float = 0.0,
                  guess_inside: bool = False) -> tuple[dict, dict]:
@@ -559,7 +607,9 @@ def ground_times(start: tuple[float, float], target: tuple[float, float], walk_j
         guesses: list = []
         crosswalks, unknown = crosswalks_with_signals(route, infos, intersections, store, received, now, marks=marks,
                                                       guesses=guesses)
-        walk_m, flat_m, source = route.total_m, route.flat_m, "tmap"
+        marks += road_crossing_marks(walk_json)   # 횡단보도 없이 차도를 건너는 곳 (지도 표시만)
+        # 어느 길찾기가 답했나: osm = 우리 도로망(osmwalk), tmap = TMAP. 예전에는 둘 다 "tmap"이라 헷갈렸다 (2026-12-05 사용자)
+        walk_m, flat_m, source = route.total_m, route.flat_m, walk_source(walk_json)
     else:
         # 걷는 길을 못 받았다. 남북 거리 + 동서 거리로 대신한다. 어느 횡단보도를 건너는지 알 수 없어서
         # 횡단보도에서 기다리는 시간이 빠진다. 답이 실제보다 빠르게 나올 수 있다.
@@ -572,6 +622,12 @@ def ground_times(start: tuple[float, float], target: tuple[float, float], walk_j
                     and distance_m(start[0], start[1], line[0][0], line[0][1]) > INSIDE_GAP_M)
     if inside_guess:
         exit_sec = INSIDE_GUESS_SEC
+    indoor_m = start_indoor_m(walk_json) if route is not None else 0.0
+    if exit_sec > 0 and indoor_m > 0:
+        # 건물 나오는 시간(잰 값·어림)에 건물 안에서 입구까지 걷는 것이 이미 들어 있다. 걷는 길의 건물 안 조각은 빼고 센다
+        # (2026-12-05: 건물 안에서 출발하면 osmwalk가 입구까지의 조각을 넣어 같은 구간을 두 번 셌다 — 레지던스홀 걷기 61초 + 60초)
+        flat_m = max(0.0, flat_m - indoor_m)
+        crosswalks = [c._replace(at_m=max(0.0, c.at_m - indoor_m)) for c in crosswalks]
     my_sec = times_by_speed(flat_m, exit_sec, crosswalks)
     # 신호를 알 수 없는 횡단보도는 위 계산에 없다. 한 곳마다 어림한 기다림(signal_wait.guess_wait)을 더한다.
     unknown_wait = sum(guesses)
@@ -615,13 +671,16 @@ def build_answer(
                              guess_inside=True)
     walk_m, source, crosswalks, unknown, unknown_wait = (g["walkM"], g["walkSource"], g["_crosswalks"],
                                                          g["unknownSignals"], g["unknownWaitSec"])
+    # 이미 정류소에 있으면(runornot.AT_STOP_M 안) 뛸 일이 없다 (decide의 at_stop)
+    at_stop = distance_m(start[0], start[1], stop.lat, stop.lng) <= runornot.AT_STOP_M
     # 버스 시간을 모르면 "다음 버스를 타세요"가 아니라 "모른다"고 답한다.
-    answer = "unknown" if this_bus is None else decide(this_bus, my_sec, in_last_section=last_section)
+    answer = "unknown" if this_bus is None else decide(this_bus, my_sec, in_last_section=last_section, at_stop=at_stop)
     return {
         "answer": answer,                 # walk, run, sprint, tight(빠듯하다), unlikely(타기 어렵다), miss, unknown
-        "headline": headline(answer),                         # 화면에 크게 쓰는 한마디. "뛰세요"
+        "headline": headline(answer, at_stop),                # 화면에 크게 쓰는 한마디. "뛰세요" (정류소에 있으면 "정류장에서 기다리세요")
+        "atStop": at_stop,                # 정류소에 있다. 프런티어의 버스마다 판정도 이것을 따른다 (trip.frontier)
         "detail": detail_parts(answer, next_bus, this_bus),   # 그 아래에 쓰는 말들. ["버스 3분 뒤", "다음 버스 9분 뒤"]
-        "message": message(answer, next_bus, this_bus),       # 소리와 알림으로 알릴 말. 위 둘을 이은 것
+        "message": message(answer, next_bus, this_bus, at_stop),   # 소리와 알림으로 알릴 말. 위 둘을 이은 것
         "busEtaSec": None if this_bus is None else round(this_bus),
         # 이번 버스가 바로 앞 구간에 들어와 있는가. 그때는 여유를 더 두고, miss 대신 tight나 unlikely로 답한다
         "busInLastSection": last_section,
@@ -631,7 +690,7 @@ def build_answer(
         "nextBusVehId": coming[1].veh_id if len(coming) > 1 else None,
         "mySec": {name: round(sec) for name, sec in my_sec.items()},
         "walkM": round(walk_m),
-        "walkSource": source,             # tmap: 걷는 길, straight: 남북 + 동서 거리로 대신함 (횡단보도 대기 없음)
+        "walkSource": source,             # osm: 우리 도로망의 걷는 길, tmap: TMAP의 걷는 길, straight: 남북 + 동서 거리로 대신함 (횡단보도 대기 없음)
         "crosswalks": [{"atM": round(c.at_m), "lengthM": round(c.length_m),
                         "signal": "live" if c.signal is not None else "range"} for c in crosswalks],
         # 지도에 띄울 걷는 길의 횡단보도 표시 (위치·길이·신호를 어디서 얻었나). walkroute.crossing_mark
@@ -743,12 +802,14 @@ async def run_or_not(ask: Ask) -> dict:
         walk_json = await fetch_walk(client, start, (stop.lat, stop.lng))
 
         intersections = signal_intersections()
+        await crossing_log.refresh()   # 사용자들이 걸으며 잡은 기록으로 배운 신호 (10분마다 읽는다)
         received: dict[str, tuple[float, dict]] = {}
         route = parse_tmap_route(walk_json) if walk_json else None
-        asked = intersections_on_route(route, intersections)[:MAX_SIGNAL_INTERSECTIONS] if route is not None else []
+        infos = await asyncio.to_thread(crosswalks_near, stop.stop_id, stop.lat, stop.lng)  # 처음에는 큰 파일을 읽는다
+        asked = (intersections_on_route(route, intersections, infos=infos)[:MAX_SIGNAL_INTERSECTIONS]
+                 if route is not None else [])
         await _gather_signals(client, asked, received, now)
 
-        infos = await asyncio.to_thread(crosswalks_near, stop.stop_id, stop.lat, stop.lng)  # 처음에는 큰 파일을 읽는다
         store = signal_store()
         answer = build_answer(stop, start, arrival_items, walk_json, infos, intersections, store, received,
                               now, ask.exitSec)
@@ -756,7 +817,7 @@ async def run_or_not(ask: Ask) -> dict:
         alt_json = await green_walk(start, (stop.lat, stop.lng), walk_json) if answer["answer"] != "walk" else None
         alt_route = parse_tmap_route(alt_json) if alt_json else None
         if alt_route is not None:
-            more = [i for i in intersections_on_route(alt_route, intersections)[:MAX_SIGNAL_INTERSECTIONS]
+            more = [i for i in intersections_on_route(alt_route, intersections, infos=infos)[:MAX_SIGNAL_INTERSECTIONS]
                     if i.itst_id not in received]
             await _gather_signals(client, more, received, now)
             asked = asked + more
@@ -785,6 +846,93 @@ def light_now(row: dict, got: float, center: tuple[float, float], ends: tuple, n
     return {"green": signal.is_green, "remainSec": round(max(0.0, remain), 1), "code": code}
 
 
+AHEAD_SEC = 240.0   # 지금 불 뒤로 이만큼까지의 신호를 미리 계산한다 (지도 팝업의 신호 시계, 2026-12-05)
+
+
+def ahead_lights(state_at, light: dict, now: float, span_sec: float = AHEAD_SEC) -> list | None:
+    """지금 불(light: {"green", "remainSec"})이 끝난 뒤의 불들 [[초록인가, 길이(초)], ...] — 화면이 "내가 닿을 때의 불"을 그린다.
+
+    state_at(at) → 그 시각의 불 {"green", "remainSec"} 또는 None (시간표 계산이다). 지금 시각의 계산이 받은 지금 불과
+    어긋나면(색이 다르거나 남은 시간이 3초 넘게 다르면) 시간표가 맞지 않는 것이라 None. 계산이 끊기면 거기까지만.
+    """
+    first = state_at(now)
+    if first is None or first["green"] != light["green"] or abs(first["remainSec"] - light["remainSec"]) > 3.0:
+        return None
+    out: list = []
+    t = now + light["remainSec"]
+    for _ in range(16):
+        if t - now >= span_sec:
+            break
+        got = state_at(t + 0.5)   # 바뀐 순간 바로 뒤의 불
+        if got is None:
+            break
+        length = 0.5 + max(0.0, got["remainSec"])
+        if out and out[-1][0] == got["green"]:
+            out[-1][1] = round(out[-1][1] + length, 1)
+        else:
+            out.append([got["green"], round(length, 1)])
+        t += length
+    return out or None
+
+
+def _clock_ahead(item, center, ends, light: dict, now: float) -> list | None:
+    """신호 시간표로 계산한 앞으로의 불 (ahead_lights). 시간표가 없으면 None."""
+    def state_at(at: float):
+        row = clock_row(item.name, at, item.itst_id)
+        return None if row is None else light_now(row, at, center, ends, at)
+    try:
+        return ahead_lights(state_at, light, now)
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
+class Spot(BaseModel):
+    lat: float = Field(ge=33.0, le=39.0)        # 한국 안의 좌표만 받는다
+    lng: float = Field(ge=124.0, le=132.0)
+
+
+def building_outline(lat: float, lng: float) -> list | None:
+    """(lat, lng)가 든 큰 건물의 테두리 [[위도, 경도], ...]. 건물 밖이거나 도로망 파일이 없으면 None."""
+    import osmwalk
+
+    g = osmwalk.graph()
+    k = None if g is None else g.building_at(lat, lng)
+    if k is None:
+        return None
+    return [[round(a, 6), round(b, 6)] for a, b in g.outline(k)]
+
+
+@router.post("/api/building")
+async def building(spot: Spot) -> dict:
+    """내 자리가 든 건물의 테두리. 건물 안에서 출발할 때 지도에 그 건물을 칠한다 (2026-12-05, 건물 아이콘 대신).
+
+    받는 것   {"lat", "lng"} — 위치는 주소(URL)에 넣지 않고 본문으로 받는다. 남기지 않는다
+    돌려주는 것 {"outline": [[위도, 경도], ...]} 또는 건물 밖이면 {"outline": null}
+    """
+    return {"outline": await asyncio.to_thread(building_outline, spot.lat, spot.lng)}
+
+
+@router.get("/api/signal-learned")
+async def signal_learned(key: str = Query(pattern=r"^[0-9A-Za-z가-힣@.,-]{1,60}$")) -> dict:   # "관리번호@위도,경도"도
+    """지도에서 누른, 직접 재서 배운 신호등(실시간이 없는 곳)의 지금 신호 (signal_taps, 2026-12-04).
+
+    받는 것   key(배운 신호등 번호). 지도의 횡단보도 표시(walkroute.crossing_mark)의 learnedKey다
+    돌려주는 것 {"live": true, "green": false, "remainSec": 18.0, "pattern": null, "source": "learned",
+                 "slot": {"from": "13:00", "to": "17:00"}}   (slot: 배운 결과의 시간대 칸. 실시간이 없어 확인은 못 한다)
+                지금 시간대에 배운 결과가 없으면 {"live": false, "reason": "no-countdown"}
+    계산만 하고 T Data를 부르지 않는다. 모르는 번호면 404.
+    """
+    await crossing_log.refresh()
+    if not signal_taps.known(key):
+        raise HTTPException(404, "Unknown signal")
+    now = time.time()
+    got = signal_taps.light(key, now)
+    if got is None:
+        return {"live": False, "reason": "no-countdown"}
+    return {"live": True, "green": got["green"], "remainSec": got["remainSec"], "pattern": None, "source": "learned",
+            "slot": signal_taps.slot(key, now), "ahead": ahead_lights(lambda at: signal_taps.light(key, at), got, now)}
+
+
 @router.get("/api/signal")
 async def signal_now(itst: str = Query(pattern=r"^[0-9]{1,10}$"),
                      aLat: float = Query(ge=33.0, le=39.0), aLng: float = Query(ge=124.0, le=132.0),
@@ -792,7 +940,13 @@ async def signal_now(itst: str = Query(pattern=r"^[0-9]{1,10}$"),
     """지도에서 누른 신호등 횡단보도의 지금 신호. 화면이 팝업을 열 때 한 번, 남은 시간이 0이 되면 다시 묻는다.
 
     받는 것   itst(교차로 번호), 건너는 길의 처음(a)과 끝(b). 지도의 횡단보도 표시(walkroute.crossing_mark)에 있는 값이다
-    돌려주는 것 {"live": true, "green": false, "remainSec": 18.0, "pattern": [[22, 62], ...] 또는 null}
+    돌려주는 것 {"live": true, "green": false, "remainSec": 18.0, "pattern": [[22, 62], ...] 또는 null,
+                 "ahead": [[true, 30.0], [false, 90.0], ...] 또는 null}
+                ahead: 지금 불이 끝난 뒤 약 4분 동안의 불(ahead_lights). 시간표로 계산하고, 시간표가 없으면 재 둔 한 바퀴로.
+                모르면 null. 화면의 신호 시계가 "내가 닿을 때의 불"을 그린다 (2026-12-05)
+                시간표로 계산했으면 source "clock"과 함께 slot {"from": "19:30", "to": "21:00"}(지난 기록 시간표가 이어지는
+                동안, 경찰청 시간표면 null)과 check {"how": "time" | "color", "at": 에포크 초}(최근 3시간 안에 실시간으로
+                맞았던 때, 아직 확인 전이면 null) (signal_clock.explain, 2026-12-05)
                 못 받았으면 {"live": false, "reason": "fetch"}, 받았는데 남은 시간이 없거나(36001처럼 값 없음) 이 횡단보도의
                 값을 고를 수 없으면 {"live": false, "reason": "no-countdown"} (2026-12-03 숭실대입구역 교차로가 그랬다)
     내 위치는 받지 않는다. 같은 교차로는 5초 동안 기억한다(fetch_signal). T Data 하루 상한을 같이 쓴다.
@@ -807,7 +961,8 @@ async def signal_now(itst: str = Query(pattern=r"^[0-9]{1,10}$"),
         light = light_now(checked, now, (item.lat, item.lng), ends, now)
         if light is not None:
             return {"live": True, "green": light["green"], "remainSec": light["remainSec"], "pattern": None,
-                    "source": "clock"}
+                    "source": "clock", **signal_clock.explain(item.itst_id, light["code"], now),
+                    "ahead": _clock_ahead(item, (item.lat, item.lng), ends, light, now)}
     async with httpx.AsyncClient(timeout=TIMEOUT_SEC, follow_redirects=False) as client:
         got_row = await usable_signal(client, itst)
     now = time.time()
@@ -817,9 +972,27 @@ async def signal_now(itst: str = Query(pattern=r"^[0-9]{1,10}$"),
         clock = clock_row(item.name, now, item.itst_id)
         light = None if clock is None else light_now(clock, now, (item.lat, item.lng), ends, now)
         if light is None:
-            return {"live": False, "reason": "fetch" if got_row is None else "no-countdown"}
+            # 색이 바뀌는 순간이라 값을 버려서 못 골랐으면(다시 받아도 그랬으면) "changing". 화면이 몇 초 뒤 다시 묻는다.
+            # "no-countdown"은 남은 시간을 아예 안 주는 교차로라 화면이 그만 묻는다 (2026-12-05 숭실대후문 2590: 바뀌는
+            # 순간에 누르면 no-countdown이 와서 그 뒤로 회색에 머물렀을 수 있다)
+            if got_row is None:
+                reason = "fetch"
+            elif any_dropped(got_row[1], got_row[0]):
+                reason = "changing"
+            else:
+                reason = "no-countdown"
+            return {"live": False, "reason": reason}
         return {"live": True, "green": light["green"], "remainSec": light["remainSec"], "pattern": None,
-                "source": "clock"}
+                "source": "clock", **signal_clock.explain(item.itst_id, light["code"], now),
+                "ahead": _clock_ahead(item, (item.lat, item.lng), ends, light, now)}
     pattern = get_pattern(signal_store(), itst, light["code"], now)
+    ahead = _clock_ahead(item, (item.lat, item.lng), ends, light, now)
+    if ahead is None and pattern and len(pattern) == 1:   # 시간표가 없으면 재 둔 한 바퀴(초록, 빨강)를 되풀이한다
+        g, r = pattern[0]
+        ahead, left, green = [], AHEAD_SEC, not light["green"]
+        while left > 0 and g > 0 and r > 0:
+            ahead.append([green, float(g if green else r)])
+            left -= g if green else r
+            green = not green
     return {"live": True, "green": light["green"], "remainSec": light["remainSec"],
-            "pattern": [[g, r] for g, r in pattern] if pattern else None, "source": "live"}
+            "pattern": [[g, r] for g, r in pattern] if pattern else None, "source": "live", "ahead": ahead or None}

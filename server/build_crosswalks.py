@@ -31,6 +31,7 @@ import re
 import struct
 import sys
 import zipfile
+from pathlib import Path
 from xml.etree import ElementTree as ET
 
 from crosswalks import _read_rows
@@ -41,7 +42,8 @@ BUTTON_M = 15.0   # 보행자작동신호기에서 이 안의 가장 가까운 �
 POLE_END_M = 8.0     # 횡단보도 면의 끝에서 이 안에 보행등이 있으면 그 끝에 보행등이 있다고 본다
 POLE_MATCH_M = 10.0  # 횡단보도 면의 가운데에서 이 안의 줄을 같은 횡단보도로 본다
 COLUMNS = ["횡단보도관리번호", "소재지도로명주소", "위도", "경도", "보행자신호등유무", "녹색신호시간", "적색신호시간",
-           "횡단보도연장", "보행자작동신호기유무", "보행등추정", "자료"]
+           "횡단보도연장", "보행자작동신호기유무", "보행등추정", "건너는방향", "자료"]
+AXIS_MATCH_M = 12.0  # 횡단보도 면의 가운데에서 이 안의 가장 가까운 줄에 그 면의 건너는 방향을 단다
 
 # ---------------------------------------------------------------- EPSG:5186 (GRS80 중부원점, 가산 200000/600000) → 위경도
 _A = 6378137.0
@@ -285,6 +287,71 @@ def mark_pole_ends(rows: list[dict], poles: list[tuple[float, float]], polygons:
     return added
 
 
+def mark_axes(rows: list[dict], polygons: list[list[tuple[float, float]]]) -> int:
+    """줄마다 AXIS_MATCH_M 안의 가장 가까운 횡단보도 면의 건너는 방향(북쪽에서 시계 방향 0~180도)을 "건너는방향"에 단다.
+    단 줄의 수. 점 하나뿐인 자료로는 그 횡단보도가 큰길을 건너는지 옆 골목 어귀를 건너는지 모른다 (2026-12-04 상도로62길:
+    골목 어귀를 건너는 신호 없는 횡단보도를 큰길을 건너는 길에 붙여 "신호등 없음"으로 안내). 면은 긴 쪽이 건너는 방향이다."""
+    deg = 0.001
+    faces: dict[tuple[int, int], list] = {}
+    for ring in polygons:
+        center, e1, e2 = polygon_ends(ring)
+        if math.hypot(e2[0] - e1[0], e2[1] - e1[1]) < 2.0:
+            continue
+        lat, lng = tm5186_to_wgs84(*center)
+        axis = math.degrees(math.atan2(e2[0] - e1[0], e2[1] - e1[1])) % 180.0
+        faces.setdefault((int(lat / deg), int(lng / deg)), []).append((lat, lng, axis))
+    added = 0
+    for row in rows:
+        try:
+            lat, lng = float(row["위도"]), float(row["경도"])
+        except (KeyError, ValueError):
+            continue
+        i, j = int(lat / deg), int(lng / deg)
+        near = [(distance_m(lat, lng, a, b), ax) for di in (-1, 0, 1) for dj in (-1, 0, 1) for a, b, ax in faces.get((i + di, j + dj), [])]
+        near = [x for x in near if x[0] <= AXIS_MATCH_M]
+        if near:
+            row["건너는방향"] = f"{min(near)[1]:.0f}"
+            added += 1
+    # 전국 자료의 줄은 서울시 자료의 같은 번호 줄("서울" + 번호)과 같은 횡단보도다. 점이 면에서 멀어도 그 줄의 방향을 쓴다
+    by_num = {str(r.get("횡단보도관리번호", "")).removeprefix("서울"): r["건너는방향"] for r in rows if r.get("건너는방향")}
+    for row in rows:
+        if not row.get("건너는방향"):
+            got = by_num.get(str(row.get("횡단보도관리번호", "")).removeprefix("서울"))
+            if got:
+                row["건너는방향"] = got
+                added += 1
+    return added
+
+
+def write_faces(polygons: list[list[tuple[float, float]]], poles: list[tuple[float, float]], out_csv: str) -> int:
+    """횡단보도 면마다 한 줄: 위도·경도(가운데), 건너는방향(도), 길이(m), 양끝보행등(Y/N). 쓴 줄의 수.
+    줄 자료(crosswalks.csv)에는 면의 6할쯤만 있어(서울 줄 2만 1천 · 면 3만 7천), 도로망을 만들 때 "이 큰길 가지를 건너는
+    횡단보도가 칠해져 있나"를 이 파일로 본다 (build_walk_graph.add_sides). 2021년판이라 그 뒤 생긴 것은 줄 자료로 메운다."""
+    cell = 20.0
+    grid: dict[tuple[int, int], list[tuple[float, float]]] = {}
+    for x, y in poles:
+        grid.setdefault((int(x // cell), int(y // cell)), []).append((x, y))
+
+    def pole_near(x: float, y: float) -> bool:
+        i, j = int(x // cell), int(y // cell)
+        return any(math.hypot(px - x, py - y) <= POLE_END_M
+                   for di in (-1, 0, 1) for dj in (-1, 0, 1) for px, py in grid.get((i + di, j + dj), []))
+    n = 0
+    with open(out_csv, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["위도", "경도", "건너는방향", "길이", "양끝보행등"])
+        for ring in polygons:
+            center, e1, e2 = polygon_ends(ring)
+            length = math.hypot(e2[0] - e1[0], e2[1] - e1[1])
+            if length < 2.0:
+                continue
+            lat, lng = tm5186_to_wgs84(*center)
+            axis = math.degrees(math.atan2(e2[0] - e1[0], e2[1] - e1[1])) % 180.0
+            w.writerow([f"{lat:.6f}", f"{lng:.6f}", f"{axis:.0f}", f"{length:.1f}", "Y" if pole_near(*e1) and pole_near(*e2) else "N"])
+            n += 1
+    return n
+
+
 def main(national_csv: str, seoul_xlsx: str, out_csv: str, button_xlsx: str | None = None,
          pole_xlsx: str | None = None, crosswalk_shp: str | None = None) -> None:
     national = _read_rows(national_csv)
@@ -296,6 +363,9 @@ def main(national_csv: str, seoul_xlsx: str, out_csv: str, button_xlsx: str | No
     if pole_xlsx and crosswalk_shp:
         poles, polygons = pole_points(pole_xlsx), read_polygons(crosswalk_shp)
         print(f"보행등 {len(poles)}개 · 횡단보도 면 {len(polygons)}개 → 보행등추정 {mark_pole_ends(rows, poles, polygons)}줄에 표시")
+        print(f"건너는 방향 {mark_axes(rows, polygons)}줄에 표시")
+        faces_csv = str(Path(out_csv).with_name("crosswalk_faces.csv"))
+        print(f"횡단보도 면 {write_faces(polygons, poles, faces_csv)}개 → {faces_csv}")
     with open(out_csv, "w", encoding="utf-8-sig", newline="") as f:
         w = csv.DictWriter(f, fieldnames=COLUMNS)
         w.writeheader()

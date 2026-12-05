@@ -2,7 +2,10 @@ import { useEffect, useRef } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { placeIcon } from "./placeIcon.js";
-import { fetchSignal, fetchSubwayLine, lineColor } from "./trip.js";
+import { trimWalk } from "./walkTrim.js";
+import { fetchBuildingOutline, fetchSignal, fetchSubwayLine, lineColor } from "./trip.js";
+import { mySpeeds } from "./mypace.js";
+import { distanceM } from "./runornot.js";
 
 // 지도를 처음 보여 줄 위치와 확대 정도 (서울시청 부근)
 const SEOUL_CENTER = [37.5665, 126.978];
@@ -19,6 +22,7 @@ const MAX_GLIDE_M = 2000; // 이보다 멀리 뛰면 이동이 아니라 초기�
 // 내 위치 표시
 const LOCATE_ZOOM = 16;
 const FOLDED_ZOOM = 17; // 휴대폰에서 카드를 접으면 내 위치를 이만큼 확대해 보여 준다 (주변 길과 정류소가 보이는 정도) // "내 위치" 단추를 눌렀을 때 적어도 이만큼은 확대한다 (정류소와 길이 보이는 정도)
+const FOLLOW_PAUSE_MS = 30_000; // 손으로 지도를 끈 뒤 이만큼은 타고 가는 동안에도 내 위치로 옮기지 않는다
 const ME_COLOR = "#1e6fd9";
 const ME_ICON = L.divIcon({
   className: "me-icon",
@@ -33,6 +37,13 @@ const PATH_STYLE = { color: "#6b7280", weight: 3, opacity: 0.7, dashArray: "4 6"
 const BAND_STYLE = { color: "#16a34a", weight: 16, opacity: 0.25, lineCap: "round", lineJoin: "round", interactive: false };
 // 내가 걸어갈 길 (걷는 길 안내의 선): 회색 실선. 버스·열차가 오는 길(점선)과 나뉘게 굵은 실선으로 그린다
 const WALK_STYLE = { color: "#6b7280", weight: 5, opacity: 0.85, lineCap: "round", lineJoin: "round", interactive: false };
+// 지하철역 가운데(지도의 마름모) ↔ 걷는 길이 시작·끝나는 출구: 역 안(땅 밑)이라 길 모양을 모른다. 점선으로 잇는다 (2026-12-05
+// 사용자: 고속터미널역에서 내려 목적지까지 걷는 길이 출구에서 시작해 역과 끊어져 보였다)
+const UNDER_STYLE = { ...WALK_STYLE, weight: 4, opacity: 0.7, dashArray: "2 9" };
+const BUILDING_ASK_M = 20; // 건물 밖에서 이만큼 움직이면 내 자리의 건물을 다시 묻는다
+const UNDER_MIN_M = 10; // 역 가운데와 길 끝이 이보다 가까우면 잇지 않는다
+const UNDER_MAX_M = 800; // 이보다 멀면 그 역의 출구가 아니다. 큰 역은 출구가 멀다 (고속터미널: 7호선 가운데 ↔ 신반포로 쪽 출구 약 450 m)
+const UNDER_SAME_M = 50; // 내린 곳과 다음에 탈 곳이 이보다 가까우면 같은 역에서 갈아탄다 (걷는 길 없음)
 // 고른 경로를 그리는 색. 구간(버스 한 번)마다 하나씩 차례로 쓴다.
 const LEG_COLORS = ["#1e6fd9", "#9333ea", "#ea580c"];
 const DEST_COLOR = "#dc2626";
@@ -54,7 +65,8 @@ const LOCATE_SVG =
 // {z}/{x}/{y}는 확대 정도와 타일 위치이다.
 // CARTO 키는 client/.env의 VITE_CARTO_KEY에서 읽는다. (.env는 커밋하지 않는다)
 const CARTO_KEY = import.meta.env.VITE_CARTO_KEY;
-// Positron(light_all): 연한 회색 지도. 노선 선과 버스 마커가 눈에 띈다. (제안서의 타일. 그전에는 voyager였다)
+// Positron(light_all): 연한 회색 지도. 노선 선과 버스 마커가 눈에 띈다. (제안서의 타일. 그전에는 voyager였다.
+// 2026-12-05 Voyager로 바꿔 봤다가 사용자가 "회색이 더 보기 편하다"고 해 되돌렸다)
 const TILE_URL = `https://basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png?key=${CARTO_KEY}`;
 
 // 저작자 표시: 지우면 안 된다. (OpenStreetMap, CARTO 이용 조건)
@@ -234,76 +246,359 @@ function popupHtml(bus, passedSec = 0) {
   );
 }
 
-// ---------------------------------------------------------------- 가는 길목의 횡단보도·신호등, 건물
-// 아이콘을 누르면 계산에 쓴 값을 보여 준다. 서버가 준 표시(walkroute.crossing_mark)를 그대로 쓴다.
-const SVG = {
-  signal:
-    '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><rect x="8" y="2.5" width="8" height="19" rx="3" fill="#1f2937"/>' +
-    '<circle cx="12" cy="7" r="2" fill="#ef4444"/><circle cx="12" cy="12" r="2" fill="#f59e0b"/><circle cx="12" cy="17" r="2" fill="#22c55e"/></svg>',
-  crossing:
-    '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><g fill="#334155">' +
-    '<rect x="3" y="4" width="4" height="16" rx="1"/><rect x="10" y="4" width="4" height="16" rx="1"/><rect x="17" y="4" width="4" height="16" rx="1"/></g></svg>',
-  building:
-    '<svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path fill="#2563eb" d="M4 21V5l9-3v19h-2v-3H8v3zm11 0V9l5 2v10z"/>' +
-    '<g fill="#fff"><rect x="6.5" y="7" width="2" height="2"/><rect x="9.5" y="7" width="2" height="2"/><rect x="6.5" y="11" width="2" height="2"/>' +
-    '<rect x="9.5" y="11" width="2" height="2"/></g></svg>',
+// ---------------------------------------------------------------- 가는 길목의 횡단보도, 건물
+// 횡단보도는 걷는 길 선 위에, 실제로 건너는 구간을 굵은 줄무늬 선으로 칠한다. 선이 길을 따라가니 방향·길이가 지도와 맞는다
+// (2026-12-05 사용자: 지도답게. 처음엔 돌린 네모 아이콘이었는데 "안 예뻐" — 길과 어긋나 보이고 옆 횡단보도와 겹쳤다).
+//   실시간(API)으로 받은 불 = 빨강·초록 줄무늬 + 남은 초 · 우리가 계산한 불(신호 시계·배운 신호) = 옅은 빨강·초록 + 남은 초
+//   신호등은 있는데 지금 불을 모름 = 회색 줄무늬
+//   신호등 없이 차도를 건너는 곳(신호등 없는 횡단보도, 횡단보도 없는 골목) = 걷는 길을 그 자리만 비우고 양쪽 끝에 짧은 턱 선.
+//   (주황 점선이었는데 탈 버스가 오는 금빛 점선과 헷갈려 2026-12-05 사용자가 고른 "길 끊기"(안 4)로 바꿨다)
+//   (2026-12-05 사용자: "신호 없는 횡단보도는 (즉, 차도로 건너는 길) 달리 표기해". 처음엔 신호등 없는 횡단보도를 흰 줄무늬로
+//   따로 두었더니 "두 표기가 헷갈린다" — 걷는 사람에겐 둘 다 신호 없이 차를 보고 건너는 곳이다)
+// 멀리 볼 때(FAR_ZOOM 아래)는 줄무늬 대신 작은 점: 실시간 = 꽉 찬 점, 계산값 = 옅은 점 + 점선 테두리, 모름 = 회색 점,
+// 신호 없음·차도 건넘 = 점 없음. 누르면 지금 불과 남은 시간이 나온다. 건물은 아이콘 없이 그 건물을 칠한다(2026-12-05)
+const FAR_ZOOM = 17; // 16에서는 줄무늬가 실제 크기라 몇 px뿐이었다 (11 m 횡단보도 = 6 px)
+const RED = "#dc2626";
+const GREEN = "#16a34a";
+const CROSS_LOOK = {
+  // bar: 줄무늬 색, under: 줄무늬 사이(바탕) 색, w: 굵기(px), op: 줄무늬 불투명도, text: 남은 초 글자 색
+  red: { bar: RED, under: "#fff", w: 11, op: 1, text: "#991b1b" },
+  green: { bar: GREEN, under: "#fff", w: 11, op: 1, text: "#166534" },
+  "red-calc": { bar: RED, under: "#fff", w: 11, op: 0.5, text: "#991b1b" },
+  "green-calc": { bar: GREEN, under: "#fff", w: 11, op: 0.5, text: "#166534" },
+  unknown: { bar: "#9ca3af", under: "#fff", w: 11, op: 1 },
+  // dash·cap: 끊는 모양 (기본 "3 3"·butt = 줄무늬). 둥근 끝 + 아주 짧은 칸 = 점선
+  // thin: 줄무늬 대신 걷는 길을 가는 점선으로 잇는다 (2026-12-05 안 A — 끊긴 틈 + 턱 선은 "안 이쁘다").
+  // under: 걷는 길 실선을 덮는 옅은 회색(길 굵기 정도), bar: 점선 색, w: 점선 굵기
+  road: { thin: true, under: "#e5e7eb", bar: "#6b7280", w: 3 },
 };
-const markIcon = (kind) =>
-  L.divIcon({ className: `mark-icon ${kind}`, html: SVG[kind], iconSize: [26, 26], iconAnchor: [13, 13], popupAnchor: [0, -12] });
-const MARK_ICONS = { signal: markIcon("signal"), crossing: markIcon("crossing"), building: markIcon("building") };
-// 팝업에는 걷는 사람에게 필요한 것만 둔다: 지금 불과 남은 시간. 그것을 모를 때만 신호 주기 한 줄.
-function crossingText(c) {
-  if (c.kind === "free") return '<div class="mark-live wait">신호등이 없는 횡단보도입니다.</div>';
-  if (c.kind === "signal") {
-    const cycle = (c.pattern ?? [[c.greenSec, c.redSec]]).map(([g, r]) => `초록 ${g}초, 빨강 ${r}초`).join(" 다음 ");
-    return `<div class="mark-live wait">신호는 ${cycle}로 바뀝니다.</div>`;
+CROSS_LOOK.free = CROSS_LOOK.road; // 신호등 없는 횡단보도도 같은 모양
+const NO_DOT = new Set(["free", "road"]); // 멀리 볼 때 점을 그리지 않는 것
+const CROSS_MAX_M = 14; // 그리는 줄무늬는 횡단보도 점에서 양쪽으로 이만큼까지 (긴 걷는 길 선분이 통째로 칠해지지 않게)
+const CROSS_MIN_M = 4; // 걷는 길 선분이 짧아도 양쪽으로 이만큼은 그린다
+const ROAD_MIN_M = 6; // 차도 건넘은 비운 자리가 짧으면 안 보인다: 양쪽으로 이만큼은
+
+// 멀리 볼 때의 점. 신호 없는 횡단보도는 그리지 않는다
+function dotIcon(key) {
+  const look = CROSS_LOOK[key];
+  const calc = key.endsWith("-calc");
+  const fill = calc ? (key.startsWith("red") ? "#fee2e2" : "#dcfce7") : look.bar;
+  const stroke = calc ? look.bar : "#fff";
+  const dash = calc ? ' stroke-dasharray="3 2"' : "";
+  const html = `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="${fill}" stroke="${stroke}" stroke-width="2"${dash}/></svg>`;
+  return L.divIcon({ className: "mark-icon cross far", html, iconSize: [16, 16], iconAnchor: [8, 8], popupAnchor: [0, -8] });
+}
+// 가까이 볼 때: 줄무늬는 선으로 그리고, 표시(누르면 팝업이 뜨는 자리)에는 남은 초 글자만 둔다
+// 남은 초는 거리의 보행 신호등 잔여시간 표시기처럼: 검은 상자에 불빛 하나 + 숫자 (2026-12-05 사용자, 안 D).
+// 계산한 값(-calc)은 불빛을 속 빈 고리로 그린다 (팝업의 점선 칩과 같은 뜻)
+function secIcon(key, sec) {
+  const look = CROSS_LOOK[key];
+  const tone = key.startsWith("green") ? "green" : "red";
+  const html =
+    sec == null || !look.text
+      ? ""
+      : `<span class="cross-sec ${tone}${key.endsWith("-calc") ? " calc" : ""}"><i class="lamp"></i><b class="n">${sec}</b></span>`;
+  return L.divIcon({ className: "mark-icon cross", html, iconSize: [0, 0], iconAnchor: [0, 0], popupAnchor: [0, -8] });
+}
+const NO_ICON = L.divIcon({ className: "mark-icon cross", html: "", iconSize: [0, 0] });
+
+// 횡단보도 점에서 가장 가까운 걷는 길 선분 위의, 점 양쪽 CROSS_MAX_M까지의 구간 [[위도, 경도], [위도, 경도]].
+// 30 m 안에 걷는 길이 없으면 null
+function crossingSegment(c, lines) {
+  const M = 111320;
+  const k = Math.cos((c.lat * Math.PI) / 180);
+  // 서버가 건너는 길의 처음과 끝(ends)을 주면 그대로 쓴다. 걷는 길 선은 토막이 잘아 가까운 토막 하나로는 몇 m만 칠해졌다
+  // (2026-12-05 실제 경로: 큰길 횡단보도가 6 px). 너무 짧으면 가운데를 두고 양쪽으로 CROSS_MIN_M까지 늘린다
+  if (c.ends?.length === 2) {
+    const [[ay, ax], [by, bx]] = c.ends;
+    const dx = (bx - ax) * k * M;
+    const dy = (by - ay) * M;
+    const len = Math.hypot(dx, dy);
+    const min = c.kind === "road" || c.kind === "free" ? ROAD_MIN_M : CROSS_MIN_M;
+    if (len >= 2 * min) return c.ends;
+    if (len > 0.5) {
+      const my = (ay + by) / 2;
+      const mx = (ax + bx) / 2;
+      const s = min / len;
+      return [
+        [my - (dy * s) / M, mx - (dx * s) / (k * M)],
+        [my + (dy * s) / M, mx + (dx * s) / (k * M)],
+      ];
+    }
   }
-  return '<div class="mark-live wait">신호 정보가 없습니다.</div>';
+  let best = null;
+  for (const p of lines) {
+    for (let i = 1; i < p.length; i++) {
+      const [ay, ax] = p[i - 1];
+      const [by, bx] = p[i];
+      // 횡단보도 점을 원점으로 둔 m 좌표
+      const a = [(ax - c.lng) * k * M, (ay - c.lat) * M];
+      const b = [(bx - c.lng) * k * M, (by - c.lat) * M];
+      const dx = b[0] - a[0];
+      const dy = b[1] - a[1];
+      const len = Math.hypot(dx, dy);
+      if (!len) continue;
+      const t = Math.max(0, Math.min(len, -(a[0] * dx + a[1] * dy) / len)); // 점을 선분에 내린 자리(a에서 m)
+      const foot = [a[0] + (dx / len) * t, a[1] + (dy / len) * t];
+      const d = Math.hypot(foot[0], foot[1]);
+      if (!best || d < best.d) best = { d, a, dx: dx / len, dy: dy / len, t, len };
+    }
+  }
+  if (!best || best.d > 30) return null;
+  const { a, dx, dy, t, len } = best;
+  const from = Math.min(t - CROSS_MIN_M, Math.max(0, t - CROSS_MAX_M));
+  const to = Math.max(t + CROSS_MIN_M, Math.min(len, t + CROSS_MAX_M));
+  const at = (s) => [c.lat + (a[1] + dy * s) / M, c.lng + (a[0] + dx * s) / (k * M)];
+  return [at(from), at(to)];
 }
 
-// 팝업 맨 위의 "지금 신호" 한 줄. 남은 시간은 받은 때부터 흘러간 만큼 뺀다. 모르면 null
+const divIcon = (className, html, w, h) =>
+  L.divIcon({ className, html, iconSize: [w, h], iconAnchor: [w / 2, h / 2], popupAnchor: [0, -h / 2] });
+
+// 타는 곳·내리는 곳. 버스 정류소 = 둥근 네모, 지하철역 = 마름모. 안에 흰 버스·열차 그림, 바탕은 그 구간의 색
+const STOP_GLYPH = {
+  bus:
+    '<g fill="#fff"><rect x="8.4" y="7.4" width="9.2" height="10" rx="1.8"/><rect x="9.2" y="17" width="1.8" height="1.8" rx="0.4"/>' +
+    '<rect x="15" y="17" width="1.8" height="1.8" rx="0.4"/></g>' +
+    '<rect x="9.7" y="9" width="6.6" height="3.6" rx="0.6" fill="COLOR"/>' +
+    '<circle cx="10.6" cy="15" r="0.9" fill="COLOR"/><circle cx="15.4" cy="15" r="0.9" fill="COLOR"/>',
+  subway:
+    '<g fill="#fff"><rect x="8.6" y="7" width="8.8" height="10.4" rx="2.6"/>' +
+    '<path d="M10.4 17 L9 19.2 M15.6 17 L17 19.2" stroke="#fff" stroke-width="1.3" stroke-linecap="round"/></g>' +
+    '<rect x="9.9" y="8.7" width="6.2" height="3.6" rx="0.9" fill="COLOR"/>' +
+    '<circle cx="10.9" cy="14.7" r="0.85" fill="COLOR"/><circle cx="15.1" cy="14.7" r="0.85" fill="COLOR"/>',
+};
+function stopIcon(mode, color) {
+  const shape =
+    mode === "subway"
+      ? `<path d="M13 1.5 L24.5 13 L13 24.5 L1.5 13 Z" fill="${color}" stroke="#fff" stroke-width="2.4" stroke-linejoin="round"/>`
+      : `<rect x="2.2" y="2.2" width="21.6" height="21.6" rx="5" fill="${color}" stroke="#fff" stroke-width="2.4"/>`;
+  const html = `<svg viewBox="0 0 26 26" width="26" height="26" aria-hidden="true">${shape}${STOP_GLYPH[mode === "subway" ? "subway" : "bus"].replaceAll("COLOR", color)}</svg>`;
+  return divIcon("stop-mark", html, 26, 26);
+}
+// 팝업에는 걷는 사람에게 필요한 것만 둔다: 지금 불과 남은 시간 (2026-12-04 사용자: "빨간불인지 초록불인지만 중요").
+// 지금 불을 모르면 짧게 한 줄. 신호 주기·자료 숫자는 보여 주지 않는다.
+function crossingText(c) {
+  if (c.kind === "free" || c.kind === "road") return '<div class="mark-live wait">신호등 없이 차도를 건너요. 차를 조심하세요.</div>';
+  return '<div class="mark-live wait">지금 신호를 알 수 없어요.</div>';
+}
+
+// 팝업: 지금 신호의 색·남은 초는 지도의 신호등 표시기(secIcon)에만 있다. 팝업에는 그 값이 어디서 왔는지만
+// (2026-12-05 사용자: 초가 두 번 보여 별로 → "빨간불" 칩도 없앰). 실시간이면 "실시간", 계산이면 시간표 칸 태그. 모르면 null
 function liveText(state) {
   if (!state) return '<div class="mark-live wait">신호를 받고 있습니다.</div>';
   if (!state.live) return null;
-  const left = Math.max(0, Math.ceil(state.remainSec - (Date.now() - state.at) / 1000));
-  return state.green
-    ? `<div class="mark-live">초록 ${left}초</div>`
-    : `<div class="mark-live">빨강 ${left}초</div>`;
+  return `<div class="mark-live">${slotText(state) || '<span class="sig-slot ok">실시간</span>'}</div>`;
 }
 
-// 신호등 횡단보도의 팝업: 열면 지금 신호를 받고, 1초마다 남은 시간을 줄인다. 0이 되면(색이 바뀐다) 다시 받는다.
-// 닫으면 멈춘다. 팝업을 열어 둔 동안만 서버를 부른다 (색이 바뀔 때마다 한 번).
-function bindLiveSignal(marker, c) {
-  let timer = null;
+// 계산한 신호가 어느 시간표로 나왔는지, 작은 태그로 "19:55–22:00 계산" (2026-12-05 사용자: 긴 한 줄은 "이쁘지 않다" → 안 B,
+// 시간표 칸은 남김). 신호가 바뀔 때 실시간과 맞았으면 ✓와 초록, 걸은 기록으로 배운 것(learned)은 "추정". 실시간이면 없음
+function slotText(state) {
+  if (state.source !== "clock" && state.source !== "learned") return "";
+  const span = state.slot ? `${state.slot.from}–${state.slot.to} ` : "";
+  if (state.source === "learned") return `<span class="sig-slot guess">${span}추정</span>`;
+  return `<span class="sig-slot${state.check ? " ok" : ""}">${span}계산${state.check ? " ✓" : ""}</span>`;
+}
+
+// ---------------------------------------------------------------- 팝업의 신호 시계 (2026-12-05 사용자, 안 E2)
+// "내가 닿을 때 몇 번 불인가"를 둥근 시계로: 고리 한 바퀴 = 앞으로 2~4분, 맨 위가 지금, 고리 위에 내 걸음(🚶·🏃·💨)이 닿는 자리.
+// 가운데 보행 신호등은 내가 닿을 때의 불. 글은 나를 주어로: 걸어가도 → 뛰면 → 전속력이면 건널 수 있는지, 아니면 기다릴 시간.
+// 앞으로의 불은 서버가 시간표로 계산해 준 ahead다. 모르면(시간표 없음, 너무 멂) 시계 없이 출처 태그만 둔다.
+const PACE_MPS = { walk: 1.2, run: 2.2, sprint: 3.5 }; // 기준 속도. 서버 runornot.SPEEDS_MPS·RunOrNot.jsx와 같다
+const PACE_ICON = { walk: "🚶", run: "🏃", sprint: "💨" }; // 답 카드(RunOrNot.jsx LOOK)와 같은 그림
+const CLOCK_DETOUR = 1.2; // 곧은 거리 → 걷는 거리 어림
+const CLOCK_MAX_M = 1500; // 이보다 멀면 닿을 때의 불을 말하지 않는다 (시간표가 그만큼 앞을 맞히기 어렵다)
+const CLOCK_R = 60;
+
+function paceSpeeds() {
+  const my = mySpeeds();
+  return {
+    walk: my.walk ?? PACE_MPS.walk,
+    run: my.run ?? PACE_MPS.run,
+    sprint: my.run != null ? Math.max(PACE_MPS.sprint, my.run * 1.25) : PACE_MPS.sprint,
+  };
+}
+
+// 초를 "45초", "1분 22초"로
+function secWords(value) {
+  const s = Math.max(0, Math.round(value));
+  if (s < 60) return `${s}초`;
+  return s % 60 === 0 ? `${s / 60}분` : `${Math.floor(s / 60)}분 ${s % 60}초`;
+}
+
+// 내가 닿을 때의 불로 정한 시계 한 판. 그릴 수 없으면 null
+// phases: [{ green, from, to }] (지금 = 0초), me: 내 위치, c: 횡단보도 표시
+function clockPlan(phases, me, c) {
+  if (!me || !phases.length) return null;
+  const spots = c.ends?.length === 2 ? c.ends.map(([lat, lng]) => ({ lat, lng })) : [{ lat: c.lat, lng: c.lng }];
+  const far = Math.min(...spots.map((p) => distanceM(me, p))) * CLOCK_DETOUR;
+  if (far > CLOCK_MAX_M) return null;
+  const speeds = paceSpeeds();
+  const known = phases[phases.length - 1].to;
+  const at = (t) => phases.find((p) => t >= p.from && t < p.to) ?? null;
+  const arrive = {};
+  for (const k of ["walk", "run", "sprint"]) arrive[k] = far < 8 ? 0 : far / speeds[k];
+  if (arrive.walk >= known) return null; // 걸어서 닿을 때의 불을 모른다
+  // 건널 수 있다 = 닿을 때 초록이고, 건너는 동안(걷는 속도) 초록이 남는다
+  const need = Math.max(3, (c.lengthM ?? 10) / PACE_MPS.walk);
+  const can = (k) => {
+    const p = at(arrive[k]);
+    return p?.green && p.to - arrive[k] >= need ? p : null;
+  };
+  const pace = ["walk", "run", "sprint"].find((k) => can(k));
+  if (pace) {
+    const p = can(pace);
+    return { pace, ok: true, left: p.to - arrive[pace], arrive, known, green: true };
+  }
+  // 걸어서 닿으면 기다린다: 다음 초록(건널 만큼 긴 것)이 켜질 때까지
+  const p = at(arrive.walk);
+  const next = phases.find((q) => q.green && q.from > arrive.walk && q.to - q.from >= need);
+  return { pace: "walk", ok: false, green: p.green, wait: next ? next.from - arrive.walk : null, arrive, known };
+}
+
+function clockSvg(phases, plan) {
+  const shown = [plan.arrive.walk, ...(plan.pace === "walk" ? [] : [plan.arrive[plan.pace]])];
+  const span = Math.min(plan.known, Math.max(120, Math.ceil((Math.max(...shown) + 20) / 60) * 60), 240);
+  const C = 2 * Math.PI * CLOCK_R;
+  const arcs = phases
+    .filter((p) => p.from < span)
+    .map((p) => {
+      const len = ((Math.min(p.to, span) - p.from) / span) * C;
+      return `<circle r="${CLOCK_R}" fill="none" stroke="${p.green ? "#22c55e" : "#fecaca"}" stroke-width="12" stroke-dasharray="${len.toFixed(2)} ${C.toFixed(2)}" stroke-dashoffset="${(-(p.from / span) * C).toFixed(2)}" transform="rotate(-90)"/>`;
+    })
+    .join("");
+  const spot = (t) => {
+    const a = (Math.min(t, span) / span) * 2 * Math.PI;
+    return [(CLOCK_R * Math.sin(a)).toFixed(1), (-CLOCK_R * Math.cos(a)).toFixed(1)];
+  };
+  // 느린 걸음은 흐리게 (뛰면 잡을 때 걸으면 어디쯤인지)
+  const order = ["walk", "run", "sprint"];
+  const ghosts = plan.ok ? order.slice(0, order.indexOf(plan.pace)) : [];
+  const ghost = ghosts
+    .map((k) => {
+      const [x, y] = spot(plan.arrive[k]);
+      return `<circle cx="${x}" cy="${y}" r="9" fill="#fff" stroke="#d1d5db" stroke-width="2"/><text x="${x}" y="${+y + 4}" font-size="10" text-anchor="middle" opacity=".5">${PACE_ICON[k]}</text>`;
+    })
+    .join("");
+  const [mx, my] = spot(plan.arrive[plan.pace]);
+  const ring = !plan.ok ? "#dc2626" : plan.pace === "sprint" ? "#f59e0b" : "#16a34a";
+  const head = plan.green
+    ? '<circle cx="0" cy="-12" r="9" fill="#3a1d1d"/><circle cx="0" cy="12" r="9" fill="#22c55e"/><g fill="#fff"><circle cx="0" cy="6" r="2"/><path d="M-1 9 L2 9 L5 17 L3 18 L0 12 L-3 18 L-5 17 Z"/></g>'
+    : '<circle cx="0" cy="-12" r="9" fill="#ef4444"/><circle cx="0" cy="12" r="9" fill="#13301e"/><g fill="#fff"><circle cx="0" cy="-18" r="2"/><rect x="-2" y="-15" width="4" height="10" rx="1"/></g>';
+  return (
+    `<svg class="sc-ring" viewBox="0 0 220 160" width="220" height="160" aria-hidden="true"><g transform="translate(110 82)">` +
+    `<circle r="${CLOCK_R}" fill="none" stroke="#e5e7eb" stroke-width="12"/>${arcs}` +
+    `<path d="M0 -70 L-5 -78 L5 -78 Z" fill="#111827"/>` +
+    `<rect x="-15" y="-26" width="30" height="52" rx="7" fill="#1f2937"/>${head}${ghost}` +
+    `<circle cx="${mx}" cy="${my}" r="13" fill="#fff" stroke="${ring}" stroke-width="3"/>` +
+    `<text x="${mx}" y="${+my + 5}" font-size="14" text-anchor="middle">${PACE_ICON[plan.pace]}</text>` +
+    `</g></svg>`
+  );
+}
+
+const CAN_SAY = { walk: "걸어가도 건널 수 있어요", run: "뛰면 건널 수 있어요", sprint: "전속력이면 건널 수 있어요" };
+
+// 팝업 전체. 시계를 그릴 수 없으면 null (그때는 liveText)
+function clockText(state, left, me, c) {
+  if (!state?.live || !state.ahead?.length || left <= 0) return null;
+  const phases = [{ green: state.green, from: 0, to: left }];
+  for (const [green, sec] of state.ahead) {
+    const from = phases[phases.length - 1].to;
+    phases.push({ green, from, to: from + sec });
+  }
+  const plan = clockPlan(phases, me, c);
+  if (!plan) return null;
+  let big;
+  let sub;
+  if (plan.ok) {
+    big = `<div class="sc-big go">${CAN_SAY[plan.pace]}</div>`;
+    sub = `도착하면 초록불 ${secWords(plan.left)} 남아요`; // "빠듯해요 ·"는 뺐다 (2026-12-05 사용자)
+  } else {
+    big = `<div class="sc-big stop">${plan.green ? "도착하면 초록불이 끝나 가요" : "도착하면 빨간불이에요"}</div>`;
+    sub = plan.wait == null ? "" : `${secWords(plan.wait)} 기다리면 ${plan.green ? "다음 " : ""}초록불`;
+  }
+  const tag = slotText(state) || '<span class="sig-slot ok">실시간</span>';
+  return `<div class="sig-clock">${clockSvg(phases, plan)}${big}${sub ? `<div class="sc-sub">${sub}</div>` : ""}<div class="mark-live">${tag}</div></div>`;
+}
+
+// 신호등 횡단보도: 지도에 그리자마자 지금 신호를 받아 아이콘을 빨강·초록으로 칠한다 (2026-12-04 사용자 요청).
+// 서버는 바뀐 뒤의 색을 어림하지 않으므로, 남은 시간이 0이 되면(색이 바뀐다) 그때 한 번 다시 받는다.
+// 그사이 0~1초는 회색. 못 받았으면 회색으로 두고 1분 뒤 다시 묻는다. 앱이 뒤로 가 있으면 묻지 않는다.
+// 같은 구의 교차로는 서버가 5초 동안 한 번에 묶어 받는다(tdata-sgg). 실시간이 없는 곳(learned·clock)은 T Data를 부르지 않는다.
+// 팝업을 열면 1초마다 남은 시간을 줄여 보여 준다. 지도에서 지우면 stop()으로 멈춘다.
+// look(key, sec): 줄무늬 색(CROSS_LOOK의 열쇠)과 남은 초를 지도에 그린다. 1초마다 불린다
+// where(): 지금 내 위치 { lat, lng } (모르면 null). 팝업의 신호 시계가 닿을 때를 셈한다
+function liveSignal(marker, c, look, where = () => null) {
   let state = null;
   let asking = false;
-  const render = () => marker.setPopupContent(liveText(state) ?? crossingText(c)); // 지금 신호를 모르면 주기만
+  let stopped = false;
+  let timer = null;
+  let tick = null;
+  const left = () => state.remainSec - (Date.now() - state.at) / 1000;
+  const light = () => (!state?.live ? "unknown" : left() > 0 ? (state.green ? "green" : "red") : "unknown");
+  const paint = () => {
+    const now = light();
+    const key = now !== "unknown" && state.source && state.source !== "live" ? `${now}-calc` : now;
+    look(key, now === "unknown" ? null : Math.ceil(left()));
+  };
+  const render = () => {
+    if (!marker.isPopupOpen()) return;
+    const clock = state?.live ? clockText(state, left(), where(), c) : null;
+    marker.setPopupContent(clock ?? liveText(state) ?? crossingText(c)); // 지금 신호를 모르면 주기만
+  };
+  const later = (ms) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => (document.hidden ? later(5000) : ask()), ms);
+  };
   const ask = async () => {
-    if (asking) return;
+    if (asking || stopped) return;
     asking = true;
     try {
-      const got = await fetchSignal(c);
-      state = { ...got, at: Date.now() };
+      state = { ...(await fetchSignal(c)), at: Date.now() };
     } catch {
-      state = { live: false };
+      state = { live: false, at: Date.now() };
     }
     asking = false;
+    if (stopped) return;
+    paint();
     render();
+    // 남은 시간을 주지 않는 교차로(no-countdown, 예: 숭실대입구역)는 다시 물어도 같으니 그만 묻는다. 받지 못한 것만 1분 뒤 다시
+    // 색이 바뀌는 순간이라 못 고른 것(changing)은 3초 뒤 다시 (2026-12-05 숭실대후문: 그 순간에 받으면 계속 회색일 수 있었다)
+    if (state.live) later(Math.max(3, left()) * 1000 + 300);
+    else if (state.reason === "changing") later(3_000);
+    else if (state.reason !== "no-countdown") later(60_000);
   };
   marker.on("popupopen", () => {
-    if (!c.itstId) return; // 실시간 신호를 받을 수 없는 곳: 처음 그대로(주기만) 둔다
-    state = null;
     render();
-    ask();
-    timer = setInterval(() => {
-      if (state?.live && state.remainSec - (Date.now() - state.at) / 1000 <= 0) ask();
+    tick = setInterval(() => {
+      paint();
       render();
     }, 1000);
   });
   marker.on("popupclose", () => {
-    clearInterval(timer);
-    timer = null;
+    clearInterval(tick);
+    tick = null;
   });
+  // 색이 0초에 바뀌는 순간 회색으로 (팝업이 닫혀 있어도)
+  const painter = setInterval(paint, 1000);
+  ask();
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+    clearInterval(tick);
+    clearInterval(painter);
+  };
+}
+
+// (lat, lng)가 테두리 [[위도, 경도], ...] 안인가 (반직선으로 변을 세기)
+function inRing(lat, lng, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [ya, xa] = ring[i];
+    const [yb, xb] = ring[j];
+    if (ya > lat !== yb > lat && lng < ((xb - xa) * (lat - ya)) / (yb - ya) + xa) inside = !inside;
+  }
+  return inside;
 }
 
 function buildingText(b) {
@@ -377,18 +672,42 @@ export default function MapView({
   const tripRoutesRef = useRef(new Set()); // 고른 경로에 들어 있는 노선 ID들
   const overlayLayerRef = useRef(null); // 덧그린 길(버스가 정류소까지 오는 길)을 담는 묶음
   const walkLayerRef = useRef(null); // 걸어갈 길의 회색 선들
+  const walkTrimRef = useRef(null); // 첫 회색 선을 걸어온 만큼 지우기: { line(그 선), path(받은 길), atM(지나온 거리) }
+  const routeTrimRef = useRef([]); // 고른 경로의 노선 선들: [{ i(구간), line, path, atM }]. 지나온 구간은 지우고 탄 구간은 지나온 만큼 자른다
   const marksLayerRef = useRef(null); // 가는 길목의 횡단보도·신호등 아이콘과 건물 아이콘을 담는 묶음
   const lastFitRef = useRef(null); // 마지막으로 경로에 맞춘 점들. 카드를 접고 펼 때 다시 맞춘다
   const fitKeyRef = useRef(""); // 마지막으로 맞춘 경로(목적지 + 구간마다 노선·탈 곳·내릴 곳). 같으면 다시 맞추지 않는다
   // 사용자가 손으로 확대·축소했는가 (두 손가락, 휠, 두 번 누르기, +/− 단추). 새 경로에 맞추면 다시 false.
   // 그랬으면 카드를 접을 때 배율을 바꾸지 않는다 (2026-12-03 폰: 확대해 둔 지도를 접을 때 또 확대했다)
   const userZoomedRef = useRef(false);
+  const userMovedAtRef = useRef(0); // 사용자가 손으로 지도를 끈 때(ms). 그 뒤 잠깐은 지도를 내 위치로 옮기지 않는다
+  const tripRef = useRef(trip);
+  tripRef.current = trip;
+  // 차에 타 있는 동안 내 위치가 보이는 곳(카드가 가리지 않는 곳) 밖으로 나가면 지도를 옮겨 따라간다 (2026-12-05 실제 서비스 시험).
+  // 화면 안에 있으면 옮기지 않는다(지도가 계속 흔들리지 않게). 손으로 지도를 끌었으면 FOLLOW_PAUSE_MS 동안은 두고 본다
+  function keepMeInView(map, at) {
+    if (!tripRef.current?.onBus || Date.now() - userMovedAtRef.current < FOLLOW_PAUSE_MS) return;
+    const pad = cardPadding(map);
+    const size = map.getSize();
+    const p = map.latLngToContainerPoint(at);
+    const [left, top] = pad.paddingTopLeft;
+    const [right, bottom] = pad.paddingBottomRight;
+    if (p.x >= left && p.y >= top && p.x <= size.x - right && p.y <= size.y - bottom) return;
+    // 보이는 칸의 가운데로 옮긴다: 지도 가운데에서 보이는 칸 가운데까지 어긋난 만큼 더해 준다
+    const dx = (left - right) / 2;
+    const dy = (top - bottom) / 2;
+    const center = map.containerPointToLatLng(p.subtract(L.point(dx, dy)));
+    map.panTo(center, { animate: !document.hidden });
+  }
   const wantPathRef = useRef(false); // 지금 버스가 골라져 있는가 (팝업이 열려 있는가)
   const targetVehIdRef = useRef(targetVehId);
   targetVehIdRef.current = targetVehId;
+  const missedVehIdsRef = useRef(missedVehIds);
+  missedVehIdsRef.current = missedVehIds;
   const bandLayerRef = useRef(null); // 예측 구간(띠)들을 담는 묶음
   // 예측 구간(띠): 실제 버스가 10번 중 9번 들어오는 노선 위 범위 (server/predict.py BAND_*).
-  // 모든 버스에 그리면 지도가 복잡하니 누른 버스(팝업이 열린 버스)와 탈 버스에만 그린다.
+  // 모든 버스에 그리면 지도가 복잡하니 누른 버스(팝업이 열린 버스)와 탈 버스, 놓친 버스에만 그린다.
+  // 놓친 버스도 그리는 것은 "정말 지나갔나"를 지도에서 보려는 것이다 (2026-12-04 사용자)
   // 서버가 0·10·20·30초 뒤의 띠를 주므로, 받은 뒤 지난 시간에 맞는 것을 고른다(1초마다 다시 그린다).
   const drawBandsRef = useRef(() => {});
   drawBandsRef.current = () => {
@@ -398,7 +717,7 @@ export default function MapView({
     const layer = bandLayerRef.current;
     layer.clearLayers();
     for (const [vehId, marker] of markersRef.current) {
-      if (vehId !== targetVehIdRef.current && !marker.isPopupOpen()) continue;
+      if (vehId !== targetVehIdRef.current && !missedVehIdsRef.current.includes(vehId) && !marker.isPopupOpen()) continue;
       const bus = busesRef.current.get(vehId);
       const passedSec = passedOf(bus);
       const bands = bus?.band ?? [];
@@ -428,6 +747,7 @@ export default function MapView({
     box.addEventListener("dblclick", touched);
     box.addEventListener("touchstart", (e) => e.touches.length >= 2 && touched(), { passive: true });
     box.querySelector(".leaflet-control-zoom")?.addEventListener("click", touched);
+    map.on("dragstart", () => (userMovedAtRef.current = Date.now()));
 
     // 앱으로 돌아오면 지도를 한 번 다시 그린다 (2026-12-03 폰: 잠금화면·다른 앱에서 돌아오니 선이 아주 굵고 지도가 흐렸다).
     // 뒤에 있는 동안은 화면 그리기(requestAnimationFrame)가 멈춰서, 확대 애니메이션이 중간에 멈춘 채 선과 타일을
@@ -656,6 +976,13 @@ export default function MapView({
     const layer = L.layerGroup().addTo(map);
     tripLayerRef.current = layer;
     let cancelled = false;
+    routeTrimRef.current = [];
+    // 노선 선을 기억해 두고, 지금 구간·내 위치에 맞게 바로 자른다
+    const keep = (i, line, path) => {
+      const r = { i, line, path, atM: 0 };
+      routeTrimRef.current.push(r);
+      trimRoute(r, myPositionRef.current, trip);
+    };
 
     const points = [[trip.dest.lat, trip.dest.lng]];
     const me = myPositionRef.current;
@@ -663,44 +990,62 @@ export default function MapView({
     // 탈 버스도 화면 안에 들어오게 한다. (정류소에 오고 있는 버스가 지도 밖에 있으면 어디 있는지 모른다)
     const target = targetVehId != null ? markersRef.current.get(targetVehId) : null;
     if (target) points.push(target.getLatLng());
-    // 목적지: 장소 종류의 아이콘을 담은 빨간 테두리 동그라미 (index.css의 .dest-icon)
+    // 목적지: 장소 종류의 아이콘을 담은 빨간 물방울 핀, 그 아래 늘 떠 있는 이름표 (index.css의 .dest-icon·.dest-label).
+    // 목적지가 든 건물은 빨갛게 칠한다 (2026-12-05 사용자: 지도답게. 그전엔 빨간 테두리 동그라미 + 누르면 이름)
     const destIcon = L.divIcon({
       className: "dest-icon",
-      html: `<span style="border-color:${DEST_COLOR}">${placeIcon(trip.dest.kind)}</span>`,
-      iconSize: [32, 32],
-      iconAnchor: [16, 16],
+      html: `<span style="background:${DEST_COLOR}"><b>${placeIcon(trip.dest.kind)}</b></span>`,
+      iconSize: [34, 42],
+      iconAnchor: [17, 42], // 핀 끝이 목적지
     });
     L.marker([trip.dest.lat, trip.dest.lng], { icon: destIcon, zIndexOffset: 800, keyboard: false })
-      .bindTooltip(`목적지 · ${escapeHtml(trip.dest.name)}`, { direction: "top" })
+      .bindTooltip(escapeHtml(trip.dest.name), { permanent: true, direction: "bottom", offset: [0, 0], className: "dest-label" })
       .addTo(layer);
+    const destKey = `${trip.dest.lat},${trip.dest.lng}`;
+    const paintDest = (ring) => {
+      if (cancelled || !ring || ring.length < 3) return;
+      const shape = L.polygon(ring, { color: DEST_COLOR, weight: 2, fillColor: "#ef4444", fillOpacity: 0.25, interactive: false });
+      shape.addTo(layer).bringToBack(); // 걷는 길 선 아래
+    };
+    // 30초마다 경로를 새로 받아도 목적지는 같다. 테두리는 목적지마다 한 번만 묻는다
+    if (destOutlineRef.current.key === destKey) paintDest(destOutlineRef.current.ring);
+    else
+      fetchBuildingOutline(trip.dest)
+        .then((ring) => {
+          destOutlineRef.current = { key: destKey, ring };
+          paintDest(ring);
+        })
+        .catch(() => {}); // 못 받으면 칠하지 않는다 (핀과 이름표는 그대로)
     trip.legs.forEach((leg, i) => {
       const subwayLeg = leg.mode === "subway";
       const color = subwayLeg ? lineColor(leg.line) : LEG_COLORS[i % LEG_COLORS.length];
       const board = [leg.board.lat, leg.board.lng];
       const alight = [leg.alight.lat, leg.alight.lng];
       points.push(board, alight);
-      const what = i === 0 ? "타는 곳" : "갈아타는 곳";
       const name = subwayLeg ? `${leg.routeName} ${leg.toward ?? ""}`.trim() : `${leg.routeName}번`;
-      stopDot(board, color, `${what} · ${escapeHtml(leg.board.name)} (${escapeHtml(name)})`).addTo(layer);
-      stopDot(alight, color, `내리는 곳 · ${escapeHtml(leg.alight.name)}`).addTo(layer);
+      stopDot(board, color, `${escapeHtml(leg.board.name)} (${escapeHtml(name)})`, leg.mode).addTo(layer);
+      stopDot(alight, color, escapeHtml(leg.alight.name), leg.mode).addTo(layer);
       if (subwayLeg) {
         // 지하철: 서버가 준 지나는 역들의 좌표를 이어 그린다 (노선 색)
         const line = (leg.path?.length ?? 0) >= 2 ? leg.path : [board, alight];
-        L.polyline(line, { color, weight: 6, opacity: 0.85, interactive: false }).addTo(layer);
+        keep(i, L.polyline(line, { color, weight: 6, opacity: 0.85, interactive: false }).addTo(layer), line);
         for (const p of line.slice(1, -1)) {
           L.circleMarker(p, { radius: 3, color: "#fff", weight: 1.5, fillColor: color, fillOpacity: 1, interactive: false }).addTo(layer);
         }
         return;
       }
       // 노선 선은 받아 와야 한다. 오기 전에는 두 정류소를 잇는 점선을 그려 둔다.
+      // 점선도 지나온 구간이면 지우고 탄 구간이면 지나온 만큼 자른다 (노선 선을 끝내 못 받으면 이것이 그 구간의 선이다)
       const guess = L.polyline([board, alight], { color, weight: 3, opacity: 0.6, dashArray: "6 6", interactive: false }).addTo(layer);
+      keep(i, guess, [board, alight]);
       loadPathRef.current?.(leg.routeId)
         .then((path) => {
           if (cancelled) return;
           const part = slicePath(path, board, alight);
           if (!part) return; // 경로에서 두 정류소를 찾지 못했다. 점선을 그대로 둔다
           guess.remove();
-          L.polyline(part, { color, weight: 6, opacity: 0.8, interactive: false }).addTo(layer);
+          routeTrimRef.current = routeTrimRef.current.filter((r) => r.line !== guess);
+          keep(i, L.polyline(part, { color, weight: 6, opacity: 0.8, interactive: false }).addTo(layer), part);
         })
         .catch(() => {}); // 경로를 못 받으면 점선을 그대로 둔다
     });
@@ -729,6 +1074,7 @@ export default function MapView({
       centeredRef.current = true;
       map.setView(at, Math.max(map.getZoom(), LOCATE_ZOOM));
     }
+    keepMeInView(map, at);
     if (meRef.current) {
       meRef.current.ring.setLatLng(at).setRadius(radius);
       meRef.current.dot.setLatLng(at);
@@ -757,50 +1103,213 @@ export default function MapView({
     return () => clearInterval(timer); // 새 데이터가 오면 타이머를 새로 건다
   }, [receivedAt]);
 
-  // 가는 길목의 횡단보도·신호등 아이콘과, 처음에 건물 안일 때 내 자리의 건물 아이콘. 누르면 계산에 쓴 값이 나온다.
+  // 가는 길목의 횡단보도·신호등 아이콘. 누르면 계산에 쓴 값이 나온다.
+  // 건물 아이콘은 아래에서 따로 그린다. 건물 안에서 GPS가 흔들려 아이콘이 옮겨질 때마다 이 묶음을 다시 만들면
+  // 신호등마다 신호를 새로 물어 요청 제한(분당 30번)에 걸렸다 (2026-12-04 점검)
+  // 줄무늬 방향은 걷는 길에서 구하므로 걷는 길이 바뀌어도 다시 그린다 (길이 바뀌면 횡단보도도 함께 바뀐다)
   const marksKey =
     crossings.map((c) => `${c.lat},${c.lng},${c.kind},${c.source}`).join("|") +
-    (building ? `|b${building.lat},${building.lng},${building.exitSec}` : "");
+    "#" +
+    walkLines.map((p) => `${p.length}:${p[0]}:${p[p.length - 1]}`).join("|");
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
     marksLayerRef.current?.remove();
     marksLayerRef.current = null;
-    if (!crossings.length && !building) return;
+    if (!crossings.length) return;
     const layer = L.layerGroup();
+    const stops = [];
+    const drawn = []; // { marker, seg, lines, key, sec }
+    const isFar = () => map.getZoom() < FAR_ZOOM;
+    // 가까이: 걷는 길 위에 줄무늬 선(바탕 선 + 끊어 그린 색 선 = 줄무늬) + 표시에는 남은 초만. 멀리: 점만
+    // 걷는 길을 못 찾은 횡단보도(seg 없음)는 가까이서도 점으로 둔다
+    const redraw = (d) => {
+      d.lines?.remove();
+      d.lines = null;
+      const look = CROSS_LOOK[d.key];
+      if (isFar() || !d.seg) {
+        d.marker.setIcon(NO_DOT.has(d.key) ? NO_ICON : dotIcon(d.key));
+        return;
+      }
+      const open = () => d.marker.openPopup();
+      // "cross" 칸: 걷는 길 선(overlayPane)보다 위, 마커보다 아래. 걷는 길을 나중에 다시 그려도 줄무늬를 덮지 않는다
+      if (!map.getPane("cross")) map.createPane("cross").style.zIndex = 450;
+      d.lines = L.layerGroup(
+        look.thin
+          ? [
+              L.polyline(d.seg, { pane: "cross", color: look.under, weight: 6, opacity: 1, lineCap: "butt" }),
+              L.polyline(d.seg, { pane: "cross", color: look.bar, weight: look.w, opacity: 1, lineCap: "butt", dashArray: "4 5" }),
+            ]
+          : [
+              L.polyline(d.seg, { pane: "cross", color: look.under, weight: look.w + 2, opacity: 1, lineCap: "butt" }),
+              L.polyline(d.seg, { pane: "cross", color: look.bar, weight: look.w, opacity: look.op, lineCap: "butt", dashArray: "3 3" }),
+            ],
+      );
+      d.lines.eachLayer((l) => l.on("click", open));
+      d.lines.addTo(layer);
+      d.marker.setIcon(secIcon(d.key, d.sec));
+    };
     for (const c of crossings) {
-      const marker = L.marker([c.lat, c.lng], {
-        // 신호등이 있는 곳(자료에 있거나, 곁에 신호 교차로가 있다)은 신호등 아이콘, 나머지는 줄무늬
-        icon: c.kind === "signal" || c.itstId ? MARK_ICONS.signal : MARK_ICONS.crossing,
-        zIndexOffset: 300,
-      }).bindPopup(crossingText(c));
-      // 신호등이 있거나(signal) 곁에 신호 교차로가 있는(unknown) 횡단보도는 누르면 지금 신호를 보여 준다
-      if (c.kind !== "free") bindLiveSignal(marker, c);
-      marker.addTo(layer);
+      const road = c.kind === "road";
+      const hasSignal = !road && (c.kind === "signal" || c.itstId);
+      // 신호등이 있는 곳(자료에 있거나, 곁에 신호 교차로가 있다)은 처음엔 회색 줄무늬, 신호등 없는 곳은 주황 점선
+      const d = { seg: crossingSegment(c, walkLines), key: road ? "road" : hasSignal ? "unknown" : "free", sec: null, lines: null };
+      d.marker = L.marker([c.lat, c.lng], { icon: NO_ICON, zIndexOffset: 300 }).bindPopup(crossingText(c));
+      drawn.push(d);
+      // 지금 신호를 알 수 있는 곳(교차로 번호나 배운 신호가 있다)만 빨강·초록으로 칠한다.
+      // 색이 바뀌면 아이콘을 새로 만들고, 초만 바뀌면 글자만 고친다 (1초마다 아이콘을 새로 만들면 누르기가 끊긴다)
+      const look = (key, sec) => {
+        if (key !== d.key) {
+          d.key = key;
+          d.sec = sec;
+          redraw(d);
+        } else if (sec !== d.sec) {
+          d.sec = sec;
+          const el = d.marker.getElement()?.querySelector(".cross-sec .n");
+          if (el) el.textContent = `${sec}`;
+          else if (!isFar()) redraw(d);
+        }
+      };
+      if (c.kind !== "free" && !road && (c.itstId || c.learnedKey)) stops.push(liveSignal(d.marker, c, look, () => myPositionRef.current));
+      d.marker.addTo(layer);
+      redraw(d);
     }
-    if (building) {
-      L.marker([building.lat, building.lng], { icon: MARK_ICONS.building, zIndexOffset: 400 })
-        .bindPopup(buildingText(building))
-        .addTo(layer);
-    }
+    // 멀리 보다가 가까이 보면(또는 반대로) 줄무늬 ↔ 점을 바꾼다
+    let wasFar = isFar();
+    const onZoom = () => {
+      if (isFar() === wasFar) return;
+      wasFar = isFar();
+      drawn.forEach(redraw);
+    };
+    map.on("zoomend", onZoom);
     layer.addTo(map);
     marksLayerRef.current = layer;
+    return () => {
+      map.off("zoomend", onZoom);
+      stops.forEach((stop) => stop()); // 다음 길이 오거나 지도가 닫히면 신호 받기를 멈춘다
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [marksKey]);
 
+  // 내 자리(파란 점)가 지도 자료의 건물 안이면 그 건물을 파랗게 칠한다 (2026-12-05, 건물 아이콘 대신).
+  // 처음엔 "건물 안이라고 볼 때"(GPS 오차가 크다·잰 나오는 시간·서버 어림 = building)만 칠했는데, 오차가 작으면 건물 안에서도
+  // 칠하지 않았다 (2026-12-05 사용자: "건물 안인데 왜 파란색 안 해줘"). 이제 오차와 상관없이 점이 건물 테두리 안이면 칠한다.
+  // building이 있으면 그 자리를 쓰고 누르면 나오는 시간이 뜬다. 칠한 건물 안에서 점이 움직이면 묻지 않고,
+  // 건물 밖(지도 자료에 없는 곳 포함)이면 BUILDING_ASK_M 넘게 움직였을 때만 다시 묻는다 (걸을 때 서버를 덜 부르게)
+  const buildingRef = useRef(null); // { shape: L.polygon, ring: [[위도, 경도], ...] }
+  const askedRef = useRef(null); // 마지막으로 물어본 자리 {lat, lng}
+  const destOutlineRef = useRef({ key: "", ring: null }); // 목적지가 든 건물의 테두리 (위 안내 그리기에서 씀)
+  const spot = building ?? myPosition;
+  const buildingKey =
+    (building ? `${building.lat},${building.lng},${building.exitSec}` : "") +
+    "#" +
+    (spot ? `${spot.lat.toFixed(5)},${spot.lng.toFixed(5)}` : "");
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const clear = () => {
+      buildingRef.current?.shape.remove();
+      buildingRef.current = null;
+    };
+    if (!spot) return clear();
+    const now = buildingRef.current;
+    if (now && inRing(spot.lat, spot.lng, now.ring)) {
+      if (building) now.shape.bindPopup(buildingText(building)).setPopupContent(buildingText(building));
+      else now.shape.unbindPopup();
+      return;
+    }
+    const asked = askedRef.current;
+    if (!now && asked && L.latLng(asked.lat, asked.lng).distanceTo([spot.lat, spot.lng]) < BUILDING_ASK_M) return;
+    clear();
+    askedRef.current = { lat: spot.lat, lng: spot.lng };
+    let live = true;
+    fetchBuildingOutline(spot)
+      .then((ring) => {
+        if (!live || !ring || ring.length < 3) return;
+        clear();
+        const shape = L.polygon(ring, { color: "#2563eb", weight: 2, fillColor: "#3b82f6", fillOpacity: 0.25 }).addTo(map);
+        if (building) shape.bindPopup(buildingText(building));
+        shape.bringToBack(); // 걷는 길 선 아래
+        buildingRef.current = { shape, ring };
+      })
+      .catch(() => {}); // 못 받으면 칠하지 않는다 (안내에는 영향 없음)
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [buildingKey]);
+  useEffect(() => () => buildingRef.current?.shape.remove(), []);
+
   // 걸어갈 길의 회색 선들 (첫 정류소까지, 갈아타러 걷는 길, 마지막 → 목적지). 횡단보도 아이콘 아래에 깔린다.
+  // 걷는 길이 붙는 지하철역 가운데 (출구에서 끝나는 걷는 길을 점선으로 잇는다). 같은 역에서 지하철끼리 갈아타면 걷는 길이
+  // 없으니 뺀다: 타는 역은 첫 구간이거나 앞 구간에서 내린 곳과 떨어져 있을 때, 내리는 역은 끝 구간이거나 다음 구간 타는 곳과 떨어져 있을 때
+  const legsNow = trip?.legs ?? [];
+  const apart = (a, b) => !a || !b || L.latLng(a.lat, a.lng).distanceTo([b.lat, b.lng]) > UNDER_SAME_M;
+  const stations = legsNow.flatMap((l, i) => {
+    if (l.mode !== "subway") return [];
+    const out = [];
+    if (apart(legsNow[i - 1]?.alight, l.board)) out.push(L.latLng(l.board.lat, l.board.lng));
+    if (apart(l.alight, legsNow[i + 1]?.board)) out.push(L.latLng(l.alight.lat, l.alight.lng));
+    return out;
+  });
+  const stationsKey = stations.map((p) => `${p.lat},${p.lng}`).join("|");
   const linesKey = walkLines.map((p) => `${p.length}:${p[0]}:${p[p.length - 1]}`).join("|");
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
     walkLayerRef.current?.remove();
     walkLayerRef.current = null;
+    walkTrimRef.current = null;
     if (!walkLines.length) return;
-    const layer = L.layerGroup(walkLines.map((p) => L.polyline(p, WALK_STYLE)));
+    const lines = walkLines.map((p) => L.polyline(p, WALK_STYLE));
+    const layer = L.layerGroup(lines);
+    // 역(타는 역·내리는 역)마다 걷는 길은 많아야 하나 붙는다: 모든 길의 끝 가운데 그 역에 가장 가까운 끝 하나만 잇는다
+    const ends = walkLines.flatMap((p) => [L.latLng(p[0]), L.latLng(p[p.length - 1])]);
+    for (const st of stations) {
+      let best = null;
+      for (const e of ends) {
+        const d = e.distanceTo(st);
+        if (!best || d < best.d) best = { e, d };
+      }
+      if (best && best.d >= UNDER_MIN_M && best.d < UNDER_MAX_M) L.polyline([st, best.e], UNDER_STYLE).addTo(layer);
+    }
     layer.addTo(map);
     walkLayerRef.current = layer;
+    // 지금 걷고 있는 길은 맨 앞 선이다 (걸어서 가는 길, 또는 첫 정류소·갈아타러 걷는 길). 그것만 걸어온 만큼 지운다
+    walkTrimRef.current = { line: lines[0], path: walkLines[0], atM: 0 };
+    trimWalked(myPositionRef.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [linesKey]);
+  }, [linesKey, stationsKey]);
+
+  // 걸어가면서 지나온 회색 선을 지운다 (2026-12-04 사용자: 걸어가도 선이 그대로 남았다). walkTrim.js
+  function trimWalked(me) {
+    const w = walkTrimRef.current;
+    if (!w) return;
+    const cut = trimWalk(w.path, me, w.atM);
+    if (!cut) return;
+    w.atM = cut.atM;
+    w.line.setLatLngs(cut.path);
+  }
+  useEffect(() => {
+    trimWalked(myPosition);
+    for (const r of routeTrimRef.current) trimRoute(r, myPosition, trip);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [myPosition]);
+
+  // 노선 선 하나를 지금에 맞춘다: 이미 지나온 구간이면 지우고, 타고 있는 구간이면 지나온 만큼 잘라 낸다 (walkTrim.js, 걷는 길과 같은 방식).
+  // 타기 전에는 자르지 않는다 (정류소로 걸어가는 길이 노선과 나란하면 선이 먹힌다)
+  function trimRoute(r, me, t) {
+    if (t?.legAt == null) return;
+    if (r.i < t.legAt) {
+      r.line.setLatLngs([]);
+      return;
+    }
+    if (r.i !== t.legAt || !t.onBus) return;
+    const cut = trimWalk(r.path, me, r.atM);
+    if (!cut) return;
+    r.atM = cut.atM;
+    r.line.setLatLngs(cut.path);
+  }
 
   // 휴대폰에서 카드를 끝까지 내려 접으면 내 위치로 확대하고(지금 어디 있는지가 가장 궁금할 때다),
   // 다시 펴면 경로 전체를 카드가 가리지 않는 자리에 맞춘다
@@ -828,10 +1337,10 @@ export default function MapView({
   return <div ref={containerRef} className="map" />;
 }
 
-// 정류소 점. 눌러도 반응하지 않고, 마우스를 올리면 이름이 보인다.
-function stopDot(at, color, label) {
-  return L.circleMarker(at, { radius: 7, color: "#fff", weight: 3, fillColor: color, fillOpacity: 1 })
-    .bindTooltip(label, { direction: "top" });
+// 타는 곳·내리는 곳. 버스 정류소는 둥근 네모, 지하철역은 마름모 (stopIcon). 마우스를 올리면 이름이 보인다.
+function stopDot(at, color, label, mode) {
+  return L.marker(at, { icon: stopIcon(mode, color), zIndexOffset: 500, keyboard: false })
+    .bindTooltip(label, { direction: "top", offset: [0, -10] });
 }
 
 // 노선 경로([[위도, 경도], ...])에서 탈 곳부터 내릴 곳까지만 잘라 낸다. 못 찾으면 null.

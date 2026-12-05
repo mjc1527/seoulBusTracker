@@ -210,7 +210,7 @@ def test_usable_signal_does_not_call_again_when_first_fetch_failed(monkeypatch):
 
 
 def test_fetch_walk_skips_tmap_for_a_while_after_it_failed(monkeypatch):
-    """TMAP이 한 번 실패하면 FAILED_TTL_SEC 동안은 부르지 않고 바로 직접 계산한다."""
+    """TMAP이 한 번 실패하면 FAILED_TTL_SEC 동안은 부르지 않는다 (우리 도로망이 못 찾은 길도 그동안은 TMAP에 묻지 않는다)."""
     import asyncio
     import runornot_api
     tmap, osm = [], []
@@ -221,7 +221,7 @@ def test_fetch_walk_skips_tmap_for_a_while_after_it_failed(monkeypatch):
 
     async def osm_walk(start, end):
         osm.append(1)
-        return {"type": "FeatureCollection", "features": [], "properties": {"source": "osm"}}
+        return None   # 우리 도로망이 못 찾아 TMAP에 묻는 때
 
     monkeypatch.setenv("TMAP_APP_KEY", "test")
     monkeypatch.setattr(runornot_api, "_json", fail)

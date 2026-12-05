@@ -20,6 +20,7 @@
     getLocationInfo의 itemList   {"poiId", "poiNm", "gpsX"(경도), "gpsY"(위도), ...}
 """
 import math
+import re
 from statistics import median
 from typing import NamedTuple
 
@@ -41,6 +42,17 @@ MAX_PATHS = 8                 # 그래도 길은 이만큼까지 (길이 아주 
 PER_PATH = 3                  # 한 길에서 계산하는 후보(버스 번호만 다른 것) 수. 어느 버스가 먼저 오는지는 실시간 도착이 정한다
 MAX_FRONTIER = 8              # 프런티어에 남기는 버스 수 상한
 CATCHES = ("walk", "run", "sprint", "tight")  # 이 답이면 이번 버스를 탄다고 본다 (tight는 빠듯하지만 "타라"는 답이다)
+
+
+def paced_walk(my_sec: dict, board_at: float) -> float:
+    """첫 정류소(승강장)까지 실제로 갈 시간: 버스(열차)가 오기 전에 닿는 가장 느린 걸음 (걷기 → 뛰기 → 전속력).
+    다 늦으면 전속력. 화면의 시간 막대가 걷기 다음 기다림을 이 값으로 나눈다 (2026-12-05 사용자: 뛰라는 답이면
+    걷기 시간이 버스 오는 시간보다 길어 기다림이 사라졌다 — "14분 걷기, 열차 13분 뒤")."""
+    for pace in ("walk", "run", "sprint"):
+        sec = my_sec.get(pace)
+        if sec is not None and sec <= board_at:
+            return sec
+    return my_sec.get("sprint", my_sec["walk"])
 
 
 class Place(NamedTuple):
@@ -71,6 +83,9 @@ PLACE_KINDS = (
     ("park", ("공원", "관광", "명소", "문화")),
     ("hotel", ("숙박", "호텔", "모텔")),
 )
+
+
+EXIT_NAME = re.compile(r"\d+\s*번\s*(출구|출입구)$")   # 역 출구 이름. 장소 종류는 지하철로 (아이콘 🚇)
 
 
 def place_kind(*biz_names) -> str:
@@ -148,6 +163,8 @@ def parse_pois(data) -> list[Place]:
         lng = _num(p.get("frontLon")) or _num(p.get("noorLon"))
         addr = " ".join(str(p.get(k) or "").strip() for k in ("upperAddrName", "middleAddrName", "lowerAddrName")).strip()
         kind = place_kind(*(p.get(k) for k in ("upperBizName", "middleBizName", "lowerBizName", "detailBizName")))
+        if EXIT_NAME.search(name):   # "숭실대입구역 2번출구": 업종이 지하철역이 아니라 "기타"(🏢)로 나와 건물처럼 보였다 (2026-12-05)
+            kind = "subway"
         if name and lat is not None and lng is not None and 33 <= lat <= 39 and 124 <= lng <= 132:
             out.append(Place(name, lat, lng, addr, kind))
     return out
@@ -912,7 +929,7 @@ def plan(cand: Candidate, first: dict | None, arrivals_by_route: dict[str, list[
             else:
                 # 이번 버스는 놓친다. 걸어가서 탈 수 있는 다음 버스. (놓친다는 답이면 이번 버스는 여기서 걸러진다)
                 board_at, veh, guess = catch_after(coming, walk_to, behind)
-            out["walkToSec"] = round(walk_to)
+            out["walkToSec"] = round(paced_walk(first["mySec"], board_at))
         else:
             if not coming and wait is None:
                 # 갈아탈 노선에 지금 오고 있는 버스가 없고 "출발대기"도 아니다. 새벽처럼 지금은 다니지 않는 노선일 수 있다.
@@ -977,7 +994,7 @@ def _plan_subway_leg(cand: Candidate, i: int, leg: Leg, first: dict | None, firs
                                       trains[0].code == subway.POS_CODE)
         else:
             board_at, train, guess = catch_train(trains, walk_to)
-        out["walkToSec"] = round(walk_to)
+        out["walkToSec"] = round(paced_walk(first["mySec"], board_at))
     else:
         prev = cand.legs[i - 1]
         if prev.mode == "subway":
@@ -1074,6 +1091,7 @@ def frontier(cands: list[Candidate], stop_id: str, first: dict | None,
     my = (first or {}).get("mySec")
     if not my:
         return []
+    at_stop = bool((first or {}).get("atStop"))   # 이미 정류소에 있다 (runornot_api.build_answer)
     out, seen = [], set()
     for cand in cands:
         leg = cand.legs[0]
@@ -1084,13 +1102,13 @@ def frontier(cands: list[Candidate], stop_id: str, first: dict | None,
         if seq is None:
             continue
         for bus in coming_buses(items, stop_id, seq, now):
-            answer = runornot.decide(bus.eta_sec, my, in_last_section=bus.in_last_section)
+            answer = runornot.decide(bus.eta_sec, my, in_last_section=bus.in_last_section, at_stop=at_stop)
             if answer not in CATCHES:
                 continue
             p = plan(cand, first, arrivals_by_route, dest, now, first_bus=bus, subway=subway, walks=walks)
             if p["totalSec"] is None:
                 continue
-            out.append({**p, "answer": answer, "headline": runornot.headline(answer), "busEtaSec": round(bus.eta_sec),
+            out.append({**p, "answer": answer, "headline": runornot.headline(answer, at_stop), "busEtaSec": round(bus.eta_sec),
                         "vehId": bus.veh_id, "routeName": leg.route_name})
     out.sort(key=lambda e: (bool(e.get("unsureLegs")), e["totalSec"]))   # rank와 같이: 실제 오는 차만 타는 경로 먼저
     kept = []
@@ -1164,7 +1182,8 @@ def missed_at(cands: list[Candidate], stop_id: str, first: dict | None,
         for bus in coming_buses(items, stop_id, seq, now):
             if bus.veh_id in seen:
                 continue
-            answer = runornot.decide(bus.eta_sec, my, in_last_section=bus.in_last_section)
+            answer = runornot.decide(bus.eta_sec, my, in_last_section=bus.in_last_section,
+                                     at_stop=bool((first or {}).get("atStop")))
             if answer not in CATCHES:
                 seen.add(bus.veh_id)
                 out.append({"vehId": bus.veh_id, "routeId": leg.route_id, "routeName": leg.route_name,
@@ -1182,7 +1201,9 @@ def ride_stops(items: list[dict], veh_id: str, board_seq: int, alight_id: str, n
     버스가 이미 지난 정류소는 뺀다(그 버스가 나온 가장 가까운 정류소보다 앞인 것).
     그 버스가 어디에도 안 나오면(자료가 끊겼다) 시간 없이 정류소만 돌려준다.
 
-    돌려주는 것 {"alightSeq": 20, "stops": [{"seq", "id", "name", "etaSec", "estimated"}, ...]}
+    돌려주는 것 {"alightSeq": 20, "stops": [{"seq", "id", "name", "etaSec", "estimated"}, ...], "prev": {"seq", "id", "name"}}
+    prev: 버스가 마지막으로 지난 정류소(탄 정류소일 수도 있다). 화면이 "지금 prev와 stops[0] 사이"를 띄운다 (2026-12-05).
+    버스가 어디에도 안 나오면 None.
     """
     alight_seq = stop_order(items, alight_id, after=board_seq)
     if alight_seq is None:
@@ -1190,16 +1211,19 @@ def ride_stops(items: list[dict], veh_id: str, board_seq: int, alight_id: str, n
     rows = {}
     for it in items or []:
         seq = _num(it.get("staOrd")) if isinstance(it, dict) else None
-        if seq is not None and board_seq < seq <= alight_seq:
+        if seq is not None and board_seq <= seq <= alight_seq:
             rows[int(seq)] = it
     etas = vehicle_etas(items, now)
     mine = etas.get(str(veh_id), [])
     pace = stop_pace(etas)
     first_seen = mine[0][0] if mine else None
-    stops = []
+    stops, prev = [], None
     for seq in sorted(rows):
-        if first_seen is not None and seq < first_seen:
-            continue   # 이미 지났다
+        if seq == board_seq or (first_seen is not None and seq < first_seen):
+            if first_seen is not None and seq < first_seen:
+                it = rows[seq]   # 이미 지났다. 가장 늦게 지난 것만 기억한다
+                prev = {"seq": seq, "id": str(it.get("stId") or ""), "name": str(it.get("stNm") or "")}
+            continue
         it = rows[seq]
         eta, guess = None, False
         if mine:
@@ -1212,4 +1236,4 @@ def ride_stops(items: list[dict], veh_id: str, board_seq: int, alight_id: str, n
                 eta, guess = base_sec + _travel(pace, base_seq, seq), True
         stops.append({"seq": seq, "id": str(it.get("stId") or ""), "name": str(it.get("stNm") or ""),
                       "etaSec": None if eta is None else round(eta), "estimated": guess})
-    return {"alightSeq": alight_seq, "stops": stops}
+    return {"alightSeq": alight_seq, "stops": stops, "prev": prev}

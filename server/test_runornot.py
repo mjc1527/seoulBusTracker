@@ -400,3 +400,13 @@ def test_decide_is_careful_both_ways_when_the_bus_is_in_the_last_section():
     # 버스가 더 멀리 있으면 예전과 같다. "tight"와 "unlikely"는 나오지 않는다.
     assert decide(75, my_sec) == "sprint"
     assert decide(74, my_sec) == "miss"
+
+
+def test_at_the_stop_you_wait_instead_of_running():
+    # 2026-12-04 상도역 정류장 바로 옆에서 "뛰세요 · 버스 1분 뒤"가 나왔다. 이미 정류소에 있으면 버스가 와서 선다
+    from runornot import AT_STOP_HEADLINE, decide, headline, message
+    my = {"walk": 20, "run": 12, "sprint": 9}
+    assert decide(45, my, in_last_section=True) == "tight"
+    assert decide(45, my, in_last_section=True, at_stop=True) == "walk"
+    assert headline("walk", at_stop=True) == AT_STOP_HEADLINE and headline("walk") == "걸으세요"
+    assert message("walk", None, 45, at_stop=True).startswith(AT_STOP_HEADLINE)

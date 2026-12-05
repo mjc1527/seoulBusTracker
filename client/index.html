@@ -5,11 +5,11 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, interactive-widget=resizes-content" />
     <title>Run or Not · 달릴지 말지</title>
     <meta name="description" content="뛸지 말지 몰라서 일단 반쯤 뛰는 당신을 위해." />
-    <!-- 링크를 메신저에 보낼 때 뜨는 미리보기 (제목·설명·그림). 그림 주소는 배포한 주소 기준이다 -->
+    <!-- 링크를 메신저에 보낼 때 뜨는 미리보기 (제목·설명·그림). 그림 주소는 배포한 주소 기준이다. 카카오톡 등은 그림을 주소별로 저장해 두므로, og.png를 바꾸면 ?v= 뒤 날짜도 바꾼다 -->
     <meta property="og:type" content="website" />
     <meta property="og:title" content="Run or Not" />
     <meta property="og:description" content="뛸지 말지 몰라서 일단 반쯤 뛰는 당신을 위해." />
-    <meta property="og:image" content="https://run-or-not-eight.vercel.app/brand/og.png" />
+    <meta property="og:image" content="https://run-or-not-eight.vercel.app/brand/og.png?v=20261204" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta name="twitter:card" content="summary_large_image" />
@@ -33,7 +33,7 @@
         display: grid;
         place-items: center;
         padding: 24px;
-        background: #fff;
+        background: #0b1120; /* 그림 바탕과 같은 색이라 경계가 안 보인다 */
         transition: opacity 0.5s ease;
       }
       #splash img {

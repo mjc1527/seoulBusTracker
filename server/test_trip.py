@@ -302,7 +302,7 @@ def test_trip_with_no_route_returns_no_candidates(client, monkeypatch):
 
     monkeypatch.setattr(trip_api, "_seoul", fake_seoul)
     got = client.post("/api/trip", json={"lat": 37.4960, "lng": 126.9537, "destLat": 37.5553, "destLng": 126.9729})
-    assert got.status_code == 200 and got.json() == {"candidates": []}
+    assert got.status_code == 200 and got.json() == {"candidates": [], "walk": None}   # 멀어서 걷는 길도 없다
 
 
 def test_plan_does_not_guess_when_the_transfer_route_has_no_buses():
@@ -401,6 +401,17 @@ def test_place_kind(biz, kind):
     assert trip.place_kind(*biz) == kind
 
 
+def test_parse_pois_station_exit_is_a_subway_place():
+    # 2026-12-05 "숭입 2번출구가 건물이야?": 출구는 업종이 지하철역이 아니어서 기타(🏢)로 나왔다
+    poi = {"name": "숭실대입구역 2번출구", "frontLat": "37.4957", "frontLon": "126.9539",
+           "upperBizName": "교통편의", "middleBizName": "기타", "lowerBizName": "", "detailBizName": ""}
+    assert trip.parse_pois({"searchPoiInfo": {"pois": {"poi": [poi]}}})[0].kind == "subway"
+    poi["name"] = "숭실대입구역 1번 출입구"
+    assert trip.parse_pois({"searchPoiInfo": {"pois": {"poi": [poi]}}})[0].kind == "subway"
+    poi["name"] = "출구없는방"
+    assert trip.parse_pois({"searchPoiInfo": {"pois": {"poi": [poi]}}})[0].kind == "other"
+
+
 def test_parse_pois_keeps_the_kind():
     poi = {"name": "서울역[수도권1호선]", "frontLat": "37.555", "frontLon": "126.972",
            "upperBizName": "교통편의", "middleBizName": "교통시설", "lowerBizName": "지하철역", "detailBizName": "1호선"}
@@ -466,12 +477,33 @@ def test_ride_stops_drops_stops_the_bus_has_passed():
     items = [row("119000073", 10), row("x11", 11), row("x12", 12, "A", 60), row("101000007", 13, "A", 160)]
     got = trip.ride_stops(items, "A", 10, "101000007", NOW)
     assert [s["seq"] for s in got["stops"]] == [12, 13]
+    assert got["prev"] == {"seq": 11, "id": "x11", "name": ""}   # 지금 11번과 12번 사이 (2026-12-05)
 
 
 def test_ride_stops_without_the_bus_gives_stops_without_times():
     items = [row("119000073", 10), row("x11", 11), row("101000007", 12)]
     got = trip.ride_stops(items, "Z", 10, "101000007", NOW)
     assert [(s["seq"], s["etaSec"]) for s in got["stops"]] == [(11, None), (12, None)]
+    assert got["prev"] is None
+
+
+def test_ride_stops_prev_is_the_board_stop_or_the_last_one_passed():
+    # 막 떠났다: 다음 정류소부터 나오면 방금 지난 것은 탄 정류소
+    items = [row("119000073", 10), row("x11", 11, "A", 30), row("x12", 12, "A", 90), row("101000007", 14)]
+    for it in items:
+        it["stNm"] = "정류소" + it["staOrd"]
+    got = trip.ride_stops(items, "A", 10, "101000007", NOW)
+    assert got["prev"]["name"] == "정류소10" and got["stops"][0]["seq"] == 11
+    # 여러 곳을 지났다: 가장 늦게 지난 것 하나만 (그 앞은 화면에 없다)
+    items = [row("119000073", 10), row("x11", 11), row("x12", 12), row("x13", 13, "A", 40), row("101000007", 14, "A", 100)]
+    for it in items:
+        it["stNm"] = "정류소" + it["staOrd"]
+    got = trip.ride_stops(items, "A", 10, "101000007", NOW)
+    assert got["prev"]["name"] == "정류소12" and [s["seq"] for s in got["stops"]] == [13, 14]
+    # 아직 탄 정류소에 있다(탄 정류소에 그 차가 나온다): 지난 곳이 없다 — 화면은 탄 정류소 이름을 쓴다
+    items = [row("119000073", 10, "A", 10), row("x11", 11, "A", 60), row("101000007", 12)]
+    got = trip.ride_stops(items, "A", 10, "101000007", NOW)
+    assert got["prev"] is None and got["stops"][0]["seq"] == 11
 
 
 def test_ride_endpoint(client):
@@ -812,3 +844,169 @@ def test_best_alight_picks_the_station_nearest_in_time_on_the_same_direction():
     bus = Candidate((Leg("100100117", "752", "1", "a", 37.5, 127.0, "2", "b", 37.5, 127.01),), 20, 0)
     assert best_alight(bus, ctx, near_da) == bus
     assert best_alight(same, None, near_da) == same
+
+
+# ---------------------------------------------------------------- 걸어서만 가는 길 (2026-12-04)
+def test_trip_to_a_near_place_gives_the_walking_route_with_its_crossings(client, monkeypatch):
+    import runornot_api as ron
+    from test_walkroute import ROUTE
+
+    async def tmap_walk(client, start, end):
+        return ROUTE
+    monkeypatch.setattr(ron, "fetch_walk", tmap_walk)
+    got = client.post("/api/trip", json={"lat": 37.49620, "lng": 126.95750, "destLat": 37.49519, "destLng": 126.95710}).json()
+    walk = got["walk"]
+    assert got["candidates"] == [] and walk["source"] == "tmap"
+    assert walk["walkM"] == 190 and walk["crosswalkCount"] == 1
+    assert len(walk["path"]) >= 2 and walk["path"][0] == [37.4962, 126.9575]
+    assert walk["totalSec"] >= walk["waitSec"] >= 0 and got["walkSec"] == walk["totalSec"]
+
+
+def test_walk_only_asks_the_live_signals_on_its_route(client, monkeypatch):
+    # 2026-12-05: 걷기만 하는 길도 버스 답처럼 길 위 신호 교차로의 지금 신호를 받아 계산에 넣는다 (전에는 빈 값)
+    import crossing_log
+    import runornot_api as ron
+    from signals import Intersection
+    from test_walkroute import ROUTE
+
+    async def tmap_walk(client, start, end):
+        return ROUTE
+    item = Intersection("9999", "가짜교차로", 37.4957, 126.9573)
+    asked, seen = [], []
+
+    async def fake_gather(c, items, received, now):
+        asked.extend(i.itst_id for i in items)
+        received["9999"] = (now, {"marker": True})
+
+    real_ground = ron.ground_times
+
+    def spy_ground(start, target, walk_json, infos, intersections, store, received, *a, **k):
+        seen.append(dict(received))
+        return real_ground(start, target, walk_json, infos, intersections, store, {}, *a, **k)
+
+    async def no_refresh():
+        return None
+    monkeypatch.setattr(ron, "fetch_walk", tmap_walk)
+    monkeypatch.setattr(ron, "signal_intersections", lambda: [item])
+    monkeypatch.setattr(ron, "intersections_on_route", lambda route, inters, infos=None: list(inters))
+    monkeypatch.setattr(ron, "_gather_signals", fake_gather)
+    monkeypatch.setattr(ron, "ground_times", spy_ground)
+    monkeypatch.setattr(crossing_log, "refresh", no_refresh)
+    got = client.post("/api/trip", json={"lat": 37.49620, "lng": 126.95750, "destLat": 37.49519, "destLng": 126.95710})
+    assert got.status_code == 200 and got.json()["walk"]["source"] == "tmap"
+    assert asked == ["9999"] and "9999" in seen[0]
+
+
+def test_trip_to_a_near_place_without_a_walking_route_guesses_from_the_distance(client):
+    got = client.post("/api/trip", json={"lat": 37.4963, "lng": 126.9575, "destLat": 37.4965, "destLng": 126.9577}).json()
+    assert got["walk"]["source"] == "straight" and got["walk"]["path"] == [] and got["walk"]["waitSec"] == 0
+
+
+def test_trip_in_walking_range_gives_both_routes_and_the_walk(client):
+    # 곧은 거리 약 1.1 km: 버스 후보도 찾고 걸어서 가는 길도 준다 (화면이 견준다)
+    got = client.post("/api/trip", json={"lat": 37.4960, "lng": 126.9537, "destLat": 37.5059, "destLng": 126.9537}).json()
+    assert len(got["candidates"]) == 1 and got["walk"] is not None and got["walk"]["totalSec"] > 0
+    assert "walkSec" not in got
+
+
+def test_trip_far_away_does_not_ask_for_a_walk(client, monkeypatch):
+    import runornot_api as ron
+
+    async def no_walk(client, start, end):
+        assert end != (37.5553, 126.9729), "멀면 목적지까지 걷는 길을 받지 않는다"
+        return None
+    monkeypatch.setattr(ron, "fetch_walk", no_walk)
+    got = client.post("/api/trip", json={"lat": 37.4960, "lng": 126.9537, "destLat": 37.5553, "destLng": 126.9729}).json()
+    assert got["walk"] is None
+
+
+def test_trip_still_gives_the_walk_when_route_search_is_down(client, monkeypatch):
+    import trip_api
+
+    async def down(*a, **k):
+        return None
+    monkeypatch.setattr(trip_api, "_seoul", down)
+    got = client.post("/api/trip", json={"lat": 37.4960, "lng": 126.9537, "destLat": 37.5059, "destLng": 126.9537})
+    assert got.status_code == 200 and got.json()["candidates"] == [] and got.json()["walk"] is not None
+
+
+def test_frontier_asks_the_walk_near_the_stop_too(client, monkeypatch):
+    # 2026-12-04 상도역: 정류소에서 150 m 안이면 걷는 길을 받지 않아(곧은 거리) 길 건너 정류소로 가는 회색 길과 횡단보도가
+    # 사라졌다. 40 m 넘게 떨어져 있으면 다시 구할 때도 걷는 길을 묻는다 (받아 둔 길이 있으면 TMAP을 부르지 않는다)
+    import runornot_api as ron
+    cand = client.post("/api/trip", json={"lat": 37.4960, "lng": 126.9537, "destLat": 37.5553,
+                                          "destLng": 126.9729}).json()["candidates"][0]
+    asked = []
+
+    async def record_walk(c, start, end):
+        if (round(end[0], 4), round(end[1], 4)) == (37.4964, 126.9537):   # 탈 정류소로 가는 길만 센다
+            asked.append(start)
+        return None
+    monkeypatch.setattr(ron, "fetch_walk", record_walk)
+    body = {"destLat": 37.5553, "destLng": 126.9729, "stopId": "119000073", "candidates": [{"legs": cand["legs"]}]}
+    assert client.post("/api/frontier", json={**body, "lat": 37.4973, "lng": 126.9537}).status_code == 200   # 100 m
+    assert len(asked) == 1
+    assert client.post("/api/frontier", json={**body, "lat": 37.49650, "lng": 126.9537}).status_code == 200  # 11 m
+    assert len(asked) == 1
+
+
+def test_frontier_at_the_stop_waits_for_the_bus_coming_soon():
+    # 이미 정류소에 있으면(first["atStop"]) 곧 오는 버스도 "정류장에서 기다리세요" (2026-12-04 상도역)
+    items = [row("119000073", 10, "A", 40, "B", 300), row("101000007", 20, "B", 1300)]
+    here = {**first("walk", walk=20), "atStop": True}
+    got = frontier([ONE], "119000073", here, {"100100081": items}, DEST_AT_ALIGHT, NOW)
+    assert got[0]["vehId"] == "A" and got[0]["answer"] == "walk" and got[0]["headline"] == "정류장에서 기다리세요"
+    away = frontier([ONE], "119000073", first("walk", walk=20), {"100100081": items}, DEST_AT_ALIGHT, NOW)
+    assert away[0]["vehId"] == "A" and away[0]["answer"] != "walk"   # 정류소에 없으면 40초 버스는 뛰어야 한다
+
+
+def test_paced_walk_is_the_slowest_pace_that_makes_it():
+    # 2026-12-05: 뛰라는 답이면 걷기 시간(953초)이 열차 오는 시간(688초)보다 길어 시간 막대에서 기다림이 사라졌다.
+    # 열차 전에 닿는 가장 느린 걸음으로 센다: 뛰면 632초에 닿아 56초 기다린다
+    my = {"walk": 953, "run": 632, "sprint": 546}
+    assert trip.paced_walk(my, 688) == 632
+    assert trip.paced_walk(my, 1000) == 953     # 걸어도 된다
+    assert trip.paced_walk(my, 600) == 546      # 전속력이면 된다
+    assert trip.paced_walk(my, 300) == 546      # 다 늦으면 전속력
+
+
+def test_walking_route_counts_crossings_whose_signal_is_unknown(client, monkeypatch):
+    # 횡단보도 자료가 없어 신호를 모르는 건넘도 센다. 대기를 어림해 더하면서 "건너는 횡단보도 없음"이라 하지 않게 (2026-12-05)
+    import runornot_api as ron
+    from test_walkroute import ROUTE
+
+    async def tmap_walk(client, start, end):
+        return ROUTE
+    monkeypatch.setattr(ron, "fetch_walk", tmap_walk)
+    real = ron.ground_times
+
+    def unknown_only(*a, **k):
+        # 실제 화면처럼: 신호를 아는 횡단보도는 없고, 신호 모름 건넘 둘에 어림 대기를 더했다
+        my, g = real(*a, **k)
+        g["crosswalks"] = []
+        g["crossings"] = [{"kind": "unknown", "atM": 151}, {"kind": "unknown", "atM": 204}]
+        return my, g
+    monkeypatch.setattr(ron, "ground_times", unknown_only)
+    got = client.post("/api/trip", json={"lat": 37.49620, "lng": 126.95750, "destLat": 37.49519, "destLng": 126.95710}).json()
+    assert got["walk"]["crosswalkCount"] == 2
+
+
+def test_walking_route_does_not_count_road_crossings_as_crosswalks(client, monkeypatch):
+    # 지도에 회색 점선으로 그리는 건넘(kind "road"·"free")은 횡단보도로 세지 않는다 (2026-12-05 숭실대 → 정보과학관:
+    # 신호등 횡단보도 1곳 + 점선 1곳을 "횡단보도 2곳"이라 했다)
+    import runornot_api as ron
+    from test_walkroute import ROUTE
+
+    async def tmap_walk(client, start, end):
+        return ROUTE
+    monkeypatch.setattr(ron, "fetch_walk", tmap_walk)
+    real = ron.ground_times
+
+    def one_and_road(*a, **k):
+        my, g = real(*a, **k)
+        g["crosswalks"] = []
+        g["crossings"] = [{"kind": "road"}, {"kind": "free", "atM": 220}, {"kind": "signal", "atM": 256}]
+        return my, g
+    monkeypatch.setattr(ron, "ground_times", one_and_road)
+    got = client.post("/api/trip", json={"lat": 37.49620, "lng": 126.95750, "destLat": 37.49519, "destLng": 126.95710}).json()
+    assert got["walk"]["crosswalkCount"] == 1

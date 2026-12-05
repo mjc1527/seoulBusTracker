@@ -49,6 +49,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
+import crossing_log
 import runornot
 import runornot_api as ron
 import usage_log
@@ -61,6 +62,7 @@ from trip import (JOIN_BOARD_M, JOINED_PATHS, best_alight, MAX_CANDIDATES, Candi
                   parse_pois, plan, rank, ride_stops, seg_key, stop_order, subway_frontier, walk_sec,
                   walk_segments)
 from geometry import distance_m
+from walkroute import fresh_signs
 
 # 경로 조회 세 가지: 버스만 / 지하철만 / 버스+지하철. 섞은 조회에는 "지하철만" 경로가 빠져 있고(2026-12-02 숭실대입구 → 청담),
 # 버스만 조회에는 지하철이 없다. 셋을 모두 받아 합친다.
@@ -68,6 +70,7 @@ PATH_OPS = ("getPathInfoByBus", "getPathInfoBySubway", "getPathInfoByBusNSub")
 MAX_SUBWAY_STATIONS = 8   # 한 번 물을 때 지하철 도착 정보를 받을 역의 수 상한
 # 갈아타러 걷는 길·마지막에 걷는 길을 걷는 길(TMAP)과 횡단보도·신호로 구하는 것은 순위 위쪽 후보 몇 개만 한다.
 # 나머지는 곧은 거리로 어림한다(trip.walk_sec). 정류소 → 정류소, 정류소 → 목적지 구간은 늘 같으므로 기억해 둔다.
+WALKED = ("osm", "tmap")      # 진짜 걷는 길로 구한 walkSource (우리 도로망·TMAP). straight·transfer는 어림
 TOP_WALK_CANDIDATES = 3
 WALK_SEG_TTL_SEC = 6 * 3600   # TMAP 자료는 24시간 넘게 두지 않기로 했다 (README "데이터와 지도 출처")
 SHORT_SEG_M = 10.0            # 이보다 가까우면(같은 자리) TMAP을 부르지 않고 어림한다.
@@ -84,6 +87,7 @@ EMPTY_PLACE_TTL_SEC = 60.0   # 아무것도 못 찾은 답은 이만큼만. TMAP
 POI_URL = "https://apis.openapi.sk.com/tmap/pois"
 MAX_PLACES = 10
 NO_RESULT_CODE = "4"   # 서울시 응답의 headerCd. "결과가 없습니다"
+WALK_ONLY_MAX_M = 2000   # 목적지가 이 거리(곧은 거리) 안이면 걸어서만 가는 길도 구해 버스와 견준다. 더 멀면 걷기는 30분이 넘는다
 NEAR_M = 500   # 목적지가 이 거리(곧은 거리) 안이면 버스를 찾지 않고 걸어가라고 한다.
                # 아주 가까우면 서울시 경로 조회가 오류(headerCd 1 "XML Parsing Error")로 답한다 (2026-12-02 숭실대 앞→숭실대학교에서 확인)
 SHORTER = (("대학교", "대"), ("대학", "대"), ("초등학교", "초"), ("중학교", "중"), ("고등학교", "고"))
@@ -126,6 +130,9 @@ class CandidateIn(BaseModel):
 class FrontierAsk(TripAsk):
     stopId: str = Field(pattern=r"^[0-9]{1,12}$")
     candidates: list[CandidateIn] = Field(min_length=1, max_length=MAX_CANDIDATES)
+    # 지하철 역에 닿은 뒤 지난 초. 땅속에서는 위치가 안 바뀌어, 다시 물을 때마다 입구→승강장 시간을 처음부터 더하면
+    # 탈 열차가 계속 다음 열차로 밀려 "탔다"가 되지 않았다 (2026-12-05 실제 서비스 시험, 숭실대입구). 그만큼 빼고 셈한다
+    insideSec: float = Field(default=0.0, ge=0.0, le=1800.0)
 
 
 def _seoul_key() -> str:
@@ -358,7 +365,7 @@ async def _walk_segment(client: httpx.AsyncClient, seg: tuple, now: float, inter
     key = seg_key(*seg)
     hit = ron._remembered("walkseg", key)
     if hit is not None:
-        return key, hit
+        return key, {**hit, "crossings": fresh_signs(hit.get("crossings"))}   # 서명은 내보낼 때 새로
     a, b = (seg[0], seg[1]), (seg[2], seg[3])
     if distance_m(*seg) < SHORT_SEG_M:
         return key, None
@@ -381,11 +388,11 @@ async def _walk_segment(client: httpx.AsyncClient, seg: tuple, now: float, inter
         my, g = ron.ground_times(a, b, walk_json, infos, intersections, store, {}, now, 0.0)
     finally:
         runornot._my_speeds.reset(token)
-    if g["walkSource"] != "tmap":
+    if g["walkSource"] not in WALKED:
         return key, None
     value = {"sec": my["walk"], "crossings": g["crossings"], "path": g["walkPath"]}
     ron._remember("walkseg", key, value, WALK_SEG_TTL_SEC)
-    return key, value
+    return key, {**value, "crossings": fresh_signs(value.get("crossings"))}
 
 
 def _station_ends(cand: Candidate, seg: tuple, dest: tuple[float, float]) -> tuple[bool, bool]:
@@ -410,12 +417,92 @@ async def _walks_for(client: httpx.AsyncClient, cands: list[Candidate], dest: tu
     return {k: v for k, v in got if v is not None}
 
 
+async def _walk_only(start: tuple[float, float], dest: tuple[float, float], now: float, exit_sec: float) -> dict | None:
+    """버스·지하철 없이 걸어서만 가는 길 (2026-12-04). 실제 걷는 길(TMAP, 못 받으면 OSM 도로망)과 그 길의 횡단보도 신호 대기를
+    더한 시간이다. 첫 정류소까지 걷는 길과 같은 계산(ground_times)이고, 속도는 이 요청의 내 속도(X-My-Speeds)를 쓴다.
+    돌려주는 것: {"totalSec", "walkM", "waitSec", "crosswalkCount", "unknownSignals", "source", "path", "crossings",
+    "exitSec", "insideGuess", "ticket"}. 길을 전혀 못 받으면 곧은 거리로 어림하고 source가 "straight"다.
+    ticket: 걸으며 건넌 횡단보도 기록(POST /api/crossings)에 붙일 표. 버스 답의 표와 달리 판정이 없어 said는 "walkonly"다."""
+    # 횡단보도 자료는 길 가운데에서 CROSSWALK_RADIUS_M(1.5 km) 안을 본다. WALK_ONLY_MAX_M(곧은 거리 2 km) 안의 길은 다 들어온다.
+    # 기억 열쇠는 가운데를 소수 셋째 자리(약 100 m)로 묶는다 — 내 위치를 그대로 열쇠로 쓰지 않는다 (osm_walk와 같다)
+    mid = ((start[0] + dest[0]) / 2, (start[1] + dest[1]) / 2)
+    intersections = ron.signal_intersections()
+    received: dict = {}
+    async with httpx.AsyncClient(timeout=ron.TIMEOUT_SEC, follow_redirects=False) as client:
+        walk_json = await ron.fetch_walk(client, start, dest)
+        await crossing_log.refresh()   # 사용자들이 걸으며 잡은 기록으로 배운 신호 (10분마다 읽는다)
+        infos = await asyncio.to_thread(ron.crosswalks_near, f"walk:{mid[0]:.3f},{mid[1]:.3f}", mid[0], mid[1])
+        # 버스 답(run_or_not)처럼 걷는 길 위 신호 교차로의 지금 신호를 받는다 (2026-12-05).
+        # 전에는 빈 값을 넘겨 C-ITS 교차로 곁 횡단보도도 "모름"으로 어림했다 (대표 길 790개에서 신호등 횡단보도의 41%)
+        route = ron.parse_tmap_route(walk_json) if walk_json else None
+        asked = (ron.intersections_on_route(route, intersections, infos=infos)[:ron.MAX_SIGNAL_INTERSECTIONS]
+                 if route is not None else [])
+        await ron._gather_signals(client, asked, received, now)
+    my, g = ron.ground_times(start, dest, walk_json, infos, intersections, ron.signal_store(), received, now,
+                             exit_sec, guess_inside=True)
+    total = my["walk"]
+    # 신호 대기 = 전체 − (기다림 없이 걷는 시간 + 건물 나오는 시간). 걷는 길의 평지 거리로 센다
+    route = ron.parse_tmap_route(walk_json) if g["walkSource"] in WALKED else None
+    plain = runornot.times_by_speed(route.flat_m if route else g["walkM"], g["exitSec"])["walk"]
+    return {
+        "totalSec": round(total),
+        "walkM": g["walkM"],
+        "waitSec": round(max(0.0, total - plain)),
+        # 지도에 그리는 건넘(신호등·신호등 없음·신호 모름) 모두를 센다. 신호를 아는 것(crosswalks)만 세면
+        # 신호 모름 둘을 건너며 대기 약 2분을 더하고도 "건너는 횡단보도 없음"이라고 했다 (2026-12-05 숭실대 → 스타벅스 숭실대입구역점)
+        # 지도에 회색 점선으로 그리는 건넘(kind "road" 차도 건넘, "free" 신호등 없는 건넘)은 세지 않는다 (2026-12-05 사용자:
+        # "점선은 횡단보도로 치지 마". 숭실대 → 정보과학관에서 사당로 북쪽 17 m 점선까지 세어 "횡단보도 2곳"이라 했다)
+        "crosswalkCount": max(sum(1 for c in g["crossings"] or () if c.get("kind") not in ("road", "free")),
+                              len(g["crosswalks"])),
+        "unknownSignals": g["unknownSignals"],
+        "source": g["walkSource"],
+        "path": g["walkPath"],
+        "crossings": g["crossings"],
+        "exitSec": g["exitSec"],
+        "insideGuess": g["insideGuess"],
+        # 걸어서만 가는 동안에도 횡단보도를 건넌 기록을 모은다 (2026-12-04). 저장소가 없으면 None
+        "ticket": usage_log.make_ticket("walkonly", None, "walk"),
+    }
+
+
+async def _walk_or_none(start, dest, now: float, exit_sec: float) -> dict | None:
+    """걷는 길 계산이 잘못돼도 버스 경로는 준다."""
+    try:
+        return await _walk_only(start, dest, now, exit_sec)
+    except Exception as e:
+        log.warning("walk-only failed error=%s", type(e).__name__)   # 좌표가 들어갈 수 있어 메시지는 남기지 않는다
+        return None
+
+
 @router.post("/api/trip")
 async def trip(ask: TripAsk) -> dict:
+    """경로 후보들 + 걸어서만 가는 길("walk"). 목적지가 NEAR_M 안이면 버스·지하철은 찾지 않고 걷는 길만,
+    WALK_ONLY_MAX_M 안이면 둘 다 구해 화면이 견준다(걷는 게 더 빠르면 걸어서를 추천). 그보다 멀면 "walk"는 None."""
     now = time.time()
     start, dest = (ask.lat, ask.lng), (ask.destLat, ask.destLng)
-    if distance_m(ask.lat, ask.lng, ask.destLat, ask.destLng) < NEAR_M:
-        return {"candidates": [], "walkSec": round(walk_sec(ask.lat, ask.lng, ask.destLat, ask.destLng))}
+    away = distance_m(ask.lat, ask.lng, ask.destLat, ask.destLng)
+    # 걷는 길은 버스 경로 조회와 함께 구한다 (기다리는 시간이 늘지 않게). 태스크는 이 요청의 내 속도를 물려받는다
+    walking = asyncio.create_task(_walk_or_none(start, dest, now, ask.exitSec)) if away <= WALK_ONLY_MAX_M else None
+    try:
+        out = {"candidates": []} if away < NEAR_M else await _trip_by_transit(ask, now, start, dest)
+    except HTTPException:
+        # 서울시 경로 조회가 안 돼도 걸어서 갈 길이 있으면 그것을 준다
+        out = {"candidates": []}
+        if walking is None or await walking is None:
+            raise
+    except BaseException:
+        if walking is not None:
+            walking.cancel()
+        raise
+    out["walk"] = await walking if walking is not None else None
+    if away < NEAR_M:
+        # 예전 화면이 쓰던 값. 걷는 길로 구했으면 그 시간을 준다
+        out["walkSec"] = out["walk"]["totalSec"] if out["walk"] else round(walk_sec(*start, *dest))
+    return out
+
+
+async def _trip_by_transit(ask: TripAsk, now: float, start: tuple[float, float], dest: tuple[float, float]) -> dict:
+    """버스·지하철 경로 후보들과 1등 경로 정류소의 프런티어."""
     async with httpx.AsyncClient(timeout=ron.TIMEOUT_SEC, follow_redirects=False) as client:
         where = {"startX": ask.lng, "startY": ask.lat, "endX": ask.destLng, "endY": ask.destLat}
         ops = PATH_OPS if _subway_ok() else PATH_OPS[:1]   # 지하철을 계산할 수 없으면 버스만 조회한다
@@ -525,9 +612,10 @@ async def trip(ask: TripAsk) -> dict:
     return {"candidates": ranked, "frontier": usage_log.stamp_front(front)}   # 버스마다 익명 기록용 표
 
 
-# 정류소에서 이만큼 가까우면 걷는 길(TMAP)을 받지 않고 남북 + 동서 거리로 계산한다.
-# 30초마다 다시 묻는데, 정류소 곁에서는 길이 거의 바뀌지 않으므로 TMAP 한도를 아낀다.
-NEAR_STOP_M = 150.0
+# 정류소에서 이만큼 가까우면 걷는 길(TMAP)을 받지 않고 남북 + 동서 거리로 계산한다 (곧 정류소다).
+# 150 m였을 때는 정류소 앞에서 회색 길과 횡단보도가 사라졌다 — 길 건너 정류소면 건너야 할 횡단보도가 바로 거기 있는데
+# (2026-12-04 상도역). 30초마다 다시 물어도 fetch_walk가 받아 둔 길을 지금 위치부터 잘라 쓰므로 TMAP을 거의 다시 부르지 않는다.
+NEAR_STOP_M = 40.0
 
 
 def _candidate(c: CandidateIn) -> Candidate:
@@ -588,7 +676,8 @@ async def _subway_frontier_again(cands: list[Candidate], ask, start, dest, now: 
         arrivals = dict(zip(routes, got))
         ctx = await _subway_ctx(client, cands, now)
         first = await subway_api.answer_for(client, leg, start, now, ask.exitSec,
-                                            ctx.trains.get(sd.normalize(leg.board_name), []) if ctx else [])
+                                            ctx.trains.get(sd.normalize(leg.board_name), []) if ctx else [],
+                                            inside_sec=ask.insideSec)
         seg_walks = await _walks_for(client, cands, dest, now)
     options, missed = subway_frontier(cands, ask.stopId, first, ctx, arrivals, dest, now, walks=seg_walks)
     log.info("subway frontier answered options=%d", len(options))

@@ -1,4 +1,4 @@
-"""신호 시간표로 계산한 지금 신호와, 실시간을 언제 불러야 하는지 (seoul-signal-clock 라이브러리의 Signals).
+"""신호 시간표로 계산한 지금 신호와, 실시간을 언제 불러야 하는지 (seoul-crosswalk-signal 라이브러리의 Signals).
 
 T Data C-ITS 실시간은 하루 1,000번까지다. 그래서 시간표로 계산하고, 실시간은 확인에 쓴다 (2026-12-04).
     1. 실시간 응답을 받을 때마다(구 하나를 부르면 교차로 수십~수백 곳이 온다) 교차로마다 시간표 계산과 견준다 (learn).
@@ -53,7 +53,7 @@ def _load():
     plans = os.getenv("SIGNAL_CLOCK_PLANS") or DEFAULT_PLANS
     profiles = os.getenv("SIGNAL_CLOCK_PROFILES") or DEFAULT_PROFILES
     try:
-        from seoul_signal_clock import SignalClock
+        from seoul_crosswalk_signal import SignalClock
         clock = SignalClock.from_police_plans(plans)
         with open(profiles, encoding="utf-8") as f:
             clock.load_profiles(json.load(f))
@@ -70,7 +70,7 @@ def _load_history():
     global _history, _history_failed
     if _history is None and not _history_failed:
         try:
-            from seoul_signal_clock import HistoryClock
+            from seoul_crosswalk_signal import HistoryClock
             _history = HistoryClock.load(os.getenv("SIGNAL_HISTORY") or DEFAULT_HISTORY)
         except (ImportError, OSError, ValueError, KeyError) as e:
             log.warning("signal history unavailable error=%s", type(e).__name__)
@@ -91,7 +91,7 @@ def signals():
     if police is None and history is None:
         return None
     try:
-        from seoul_signal_clock import Signals
+        from seoul_crosswalk_signal import Signals
     except ImportError:
         return None
     if _signals is None:
@@ -153,6 +153,28 @@ def clock_row(name: str, now: float, itst_id: str | None = None, checked_only: b
         return None
     row["source"] = "history" if sources == {"history"} else "clock"
     return row
+
+
+def _hhmm(second: float) -> str:
+    second = int(round(second))
+    return f"{second // 3600:02d}:{second % 3600 // 60:02d}"
+
+
+def explain(itst_id: str | None, code: str, now: float) -> dict:
+    """시간표로 계산한 그 보행 신호(code, 예: "sw")가 어느 시간표 칸이고 실시간으로 확인됐는지 — 화면의 "19:30–21:00 시간표" 줄.
+    {"slot": {"from", "to"} 또는 None, "check": {"how", "at"} 또는 None}. 모르면 둘 다 None."""
+    s = signals() if itst_id is not None else None
+    got = None
+    if s is not None:
+        try:
+            got = s.explain(str(itst_id), code + "Pdsg", now)
+        except (AttributeError, TypeError, ValueError, KeyError):   # 옛 라이브러리(explain 없음)이거나 시간표 모양이 이상하다
+            got = None
+    if not got:
+        return {"slot": None, "check": None}
+    span, check = got.get("span"), got.get("check")
+    return {"slot": {"from": _hhmm(span[0]), "to": _hhmm(span[1])} if span else None,
+            "check": {"how": getattr(check, "how", "time"), "at": round(check.at)} if check is not None else None}
 
 
 CROSS_MPS = 1.2   # 횡단보도를 건너는 걷는 속도 (osmwalk.WALK_MPS와 같다)

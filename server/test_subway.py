@@ -205,7 +205,7 @@ def test_parse_positions_places_trains_by_status():
     assert got["7350"].age_sec == pytest.approx(10.0)
 
 
-def test_positions_move_on_with_time_and_stop_at_the_next_station():
+def test_positions_move_on_with_time_and_stop_where_the_way_is_unknown():
     here, nxt = STATIONS["1007000738"], STATIONS["1007000737"]
     run = subway_data.DEFAULT_SEGMENT_SEC - subway.DWELL_SEC
 
@@ -217,12 +217,12 @@ def test_positions_move_on_with_time_and_stop_at_the_next_station():
     assert (stay.lat, stay.lng) == here
     left = one(recptnDt=made(subway.DWELL_SEC + 19))   # 떠난 지 19초
     assert left.lat == pytest.approx(here[0] + (nxt[0] - here[0]) * 19 / run)
-    # 출발(2)이 오래 전이면 다음 역을 지나치지 않고 거기서 기다린다
+    # 출발(2)이 오래 전이어도 아는 역(737)까지만 간다 — 그 너머(736) 좌표를 모르니 거기서 기다린다
     old = one(trainSttus="2", recptnDt=made(500))
     assert (old.lat, old.lng) == pytest.approx(nxt)
-    # 진입(0)이 오래 전이면 이 역에 멈춰 있다
+    # 진입(0)이 오래 전이면 이 역에 서 있다가 다음 역(737)으로 간다 (전에는 이 역에 멈춰 있었다)
     entered = one(trainSttus="0", recptnDt=made(300))
-    assert (entered.lat, entered.lng) == pytest.approx(here)
+    assert (entered.lat, entered.lng) == pytest.approx(nxt)
 
 
 def test_positions_give_the_way_ahead():
@@ -235,16 +235,55 @@ def test_positions_give_the_way_ahead():
     assert lats[0] < here[0] and lats[-1] > nxt[0]
 
 
-def test_track_uses_the_running_time():
-    a, b, c = (0.0, 0.0), (1.0, 0.0), (2.0, 0.0)
+def test_plan_uses_the_running_time_and_goes_on_past_the_next_station():
+    a, b, c, d = (37.0, 127.0), (37.001, 127.0), (37.002, 127.0), (37.003, 127.0)
     run = subway._run_sec(90)            # 역 사이 90초 − 서 있는 30초 = 60초
     assert run == 60
     assert subway._run_sec(30) == subway.MIN_RUN_SEC   # 자료가 짧아도 순간이동하지 않는다
-    assert subway._track("2", 0, a, b, c, run, run) == (b, c, pytest.approx(0.15))
-    assert subway._track("2", 60 * 0.5, a, b, c, run, run) == (b, c, pytest.approx(0.65))
-    assert subway._track("1", 10, a, b, c, run, run) == (b, b, 0.0)
-    assert subway._track("1", 30 + 60, a, b, c, run, run) == (b, c, 1.0)
-    assert subway._track("2", 0, a, b, None, run, run) == (b, b, 0.0)   # 다음 역을 모르면 이 역에
+    gone = subway.DWELL_SEC
+
+    def frac(p, t):   # b에서 몇 역 왔나 (b = 0, c = 1, d = 2)
+        i = p.pts.index(b)
+        return (p.measure(t) - p.cum[i]) / (p.cum[i + 1] - p.cum[i])
+
+    out = subway._plan("2", a, [b, c, d], run, [run, run])   # 출발: b → c 15%에서
+    assert frac(out, 0) == pytest.approx(0.15)
+    assert frac(out, 30) == pytest.approx(0.65)
+    assert frac(out, 0.85 * run + 10) == pytest.approx(1.0)           # c에 서 있다
+    assert frac(out, 0.85 * run + gone + 30) == pytest.approx(1.5)    # 서 있다가 d 쪽으로 (전에는 c에서 멈췄다)
+    assert frac(out, 9999) == pytest.approx(2.0)                      # 아는 마지막 역(d)에서 선다
+    here = subway._plan("1", a, [b, c], run, [run])                   # 도착: b에 30초 서 있다가 떠난다
+    assert frac(here, 10) == 0 and frac(here, gone + 60) == pytest.approx(1.0)
+    entered = subway._plan("0", a, [b, c], run, [run])                # 진입: a → b 80%에서. b에 닿으면 서 있다가 c로
+    assert entered.measure(0) == pytest.approx(0.8 * entered.cum[1])
+    assert frac(entered, 0.2 * run + gone + 30) == pytest.approx(0.5)
+    alone = subway._plan("2", a, [b], run, [])                        # 다음 역을 모르면 이 역에
+    assert alone.point(alone.measure(100)) == b
+
+
+def test_band_grows_with_age_and_leans_back():
+    assert subway.band_sec(0) == (subway.BAND_BASE_SEC, subway.BAND_BASE_SEC)
+    back, front = subway.band_sec(120)
+    assert back > front > subway.BAND_BASE_SEC                       # 늦는 쪽이 더 길다
+    assert subway.band_sec(10**6) == (subway.BAND_BACK_MAX, subway.BAND_FRONT_MAX)
+
+
+def test_old_position_moves_past_the_next_station_with_a_band():
+    # 2026-12-05: 상도에서 출발한 지 123초 된 7호선 열차가 숭실대입구 근처에 멈춰 보였다. 남성 쪽으로 더 가야 한다
+    adj = {"상도": {"숭실대입구"}, "숭실대입구": {"상도", "남성"}, "남성": {"숭실대입구", "이수"}, "이수": {"남성"}}
+    net = subway_data.Network({"7": adj}, {}, {}, {})
+    stations = {"1007000736": (37.4844, 126.9714), "1007000737": (37.4875, 126.9540),   # 이수·남성 (가짜 좌표)
+                "1007000738": (37.4957, 126.9542), "1007000739": (37.5025, 126.9480)}  # 숭실대입구·상도
+    coords = subway_data.StationCoords({("7", "상도"): stations["1007000739"], ("7", "숭실대입구"): stations["1007000738"],
+                                        ("7", "남성"): stations["1007000737"], ("7", "이수"): stations["1007000736"]}, {})
+    row = position_row(statnId="1007000739", statnNm="상도", statnTnm="이수", trainSttus="2", recptnDt=made(123))
+    p = subway.parse_positions({"realtimePositionList": [row]}, stations, now=NOW, network=net, coords=coords)[0]
+    ssu, namseong = stations["1007000738"], stations["1007000737"]
+    assert namseong[0] < p.lat < ssu[0]          # 숭실대입구에 멈추지 않고 남성 쪽으로 가는 중
+    assert [s for s, _ in p.band] == list(subway.BAND_SEC)
+    first = p.band[0][1]
+    assert first[0][0] > p.lat > first[-1][0]    # 띠가 지금 자리를 감싼다 (북 → 남)
+    assert ssu in first                          # 사이의 역 자리를 지나 꺾인다
 
 
 # ---------------------------------------------------------------- 노선 연결 (갈래길·고리)

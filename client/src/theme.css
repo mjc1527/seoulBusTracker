@@ -347,11 +347,6 @@ body {
   .ron-head {
     font-size: 26px;
   }
-
-  /* 탄 뒤의 경유 정류소: 휴대폰에서는 다섯 줄쯤만 보이고 나머지는 넘겨 본다. 카드가 지도를 다 가리지 않게 */
-  .ron .trip-ride-stops {
-    max-height: 150px;
-  }
 }
 
 /* 놓친 버스 (카드): 정류소에 오지만 지금 가도 늦는 버스 */
@@ -379,36 +374,82 @@ body {
   color: #64748b;
 }
 
-/* 다른 경로: 한 줄 ("501 숭실대입구역 | 13:51 도착 (53분) 예상"). 넘치면 끝을 … 으로 */
+/* 다른 경로: 칸 셋 (도착 시각 | 타는 곳 | 걸리는 시간). 버스·지하철 경로는 밑에 노선 줄이 하나 더 있다
+   (2026-12-05 사용자: 윗줄 타는 곳 "숭실대정보과학관앞 → 남성역", 아랫줄 노선 "752 → 7호선"). 넘치면 끝을 … 으로 */
 .trip-other {
-  display: flex;
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr) auto;
+  grid-template-rows: 22px;
+  grid-auto-rows: 20px;
+  column-gap: 8px;
+  row-gap: 3px;
   align-items: center;
-  gap: 10px;
   min-height: 40px;
-  padding: 9px 14px;
+  padding: 9px 12px;
   white-space: nowrap;
   font-size: 14px;
   color: var(--ink-soft);
+  text-align: left;
 }
 
-/* 다른 경로 한 줄: 도착 시각(굵게) · 노선(길면 줄임) · 걸리는 시간(오른쪽) */
+/* 윗줄: 도착 시각(굵게) · 타는 곳(굵게, 길면 줄임) · 걸리는 시간(오른쪽) */
 .trip-other .oth-time {
-  flex: none;
-  width: 44px;
+  grid-column: 1;
+  grid-row: 1;
   color: var(--ink);
   font-size: 15px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
 .trip-other .oth-legs {
-  flex: 1;
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.2px;
+}
+/* 구간마다 한 칸: 윗줄 타는 곳, 아랫줄 노선. 칸은 글자만큼, 모자라면 함께 줄고 이름 끝이 … 으로 */
+.trip-other .oth-two {
+  grid-row: 1 / 3;
+  display: grid;
+  grid-template-rows: 22px 20px;
+  row-gap: 3px;
+  align-items: center;
+  justify-content: start; /* 남는 폭을 화살표 칸에 나눠 주지 않는다 */
+}
+.trip-other .oth-stop,
+.trip-other .oth-line {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.trip-other .oth-line {
+  font-size: 13px;
+  font-weight: 400;
+}
+.trip-other .oth-line b {
+  margin-right: 0;
+  font-size: 13px;
+}
 .trip-other .oth-dur {
-  flex: none;
+  grid-column: 3;
+  grid-row: 1;
   font-variant-numeric: tabular-nums;
+}
+.trip-other .oth-arrow {
+  margin: 0 5px;
+  color: var(--ink-soft);
+  font-weight: 400;
+}
+/* 아랫줄: 시각 밑의 ⚠️ */
+.trip-other .oth-warn {
+  grid-column: 1;
+  grid-row: 2;
+  font-size: 12px;
 }
 .trip-other.unknown {
   opacity: 0.55;
@@ -598,7 +639,9 @@ body {
   white-space: nowrap;
 }
 
-/* 탄 뒤: 경유 정류소 목록. 왼쪽 세로선에 점을 찍고, 내릴 정류소는 진하게 */
+/* 탄 뒤: 가야 할 정류소를 한 줄로, 옆으로 넘겨 본다 (2026-12-05 사용자: "숭실대중문앞 | 빈 칸 | 숭실대입구역", 빈 칸이 사이).
+   가로선 위에 정류소마다 점, 그 아래 이름과 남은 시간. 맨 앞은 방금 지난 정류소(흐리게), 그다음 빈 칸에 지금 자리 표시.
+   줄은 이 구간에서 내릴 곳(갈아타기·내리기)에서 끝난다 */
 .trip-ride {
   margin-top: 6px;
 }
@@ -614,39 +657,57 @@ body {
 }
 
 .trip-ride-stops {
-  position: relative;
-  max-height: 240px;
+  display: flex;
   margin: 0;
-  padding: 0 0 0 18px;
-  overflow-y: auto;
+  padding: 0 0 6px;
+  overflow-x: auto;
   list-style: none;
-}
-
-.trip-ride-stops::before {
-  content: "";
-  position: absolute;
-  left: 5px;
-  top: 8px;
-  bottom: 8px;
-  width: 2px;
-  background: #cbd5e1;
+  scroll-snap-type: x proximity;
 }
 
 .trip-ride-stops li {
   position: relative;
+  flex: none;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 6px;
-  padding: 5px 0;
-  font-size: 14px;
+  gap: 2px;
+  min-width: 56px;            /* 칸 너비는 이름에 맞춘다: 이름은 언제나 한 줄 (2026-12-05 사용자: 두 줄은 안 예쁘다) */
+  padding: 22px 8px 0;
+  font-size: 13px;
+  text-align: center;
+  scroll-snap-align: start;
 }
 
+/* 가로선 (처음과 끝은 점에서 끊는다) */
 .trip-ride-stops li::before {
   content: "";
   position: absolute;
-  left: -17px;
-  width: 10px;
-  height: 10px;
+  top: 9px;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: #cbd5e1;
+}
+
+.trip-ride-stops li:first-child::before {
+  left: 50%;
+}
+
+.trip-ride-stops li:last-child::before {
+  right: 50%;
+}
+
+/* 정류소 점 */
+.trip-ride-stops li::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  width: 12px;
+  height: 12px;
+  margin-left: -6px;
+  box-sizing: border-box;
   border: 2px solid #fff;
   border-radius: 50%;
   background: #94a3b8;
@@ -654,24 +715,59 @@ body {
 }
 
 .trip-ride-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.25;
   white-space: nowrap;
 }
 
 .trip-ride-time {
-  flex: none;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: var(--ink-soft);
 }
 
+/* 방금 지난 정류소. 이름이 길면 줄인다: 길게 다 보여 주면 가장 중요한 다음 정류소가 오른쪽 끝에서 잘렸다
+   (2026-12-05 실제 서비스 시험: "사당롯데캐슬골든포레.사당해그린" 때문에 "신남성초등…"이 잘렸다) */
+.trip-ride-stops li.prev {
+  max-width: 88px;
+  color: var(--ink-soft);
+}
+
+.trip-ride-stops li.prev .trip-ride-name {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.trip-ride-stops li.prev::after {
+  background: #cbd5e1;
+}
+
+/* 지금: 이름 없는 빈 칸. 선 위에 지금 자리 표시(속이 빈 큰 점)만 */
+.trip-ride-stops li.gap {
+  min-width: 44px;
+  padding: 22px 0 0;
+}
+
+.trip-ride-stops li.gap::before {
+  background: var(--brand);
+}
+
+.trip-ride-stops li.gap::after {
+  top: 1px;
+  width: 18px;
+  height: 18px;
+  margin-left: -9px;
+  border: 4px solid var(--brand);
+  background: #fff;
+  box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.18);
+}
+
+/* 내릴(갈아탈) 정류소 */
 .trip-ride-stops li.off {
   font-weight: 800;
 }
 
-.trip-ride-stops li.off::before {
+.trip-ride-stops li.off::after {
   background: var(--brand);
   box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.25);
 }
@@ -690,23 +786,75 @@ body {
   font-weight: 700;
 }
 
-/* 가는 길목의 횡단보도·신호등, 건물 아이콘 (MapView.jsx의 MARK_ICONS). 누르면 계산에 쓴 값이 팝업으로 나온다 */
-.mark-icon {
-  display: grid;
-  place-items: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 50%;
-  background: #fff;
-  border: 2px solid #94a3b8;
-  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.25);
+/* 가는 길목의 횡단보도·신호등, 건물 아이콘과 타는 곳·내리는 곳 (MapView.jsx의 SIGNAL_ICONS·MARK_ICONS·stopIcon).
+   모양은 SVG가 그린다 (보행 신호등·줄무늬 표지판·집·둥근 네모·마름모). 여기서는 그림자만 둔다 */
+.mark-icon,
+.stop-mark {
+  background: none;
+  border: 0;
   cursor: pointer;
 }
-.mark-icon.signal {
-  border-color: #1f2937;
+.mark-icon svg,
+.stop-mark svg {
+  display: block;
+  filter: drop-shadow(0 1.5px 2px rgba(15, 23, 42, 0.35));
 }
-.mark-icon.building {
-  border-color: #2563eb;
+
+/* 횡단보도 줄무늬 옆 남은 초 (MapView.jsx의 crossIcon). 상자 없이 흰 테두리 글자 */
+.mark-icon.cross {
+  position: relative;
+}
+/* 남은 초: 보행 신호등 잔여시간 표시기 모양 (MapView.jsx의 secIcon, 2026-12-05 안 D) */
+.cross-sec {
+  position: absolute;
+  left: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px 2px 4px;
+  border: 2px solid #fff;
+  border-radius: 6px;
+  background: #1f2937;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+}
+.cross-sec .lamp {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  box-sizing: border-box;
+}
+.cross-sec .n {
+  font-weight: 700;
+}
+.cross-sec.red .lamp {
+  background: #ef4444;
+}
+.cross-sec.red .n {
+  color: #fca5a5;
+}
+.cross-sec.green .lamp {
+  background: #22c55e;
+}
+.cross-sec.green .n {
+  color: #86efac;
+}
+.cross-sec.calc .lamp {
+  background: transparent;
+  border: 2px solid currentColor;
+}
+.cross-sec.red.calc .lamp {
+  color: #ef4444;
+}
+.cross-sec.green.calc .lamp {
+  color: #22c55e;
 }
 
 /* 팝업 맨 위의 지금 신호 (MapView.jsx의 liveText) */
@@ -719,6 +867,84 @@ body {
 .mark-live.wait {
   color: #64748b;
   font-weight: 500;
+}
+/* 지금 불 칩: 실시간(API)은 꽉 찬 색, 계산한 값(.calc)은 옅은 바탕 + 점선 테두리 */
+.sig-chip {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  color: #fff;
+}
+.sig-chip.red {
+  background: #ef4444;
+  border-color: #ef4444;
+}
+.sig-chip.green {
+  background: #16a34a;
+  border-color: #16a34a;
+}
+.sig-chip.calc {
+  border-style: dashed;
+}
+.sig-chip.red.calc {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+.sig-chip.green.calc {
+  background: #dcfce7;
+  color: #15803d;
+}
+/* 계산한 신호의 출처 한 줄 (MapView.jsx의 slotText): 시간표 칸·확인. 걸은 기록 추정은 기울임 */
+/* 팝업의 작은 태그 "19:55–22:00 계산"·"실시간" (MapView.jsx의 slotText) */
+.sig-slot {
+  display: inline-block;
+  margin: 0;
+  padding: 2px 7px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  color: #64748b;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.sig-slot.ok {
+  border-color: #86efac;
+  color: #15803d;
+}
+.sig-slot.guess {
+  border-color: #fcd34d;
+  color: #92400e;
+}
+
+/* 팝업의 신호 시계 (MapView.jsx의 clockText): 고리 + 나를 주어로 한 큰 한 줄 + 작은 한 줄 + 출처 태그 */
+.sig-clock {
+  width: 220px;
+  margin: -4px -6px 0;
+}
+.sig-clock .sc-ring {
+  display: block;
+}
+.sig-clock .sc-big {
+  margin: 0 6px;
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1.3;
+}
+.sig-clock .sc-big.go {
+  color: #16a34a;
+}
+.sig-clock .sc-big.stop {
+  color: #dc2626;
+}
+.sig-clock .sc-sub {
+  margin: 3px 6px 8px;
+  color: #4b5563;
+  font-size: 13px;
+}
+.sig-clock .mark-live {
+  margin: 0 6px;
 }
 
 /* 저절로 경로·탈 버스가 바뀌었을 때 잠깐 뜨는 한 줄 (TripCard.jsx의 flash) */
@@ -890,4 +1116,20 @@ body {
 .trip-go-arrow:disabled {
   opacity: 0.5;
   cursor: default;
+}
+
+/* 추천 줄: 다른 경로 줄처럼 도착 시각은 왼쪽, 걸리는 시간은 오른쪽 끝 (2026-12-04) */
+.trip-pick .oth-time {
+  flex: none;
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.trip-pick .oth-dur {
+  flex: none;
+  margin-left: auto;
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
 }

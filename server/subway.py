@@ -481,10 +481,11 @@ class TrainPosition(NamedTuple):
     next_name: str = ""  # 다음 역 이름. 모르면 ""
     toward: str = ""     # "남성 방면". 모르면 "장암행"(종착역)으로 대신한다
     ahead: tuple = ()    # 앞으로 있을 자리 ((지금부터 초, 위도, 경도), ...). 화면이 다음 응답까지 이 길을 따라 옮긴다
+    band: tuple = ()     # 예측 구간 ((지금부터 초, ((위도, 경도), ...)), ...) — 열차가 있을 만한 노선 위 범위 (BAND_SEC마다)
 
 
 # 상태마다 앞 역 → 이 역 → 다음 역 사이의 어디에 놓을지. ("앞→이", 비율) 또는 ("이→다음", 비율)
-# 응답이 만들어진 그 순간(지난 초 0)의 자리다. 그 뒤로는 _track이 역 사이 시간으로 앞으로 옮긴다.
+# 응답이 만들어진 그 순간(지난 초 0)의 자리다. 그 뒤로는 _plan이 역 사이 시간으로 앞으로 옮긴다.
 STATUS_PLACE = {"0": ("prev", 0.8), "1": ("here", 0.0), "2": ("next", 0.15), "3": ("prev", 0.25)}
 # 역에 서 있는 초(DWELL_SEC)는 subway_data의 값(30초, 시간표의 도착·출발 차이)을 그대로 쓴다. 역 사이 시간(segment_sec)에
 # 더한 값과 여기서 빼는 값이 같아야 달리는 시간이 맞는다 (전에는 25초를 빼서 5초씩 어긋났다, 2026-12-04)
@@ -496,21 +497,95 @@ def _run_sec(seg_sec: float) -> float:
     return max(MIN_RUN_SEC, seg_sec - DWELL_SEC)
 
 
-def _track(status: str, elapsed: float, prev, here, nxt, run_in: float, run_out: float):
-    """응답이 만들어진 뒤 elapsed초 지난 지금, 열차가 있을 자리 ((출발 역, 도착 역, 비율) — 비율 0~1).
+# 서울시 열차 위치는 받을 때 이미 1~2분 묵은 경우가 많다(2026-12-05 화면: 123초 전). 그래서 다음 역에서 멈추지 않고
+# 종착역 쪽으로 몇 역 더 따라가며 앞당긴다. 역마다 DWELL_SEC 서고, 역 사이는 달리는 시간(_run_sec)만큼 걸린다고 본다.
+FOLLOW_STATIONS = 8    # 지금 역 너머로 따라갈 역 수 (MAX_POSITION_AGE_SEC 600초를 넉넉히 덮는다)
 
-    상태가 찍힌 순간의 자리(STATUS_PLACE)에서 시작해 달리는 시간(run_in: 앞 역 → 이 역, run_out: 이 역 → 다음 역)만큼
-    걸려 다음 역에 닿는다고 본다. 다음 역에 닿으면 거기 멈춘다(그 뒤는 다음 응답이 알려 준다).
-    도착(1)은 DWELL_SEC 동안 서 있다가 다음 역으로 떠난다. 앞·다음 역을 모르면 지금 역에 둔다.
-    """
+# 예측 구간(띠): 열차가 있을 만한 노선 위 범위. 버스(predict.band_m)처럼 좌표가 오래될수록 길다.
+# 열차가 어림보다 늦는 쪽(정차가 길다·앞차를 기다린다)이 이른 쪽보다 흔하다고 보고 뒤를 더 길게 잡는다.
+# 기록으로 잰 값이 아니라 어림이다 — 열차 위치 기록을 모으면 버스처럼 5%~95%로 다시 정한다.
+BAND_SEC = (0, 10, 20, 30)       # 띠를 이 초마다 다시 정해 준다 (지도는 30초마다 다시 받는다)
+BAND_BASE_SEC = 10.0             # 막 찍힌 좌표에도 주는 폭(초)
+BAND_BACK_RATE, BAND_FRONT_RATE = 0.3, 0.15   # 좌표 나이 1초마다 늘어나는 뒤·앞 폭(초)
+BAND_BACK_MAX, BAND_FRONT_MAX = 120.0, 60.0
+
+
+def _dist_m(a, b) -> float:
+    dy = (b[0] - a[0]) * 111_320.0
+    dx = (b[1] - a[1]) * 111_320.0 * math.cos(math.radians((a[0] + b[0]) / 2))
+    return math.hypot(dx, dy)
+
+
+class _Plan(NamedTuple):
+    """열차가 지나갈 역들(pts, 위도·경도)과 그 위를 잰 미터(cum), 응답이 만들어진 뒤의 움직임(legs).
+    legs: ((t0, t1, m0, m1), ...) — t0~t1초 동안 m0 → m1 (같으면 역에 서 있다)."""
+    pts: tuple
+    cum: tuple
+    legs: tuple
+
+    def measure(self, t: float) -> float:
+        if t <= self.legs[0][0]:
+            return self.legs[0][2]
+        for t0, t1, m0, m1 in self.legs:
+            if t <= t1:
+                return m0 if t1 <= t0 else m0 + (m1 - m0) * (t - t0) / (t1 - t0)
+        return self.legs[-1][3]
+
+    def point(self, m: float) -> tuple[float, float]:
+        for i in range(1, len(self.pts)):
+            if m <= self.cum[i] or i == len(self.pts) - 1:
+                seg = self.cum[i] - self.cum[i - 1]
+                f = 0.0 if seg <= 0 else min(1.0, max(0.0, (m - self.cum[i - 1]) / seg))
+                return _between(self.pts[i - 1], self.pts[i], f)
+        return self.pts[0]
+
+    def bearing(self, m: float) -> float | None:
+        a, b = self.point(m - 5), self.point(m + 5)
+        if _dist_m(a, b) < 1:
+            return None
+        return _bearing(a[0], a[1], b[0], b[1])
+
+    def path(self, m0: float, m1: float) -> list[tuple[float, float]]:
+        """m0 ~ m1 구간의 점들 (사이의 역 자리 포함)."""
+        inner = [p for p, c in zip(self.pts, self.cum) if m0 < c < m1]
+        return [self.point(m0), *inner, self.point(m1)]
+
+
+def _plan(status: str, prev, chain: list, run_in: float, runs: list) -> _Plan:
+    """상태가 찍힌 순간의 자리(STATUS_PLACE)에서 시작해 chain(지금 역, 다음 역, 그다음 …)을 따라가는 움직임.
+
+    run_in: 앞 역 → 지금 역 달리는 초, runs[i]: chain[i] → chain[i+1] 달리는 초. 역마다 DWELL_SEC 선다.
+    도착(1)은 지금 역에 DWELL_SEC 서 있다가 떠난다. 앞 역·다음 역을 모르면 아는 데까지만 가고 거기 선다."""
     where, start = STATUS_PLACE.get(status, ("here", 0.0))
-    if where == "prev" and prev:
-        return prev, here, min(1.0, start + elapsed / run_in)  # 이 역에 닿으면 서 있는 시간을 모르니 여기서 기다린다
-    if where == "next" and nxt:
-        return here, nxt, min(1.0, start + elapsed / run_out)
-    if where == "here" and nxt and elapsed > DWELL_SEC:
-        return here, nxt, min(1.0, (elapsed - DWELL_SEC) / run_out)
-    return here, here, 0.0
+    use_prev = where == "prev" and prev is not None
+    pts = ([prev] if use_prev else []) + list(chain)
+    cum = [0.0]
+    for a, b in zip(pts, pts[1:]):
+        cum.append(cum[-1] + _dist_m(a, b))
+    legs, t, k = [], 0.0, 0
+    if use_prev:
+        legs.append((0.0, (1 - start) * run_in, start * cum[1], cum[1]))
+        t, k = legs[-1][1], 1
+    elif where == "next" and len(chain) > 1:
+        legs.append((0.0, (1 - start) * runs[0], start * cum[1], cum[1]))
+        t, k = legs[-1][1], 1
+    off = 1 if use_prev else 0   # pts의 k번 역 = chain의 k − off번 역
+    while True:
+        legs.append((t, t + DWELL_SEC, cum[k], cum[k]))
+        t += DWELL_SEC
+        if k + 1 >= len(pts):
+            break
+        run = runs[k - off]
+        legs.append((t, t + run, cum[k], cum[k + 1]))
+        t, k = t + run, k + 1
+    return _Plan(tuple(pts), tuple(cum), tuple(legs))
+
+
+def band_sec(elapsed: float) -> tuple[float, float]:
+    """(뒤 초, 앞 초). 응답이 만들어진 뒤 elapsed초 지났을 때 열차가 어림보다 늦거나 이를 수 있는 폭."""
+    e = max(0.0, elapsed)
+    return (min(BAND_BACK_MAX, BAND_BASE_SEC + BAND_BACK_RATE * e),
+            min(BAND_FRONT_MAX, BAND_BASE_SEC + BAND_FRONT_RATE * e))
 
 
 def _graph_name(graph: dict, raw: str) -> str | None:
@@ -702,6 +777,7 @@ def parse_positions(data, stations: dict[str, tuple[float, float]], now: float |
             continue
         updn, status = str(r.get("updnLine", "")), str(r.get("trainSttus", ""))
         next_name, prev_name = next_and_prev(network, sub, str(r.get("statnNm") or ""), dest, updn)
+        by_id = not next_name
         if next_name:
             nxt = place(sub, next_name, id_of(sub, next_name))
             prev = place(sub, prev_name, id_of(sub, prev_name))
@@ -720,26 +796,50 @@ def parse_positions(data, stations: dict[str, tuple[float, float]], now: float |
         def seg(a, b):
             return segment_sec(network, line or "", a, b) if network and a and b else DEFAULT_SEGMENT_SEC
 
-        run_in, run_out = _run_sec(seg(prev_name, here_name)), _run_sec(seg(here_name, next_name))
+        # 지금 역 → 다음 역 → 그다음 … 종착역 쪽으로 FOLLOW_STATIONS개까지 (모르는 역에서 멈춘다)
+        names, chain = [here_name or normalize(r.get("statnNm"))], [here]
+        # by_id: 노선 연결로 다음 역을 못 정해 역 번호 순서(neighbor_id)로 정했다 → 그 뒤도 번호 순서로
+        name, pos = next_name, nxt
+        cid = neighbor_id(sid, updn, ahead=True) if by_id else None
+        term = _graph_name(graph, dest) if graph else normalize(dest)
+        visited = {here_name or sid}
+        while pos and len(chain) <= FOLLOW_STATIONS and (name or cid) not in visited:
+            visited.add(name or cid)
+            names.append(name)
+            chain.append(pos)
+            if name and name == term:
+                break
+            if by_id:
+                cid = neighbor_id(cid, updn, ahead=True) if cid else None
+                name = network.name_of.get(cid or "", "") if network else ""
+                pos = place(sub, name, cid) if cid else None
+            else:
+                name = next_and_prev(network, sub, name, dest, updn)[0]
+                pos = place(sub, name, id_of(sub, name)) if name else None
+        run_in = _run_sec(seg(prev_name, here_name))
+        runs = [_run_sec(seg(x, y)) for x, y in zip(names, names[1:])]
+        plan = _plan(status, prev, chain, run_in, runs)
         age = max(0.0, now - made)
-
-        def at(sec):
-            return _track(status, age + sec, prev, here, nxt, run_in, run_out)
-
-        a, b, f = at(0)
-        lat, lng = _between(a, b, f)
-        if a != b:
-            bearing = _bearing(a[0], a[1], b[0], b[1])
-        else:
-            bearing = (_bearing(here[0], here[1], nxt[0], nxt[1]) if nxt
-                       else _bearing(prev[0], prev[1], here[0], here[1]) if prev else None)
-        ahead = tuple((s, *_between(*at(s))) for s in AHEAD_SEC)
+        m_now = plan.measure(age)
+        lat, lng = plan.point(m_now)
+        bearing = plan.bearing(m_now)
+        if bearing is None and len(plan.pts) > 1:   # 끝 역에 서 있으면 들어온 방향
+            bearing = _bearing(*plan.pts[-2], *plan.pts[-1])
+        if bearing is None and prev:   # 다음 역을 모르면 앞 역에서 온 방향
+            bearing = _bearing(prev[0], prev[1], here[0], here[1])
+        ahead = tuple((s, *plan.point(plan.measure(age + s))) for s in AHEAD_SEC)
+        band = []
+        for s in BAND_SEC:
+            back, front = band_sec(age + s)
+            lo, hi = plan.measure(age + s - back), plan.measure(age + s + front)
+            if hi - lo >= 1:
+                band.append((s, tuple(plan.path(lo, hi))))
         out.append(TrainPosition(
             train_no=str(r.get("trainNo") or ""), subway_id=str(r.get("subwayId") or ""), station_id=sid,
             station_name=str(r.get("statnNm") or ""), updn=updn, status=status, dest=dest,
             express=str(r.get("directAt")) == "1", is_last=str(r.get("lstcarAt")) == "1",
             age_sec=age, lat=lat, lng=lng, bearing=bearing,
             next_name=next_name or "", toward=f"{next_name} 방면" if next_name else (f"{dest}행" if dest else ""),
-            ahead=ahead,
+            ahead=ahead, band=tuple(band),
         ))
     return out

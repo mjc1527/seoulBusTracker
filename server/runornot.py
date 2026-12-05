@@ -72,6 +72,8 @@ def speed(name: str) -> float:
         return mine[name]
     return SPEEDS_MPS[name]
 MARGIN_SEC = 30.0         # 버스가 예측보다 일찍 올 때를 대비해 두는 여유(초)
+AT_STOP_M = 20.0          # 정류소에서 이만큼 안이면 이미 정류소에 있다 (뛸 일이 없다. decide()의 at_stop)
+AT_STOP_HEADLINE = "정류장에서 기다리세요"
 LAST_SECTION_EXTRA_SEC = 30.0  # 버스가 내 정류소의 바로 앞 구간에 있을 때 더 두는 여유(초). decide()를 볼 것
 MAX_WALK_M = 3000.0      # 정류소가 이보다 멀면(남북 + 동서 거리, m) 계산하지 않고 "너무 멀어요"라고 답한다
 UNKNOWN_SIGNAL_WAIT_SEC = 30.0  # 신호를 알 수 없는 횡단보도 한 곳마다 기다린다고 보는 시간(초). 0초로 두면 답이 실제보다 빠르게 나온다
@@ -409,7 +411,8 @@ def times_by_speed(
 
 
 def decide(
-    bus_eta_sec: float, my_sec: dict[str, float], margin_sec: float | None = None, in_last_section: bool = False
+    bus_eta_sec: float, my_sec: dict[str, float], margin_sec: float | None = None, in_last_section: bool = False,
+    at_stop: bool = False,
 ) -> str:
     """느린 속도부터 맞춰 봐서, 버스보다 먼저 닿는 첫 속도를 답으로 한다.
 
@@ -445,6 +448,10 @@ def decide(
         margin_sec = MARGIN_SEC
     if not _is_number(bus_eta_sec):
         raise ValueError(f"버스가 오는 시간을 모른다: {bus_eta_sec}")
+    # 이미 정류소에 있다(AT_STOP_M 안): 버스가 와서 선다. 여유·걷는 시간과 견주면 곧 오는 버스에 "뛰세요"가 나왔다
+    # (2026-12-04 상도역 정류장 바로 옆에서 "뛰세요 · 버스 1분 뒤")
+    if at_stop:
+        return "walk"
     extra = LAST_SECTION_EXTRA_SEC if in_last_section else 0.0
     for speed in ORDER:
         if my_sec[speed] <= bus_eta_sec - margin_sec - extra:
@@ -462,9 +469,9 @@ def _when(seconds) -> str | None:
     return "곧 도착" if minutes < 1 else f"{minutes}분 뒤"
 
 
-def headline(answer: str) -> str:
-    """답을 화면에 크게 쓰는 한마디. "뛰세요"."""
-    return ANSWERS[answer]
+def headline(answer: str, at_stop: bool = False) -> str:
+    """답을 화면에 크게 쓰는 한마디. "뛰세요". 정류소에 있으면(at_stop) "정류장에서 기다리세요"."""
+    return AT_STOP_HEADLINE if at_stop and answer == "walk" else ANSWERS[answer]
 
 
 def detail_parts(answer: str, next_bus_sec: float | None = None, bus_eta_sec: float | None = None) -> list[str]:
@@ -511,12 +518,12 @@ def arrives(seconds, subject: str = "버스는") -> str | None:
     return f"{subject} {when} 도착합니다."
 
 
-def message(answer: str, next_bus_sec: float | None = None, bus_eta_sec: float | None = None) -> str:
+def message(answer: str, next_bus_sec: float | None = None, bus_eta_sec: float | None = None, at_stop: bool = False) -> str:
     """소리와 알림으로 알릴 말. 화면에 쓰는 것과 같은 내용을 문장으로 말한다.
         "뛰세요. 버스는 3분 뒤 도착합니다. 다음 버스는 9분 뒤 도착합니다."
     어떤 말을 넣는지는 detail_parts()와 같다 (이번 버스, 덧붙이는 말, 다음 버스).
     """
-    parts = [headline(answer) + "."]
+    parts = [headline(answer, at_stop) + "."]
     if answer in ("walk", "run", "sprint", "tight", "unlikely"):
         said = arrives(bus_eta_sec, "버스는")
         if said:

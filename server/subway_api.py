@@ -7,9 +7,10 @@
 
     GET  /api/trains?line=7
     받는 것     {"trains": [{"trainNo", "lat", "lng", "bearing", "toward", "dest", "status", "express", "last", "ageSec",
-                             "line", "station", "ahead"}]}   지도에 놓을 열차들 (응답은 30초 동안 기억한다)
-                lat·lng는 응답이 찍힌 뒤 지난 시간만큼 역 사이 시간으로 앞으로 옮긴 "지금" 자리,
-                ahead는 [[지금부터 초, 위도, 경도], ...] — 다음에 다시 받을 때까지 화면이 이 길을 따라 옮긴다
+                             "line", "station", "ahead", "band"}]}   지도에 놓을 열차들 (응답은 30초 동안 기억한다)
+                lat·lng는 응답이 찍힌 뒤 지난 시간만큼 역 사이 시간으로 앞으로 옮긴 "지금" 자리(다음 역에서 멈추지 않고
+                종착역 쪽으로 몇 역 더 따라간다), ahead는 [[지금부터 초, 위도, 경도], ...] — 다음에 다시 받을 때까지 화면이
+                이 길을 따라 옮긴다, band는 [[지금부터 초, [[위도, 경도], ...]], ...] — 열차가 있을 만한 노선 위 범위(버스의 띠와 같다)
 
     GET  /api/subway-ride?line=7&trainNo=7352&board=숭실대입구&alight=고속터미널
     받는 것     {"stops": [{"name", "etaSec", "estimated"}], "trainAt": "남성"}   탄 열차가 내릴 역까지 지나는 역과
@@ -226,9 +227,11 @@ def far_answer(name: str, station_id: str, away_m: float) -> dict:
 
 
 async def answer_for(client: httpx.AsyncClient, leg, start: tuple[float, float], now: float, exit_sec: float = 0.0,
-                     trains: list | None = None, from_line: str | None = None, from_station: str | None = None) -> dict:
+                     trains: list | None = None, from_line: str | None = None, from_station: str | None = None,
+                     inside_sec: float = 0.0) -> dict:
     """지하철 구간(trip.Leg) 하나에 대한 달릴지 말지 답. 걷는 길(TMAP)을 받고, 재 둔 신호와 횡단보도 자료로 땅 위 시간을,
-    역 깊이로 역 안 시간을 구해 그 방향의 열차와 견준다. trains를 주면 도착 정보를 다시 받지 않는다."""
+    역 깊이로 역 안 시간을 구해 그 방향의 열차와 견준다. trains를 주면 도착 정보를 다시 받지 않는다.
+    inside_sec: 역에 닿은 뒤 지난 초. 승강장까지 남은 시간에서 뺀다 (땅속이라 위치로는 얼마나 들어갔는지 모른다)."""
     import trip
 
     if from_line and from_station and sd.normalize(from_station) == sd.normalize(leg.board_name):
@@ -255,10 +258,36 @@ async def answer_for(client: httpx.AsyncClient, leg, start: tuple[float, float],
     g["exit"] = {"ref": gate.ref, "lat": gate.lat, "lng": gate.lng} if gate else None
     access = access_ranges(leg.line, leg.board_name)
     my = subway.platform_times(ground_sec, access)
+    if inside_sec > 0:
+        my = {m: max(0.0, s - inside_sec) for m, s in my.items()}
     answer = subway.build_answer(my, toward_trains, g, {"id": leg.board_id, "name": leg.board_name}, access)
     if answer.get("answer") == "unknown" and quota_out():
         answer["detail"] = [QUOTA_NOTE]   # "잠시 뒤에 다시 눌러 주세요"는 틀린 말이다. 자정까지 못 받는다
     return answer
+
+
+EXITS_TRIED = 6   # 우리 도로망으로 길을 견줘 볼 출구 수 (place에 가까운 것부터)
+
+
+async def best_exit_walk(place: tuple[float, float], station: tuple[float, float], exits: list, at_end: bool = True):
+    """출구마다 우리 도로망(osmwalk, TMAP 아님)으로 걷는 길을 구해, 땅 위 거리 + 역 안(출구 ↔ 역 가운데 직선)이 가장 짧은
+    출구와 그 길. 하나도 못 구하면 None (그때는 예전처럼 역 가운데로 받은 길을 출구에서 끊는다).
+    2026-12-05 숭실대입구: 역 가운데가 상도로 건너편이라, 가운데로 받은 길이 학교를 두고 사당로로 내려가 1·2번 출구로 갔다
+    (637 m, 건넘 셋). 학교를 가로질러 3번 출구로 가면 515 m에 건넘이 없다."""
+    from geometry import distance_m
+    near = sorted(exits, key=lambda e: distance_m(place[0], place[1], e.lat, e.lng))[:EXITS_TRIED]
+    walks = []   # 차례로 (도로망을 처음 읽을 때 여러 스레드가 한꺼번에 읽지 않게)
+    for e in near:
+        walks.append(await (ron.osm_walk(place, (e.lat, e.lng)) if at_end else ron.osm_walk((e.lat, e.lng), place)))
+    best = None
+    for e, w in zip(near, walks):
+        r = parse_tmap_route(w) if w else None
+        if r is None:
+            continue
+        score = r.flat_m + underground_m(station, e)
+        if best is None or score < best[0]:
+            best = (score, w, e)
+    return (best[1], best[2]) if best else None
 
 
 async def station_walk(client: httpx.AsyncClient, place: tuple[float, float], station: tuple[float, float],
@@ -271,6 +300,10 @@ async def station_walk(client: httpx.AsyncClient, place: tuple[float, float], st
     """
     d = data()
     exits = sd.exits_near(d.exits if d else None, station)
+    if exits and ron.WALK_FIRST == "osm":
+        best = await best_exit_walk(place, station, exits, at_end)
+        if best is not None:
+            return best
     walk = await (ron.fetch_walk(client, place, station) if at_end else ron.fetch_walk(client, station, place))
     if walk is None or not exits:
         return walk, None
@@ -415,7 +448,8 @@ async def trains(line: str = Query(min_length=1, max_length=10)) -> dict:
                         "bearing": None if p.bearing is None else round(p.bearing), "toward": p.toward, "dest": p.dest,
                         "status": p.status, "express": p.express, "last": p.is_last, "ageSec": round(p.age_sec),
                         "line": line, "station": p.station_name,
-                        "ahead": [[s, round(a, 6), round(b, 6)] for s, a, b in p.ahead]} for p in got]}
+                        "ahead": [[s, round(a, 6), round(b, 6)] for s, a, b in p.ahead],
+                        "band": [[s, [[round(a, 6), round(b, 6)] for a, b in pts]] for s, pts in p.band]} for p in got]}
 
 
 def ride_progress(net, line: str, path: list[str] | None, train_at: str | None, status: str | None,
@@ -456,6 +490,8 @@ async def subway_ride(line: str = Query(min_length=1, max_length=10), trainNo: s
     async with httpx.AsyncClient(timeout=ron.TIMEOUT_SEC, follow_redirects=False) as client:
         positions = await fetch_positions(client, line)
     me = next((p for p in positions if p.train_no == trainNo), None)
-    return {"stops": ride_progress(d.net, line, path, me.station_name if me else None, me.status if me else None,
-                                   sinceBoard),
-            "trainAt": me.station_name if me else None}
+    # 열차가 아직 탄 역에 오지 않았으면(경로 밖) 그 자리는 알리지 않는다. 화면이 띠의 앞 역으로 그려
+    # 숭실대입구에서 탔는데 "신대방삼거리"가 나왔다 (2026-12-05 실제 서비스 시험: 탈 열차가 다음 열차로 밀린 뒤 탄 것으로 봄)
+    at = me.station_name if me and path and sd.normalize(me.station_name) in path else None
+    return {"stops": ride_progress(d.net, line, path, at, me.status if at else None, sinceBoard),
+            "trainAt": at}

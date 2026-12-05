@@ -143,6 +143,19 @@ def test_a_live_row_that_matches_lets_the_clock_answer_without_calling(tmp_path,
     signal_clock.reset()
 
 
+def test_explain_tells_the_timetable_slot_and_when_it_was_checked(tmp_path, monkeypatch):
+    """화면의 "11:00–13:00 시간표" 줄: 시간표 칸과, 실시간으로 맞았던 때 (2026-12-05)."""
+    _history_file(tmp_path, monkeypatch)
+    noon = at_position(0)
+    assert signal_clock.explain(GATE.itst_id, "sw", noon) == {"slot": {"from": "11:00", "to": "13:00"}, "check": None}
+    signal_clock.learn(GATE.itst_id, _live(noon))
+    got = signal_clock.explain(GATE.itst_id, "sw", noon + 60)
+    assert got["slot"] == {"from": "11:00", "to": "13:00"} and got["check"] == {"how": "time", "at": round(noon)}
+    assert signal_clock.explain(GATE.itst_id, "sw", noon + 3 * 3600) == {"slot": None, "check": None}   # 15시: 토막 없음
+    assert signal_clock.explain(None, "sw", noon) == {"slot": None, "check": None}
+    signal_clock.reset()
+
+
 def test_a_live_row_that_disagrees_keeps_calling_and_drops_that_timetable(tmp_path, monkeypatch):
     _history_file(tmp_path, monkeypatch)
     noon = at_position(0)

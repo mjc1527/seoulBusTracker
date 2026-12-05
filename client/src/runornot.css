@@ -131,9 +131,24 @@
   word-break: keep-all;
 }
 
+/* 갈 곳은 큰 한마디 옆 남은 자리를 다 쓴다. 띄어쓰기에서 먼저 접고, 띄어쓰기 없는 긴 이름("숭실대레지던스홀앞")은
+   글자 사이에서라도 접어 판 밖으로 나가지 않게 한다 (2026-12-04 사용자: "정류장 이름 배치가 왜 저래") */
 .ron-head:has(.ron-goto) > .ron-goto {
-  flex: 0 1 auto;
+  flex: 1 1 0;
   min-width: 84px;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+/* 긴 갈 곳: 그림 | 큰 한마디 아래에 한 줄로, 큰 한마디와 왼쪽을 맞춘다 */
+.ron-head:has(.ron-goto.wide) {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+}
+.ron-head:has(.ron-goto.wide) > .ron-goto {
+  grid-column: 2;
+  margin: 4px 0 0;
 }
 
 .ron-rest {
@@ -532,3 +547,52 @@
 .judge-score { display: inline-flex; align-items: center; gap: 2px; padding: 2px 8px; border-radius: 999px;
   background: #ecfdf5; color: #047857; font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .trip-flash.score { background: #047857; color: #fff; font-weight: 700; }
+/* 완충 박스: 방금 "못 탐"으로 빠진 차 (TripCard.jsx). 직접 판단하라는 알림이라 눈에 띄게 */
+.trip-box { margin: 8px 0 0; padding: 8px 12px; border-radius: 10px; background: #fff7ed; color: #9a3412; border: 1px solid #fdba74; font-size: 14px; line-height: 1.45; }
+.trip-box-tag { display: inline-block; margin: 0 2px; padding: 1px 9px; border-radius: 999px; background: #fed7aa; color: #9a3412; font-weight: 700; }
+
+/* 걸어서 가는 길: 걷는 길 줄을 누르면 횡단보도·신호 대기가 펼쳐진다. 오른쪽 꺾쇠가 그걸 알린다 (TripCard.jsx의 WalkGuide) */
+.trip-walk-row { position: relative; padding-right: 28px; cursor: pointer; outline: none; border-radius: 10px; }
+.trip-walk-row:focus-visible { box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.4); }
+.trip-walk-row::after {
+  content: "";
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  margin-top: -6px;
+  border-right: 2.5px solid var(--ron-sub);
+  border-bottom: 2.5px solid var(--ron-sub);
+  transform: rotate(45deg);
+  transition: transform 0.15s;
+}
+.trip-walk-row.open::after { margin-top: -2px; transform: rotate(-135deg); }
+
+/* 걸어서 가는 길: 횡단보도 수와 신호 대기 (TripCard.jsx의 WalkGuide, 2026-12-04) */
+.trip-walk-facts {
+  margin: 0 0 4px;
+  font-size: 14px;
+  color: var(--ron-sub);
+}
+
+/* 내릴 때 (TripCard.jsx의 AlightSoon): 다른 답처럼 색 판. 남색은 "탄 채로 기다리는 중"이라는 뜻 */
+.trip-alight {
+  margin-top: 6px;
+  padding: 16px 18px;
+  border-radius: 20px;
+  background: linear-gradient(135deg, #1e3a8a, #4338ca);
+  color: #fff;
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.15);
+}
+.trip-alight-head { margin: 0; font-size: 28px; font-weight: 800; letter-spacing: -1px; line-height: 1.2; }
+.trip-alight-sub { margin: 6px 0 0; font-size: 16px; font-weight: 600; letter-spacing: 0; opacity: 0.9; }
+.trip-alight-walk { margin: 10px 2px 0; font-size: 15px; font-weight: 600; }
+/* 내린 뒤 목적지까지 걷는 중: "걸으세요" 답과 같은 초록 */
+.trip-alight.trip-off { background: linear-gradient(135deg, #059669, #22c55e); }
+/* 목적지에 도착했다 (TripCard.jsx의 arrived) */
+.trip-arrived { position: relative; padding-right: 48px; background: linear-gradient(135deg, #059669, #22c55e); }
+.trip-arrived-close {
+  position: absolute; top: 12px; right: 12px; width: 32px; height: 32px; border: 0; border-radius: 50%;
+  background: rgba(255, 255, 255, 0.2); color: #fff; font-size: 18px; line-height: 32px; cursor: pointer;
+}

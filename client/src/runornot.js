@@ -56,7 +56,8 @@ export function canLocate() {
 }
 
 function toPosition(p) {
-  return { lat: p.coords.latitude, lng: p.coords.longitude, accuracy: p.coords.accuracy };
+  // at: 그 위치를 잰 시각(밀리초). 걸으며 건넌 순간을 잡을 때 쓴다 (crossingWatch.js)
+  return { lat: p.coords.latitude, lng: p.coords.longitude, accuracy: p.coords.accuracy, at: p.timestamp };
 }
 
 // 내 위치를 한 번 받는다. { lat, lng, accuracy(오차, m) }
@@ -226,10 +227,13 @@ export function speakAgainOnFirstTouch() {
 }
 
 // 답을 소리로 읽고, 허용돼 있으면 알림도 띄운다.
-// buzz: 진동 무늬 (voice.js의 BUZZ). 주면 말과 함께 떤다
+// buzz: 진동 무늬 (voice.js의 BUZZ). 주면 말과 함께 떤다.
+// 화면이 꺼졌거나(주머니 속) 다른 앱을 보는 중이면 안드로이드 크롬은 navigator.vibrate를 조용히 버린다.
+// 그때는 알림이 떨게 한다: 같은 tag로 바꿔 띄우는 알림은 원래 조용하므로 renotify로 매번 다시 울리게 한다 (2026-12-04 사용자: "진동이 없어")
 export function tell(message, buzz = null) {
   lastMessage = message;
-  if (buzz) vibrate(buzz);
+  const shown = typeof document === "undefined" || document.visibilityState === "visible";
+  if (buzz && shown) vibrate(buzz);
   try {
     if ("speechSynthesis" in window) {
       const speech = new SpeechSynthesisUtterance(message);
@@ -240,7 +244,12 @@ export function tell(message, buzz = null) {
     // 소리를 못 내도 계속한다.
   }
   if (!("Notification" in window) || Notification.permission !== "granted") return;
-  const options = { body: message, tag: GUIDE_NOTE_TAG }; // tag: 앞의 알림을 새것으로 바꾼다
+  // tag: 앞의 알림을 새것으로 바꾼다. 화면을 보고 있으면 이미 떨었으니 알림은 조용히, 아니면 진동 무늬로 다시 울린다
+  // icon이 없으면 안드로이드가 사이트 첫 글자("R")를 회색 동그라미로 그린다 (2026-12-04 사용자: "저거 R 뭐야"). 즐겨찾기 알림과 같은 그림을 쓴다
+  const look = { icon: "/brand/icon-192.png", badge: "/brand/badge-96.png" };
+  const options = shown
+    ? { body: message, tag: GUIDE_NOTE_TAG, silent: true, ...look }
+    : { body: message, tag: GUIDE_NOTE_TAG, renotify: true, ...look, ...(buzz ? { vibrate: buzz } : {}) };
   const plain = () => {
     try {
       new Notification("달릴지 말지", options);
@@ -269,3 +278,13 @@ export function vibrate(pattern) {
 
 // 안내 알림의 tag. 서비스 워커(public/sw.js)는 이 알림을 누르면 즐겨찾기를 시작하지 않고 앱만 앞으로 가져온다.
 export const GUIDE_NOTE_TAG = "run-or-not";
+
+// 안내 알림을 치운다. 버스를 탔거나 안내를 끝냈으면 "이제 전속력으로 달리세요"가 알림창에 남아 있으면 안 된다
+// (2026-12-04 사용자: "탔는데 왜 저 알람은 그대로 전속력이야")
+export function clearGuideNote() {
+  if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
+  navigator.serviceWorker.getRegistration()
+    .then((reg) => reg?.getNotifications({ tag: GUIDE_NOTE_TAG }))
+    .then((list) => (list ?? []).forEach((n) => n.close()))
+    .catch(() => {});
+}
