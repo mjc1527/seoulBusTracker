@@ -401,6 +401,17 @@ def test_place_kind(biz, kind):
     assert trip.place_kind(*biz) == kind
 
 
+def test_parse_pois_station_exit_is_a_subway_place():
+    # 2026-12-05 "숭입 2번출구가 건물이야?": 출구는 업종이 지하철역이 아니어서 기타(🏢)로 나왔다
+    poi = {"name": "숭실대입구역 2번출구", "frontLat": "37.4957", "frontLon": "126.9539",
+           "upperBizName": "교통편의", "middleBizName": "기타", "lowerBizName": "", "detailBizName": ""}
+    assert trip.parse_pois({"searchPoiInfo": {"pois": {"poi": [poi]}}})[0].kind == "subway"
+    poi["name"] = "숭실대입구역 1번 출입구"
+    assert trip.parse_pois({"searchPoiInfo": {"pois": {"poi": [poi]}}})[0].kind == "subway"
+    poi["name"] = "출구없는방"
+    assert trip.parse_pois({"searchPoiInfo": {"pois": {"poi": [poi]}}})[0].kind == "other"
+
+
 def test_parse_pois_keeps_the_kind():
     poi = {"name": "서울역[수도권1호선]", "frontLat": "37.555", "frontLon": "126.972",
            "upperBizName": "교통편의", "middleBizName": "교통시설", "lowerBizName": "지하철역", "detailBizName": "1호선"}

@@ -20,6 +20,7 @@
     getLocationInfo의 itemList   {"poiId", "poiNm", "gpsX"(경도), "gpsY"(위도), ...}
 """
 import math
+import re
 from statistics import median
 from typing import NamedTuple
 
@@ -82,6 +83,9 @@ PLACE_KINDS = (
     ("park", ("공원", "관광", "명소", "문화")),
     ("hotel", ("숙박", "호텔", "모텔")),
 )
+
+
+EXIT_NAME = re.compile(r"\d+\s*번\s*(출구|출입구)$")   # 역 출구 이름. 장소 종류는 지하철로 (아이콘 🚇)
 
 
 def place_kind(*biz_names) -> str:
@@ -159,6 +163,8 @@ def parse_pois(data) -> list[Place]:
         lng = _num(p.get("frontLon")) or _num(p.get("noorLon"))
         addr = " ".join(str(p.get(k) or "").strip() for k in ("upperAddrName", "middleAddrName", "lowerAddrName")).strip()
         kind = place_kind(*(p.get(k) for k in ("upperBizName", "middleBizName", "lowerBizName", "detailBizName")))
+        if EXIT_NAME.search(name):   # "숭실대입구역 2번출구": 업종이 지하철역이 아니라 "기타"(🏢)로 나와 건물처럼 보였다 (2026-12-05)
+            kind = "subway"
         if name and lat is not None and lng is not None and 33 <= lat <= 39 and 124 <= lng <= 132:
             out.append(Place(name, lat, lng, addr, kind))
     return out
