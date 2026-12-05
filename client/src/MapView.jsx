@@ -4,6 +4,8 @@ import "leaflet/dist/leaflet.css";
 import { placeIcon } from "./placeIcon.js";
 import { trimWalk } from "./walkTrim.js";
 import { fetchBuildingOutline, fetchSignal, fetchSubwayLine, lineColor } from "./trip.js";
+import { mySpeeds } from "./mypace.js";
+import { distanceM } from "./runornot.js";
 
 // 지도를 처음 보여 줄 위치와 확대 정도 (서울시청 부근)
 const SEOUL_CENTER = [37.5665, 126.978];
@@ -398,13 +400,135 @@ function slotText(state) {
   return `<span class="sig-slot${state.check ? " ok" : ""}">${span}계산${state.check ? " ✓" : ""}</span>`;
 }
 
+// ---------------------------------------------------------------- 팝업의 신호 시계 (2026-12-05 사용자, 안 E2)
+// "내가 닿을 때 몇 번 불인가"를 둥근 시계로: 고리 한 바퀴 = 앞으로 2~4분, 맨 위가 지금, 고리 위에 내 걸음(🚶·🏃·💨)이 닿는 자리.
+// 가운데 보행 신호등은 내가 닿을 때의 불. 글은 나를 주어로: 걸어가도 → 뛰면 → 전속력이면 건널 수 있는지, 아니면 기다릴 시간.
+// 앞으로의 불은 서버가 시간표로 계산해 준 ahead다. 모르면(시간표 없음, 너무 멂) 시계 없이 출처 태그만 둔다.
+const PACE_MPS = { walk: 1.2, run: 2.2, sprint: 3.5 }; // 기준 속도. 서버 runornot.SPEEDS_MPS·RunOrNot.jsx와 같다
+const PACE_ICON = { walk: "🚶", run: "🏃", sprint: "💨" }; // 답 카드(RunOrNot.jsx LOOK)와 같은 그림
+const CLOCK_DETOUR = 1.2; // 곧은 거리 → 걷는 거리 어림
+const CLOCK_MAX_M = 1500; // 이보다 멀면 닿을 때의 불을 말하지 않는다 (시간표가 그만큼 앞을 맞히기 어렵다)
+const CLOCK_R = 60;
+
+function paceSpeeds() {
+  const my = mySpeeds();
+  return {
+    walk: my.walk ?? PACE_MPS.walk,
+    run: my.run ?? PACE_MPS.run,
+    sprint: my.run != null ? Math.max(PACE_MPS.sprint, my.run * 1.25) : PACE_MPS.sprint,
+  };
+}
+
+// 초를 "45초", "1분 22초"로
+function secWords(value) {
+  const s = Math.max(0, Math.round(value));
+  if (s < 60) return `${s}초`;
+  return s % 60 === 0 ? `${s / 60}분` : `${Math.floor(s / 60)}분 ${s % 60}초`;
+}
+
+// 내가 닿을 때의 불로 정한 시계 한 판. 그릴 수 없으면 null
+// phases: [{ green, from, to }] (지금 = 0초), me: 내 위치, c: 횡단보도 표시
+function clockPlan(phases, me, c) {
+  if (!me || !phases.length) return null;
+  const spots = c.ends?.length === 2 ? c.ends.map(([lat, lng]) => ({ lat, lng })) : [{ lat: c.lat, lng: c.lng }];
+  const far = Math.min(...spots.map((p) => distanceM(me, p))) * CLOCK_DETOUR;
+  if (far > CLOCK_MAX_M) return null;
+  const speeds = paceSpeeds();
+  const known = phases[phases.length - 1].to;
+  const at = (t) => phases.find((p) => t >= p.from && t < p.to) ?? null;
+  const arrive = {};
+  for (const k of ["walk", "run", "sprint"]) arrive[k] = far < 8 ? 0 : far / speeds[k];
+  if (arrive.walk >= known) return null; // 걸어서 닿을 때의 불을 모른다
+  // 건널 수 있다 = 닿을 때 초록이고, 건너는 동안(걷는 속도) 초록이 남는다
+  const need = Math.max(3, (c.lengthM ?? 10) / PACE_MPS.walk);
+  const can = (k) => {
+    const p = at(arrive[k]);
+    return p?.green && p.to - arrive[k] >= need ? p : null;
+  };
+  const pace = ["walk", "run", "sprint"].find((k) => can(k));
+  if (pace) {
+    const p = can(pace);
+    return { pace, ok: true, left: p.to - arrive[pace], arrive, known, green: true };
+  }
+  // 걸어서 닿으면 기다린다: 다음 초록(건널 만큼 긴 것)이 켜질 때까지
+  const p = at(arrive.walk);
+  const next = phases.find((q) => q.green && q.from > arrive.walk && q.to - q.from >= need);
+  return { pace: "walk", ok: false, green: p.green, wait: next ? next.from - arrive.walk : null, arrive, known };
+}
+
+function clockSvg(phases, plan) {
+  const shown = [plan.arrive.walk, ...(plan.pace === "walk" ? [] : [plan.arrive[plan.pace]])];
+  const span = Math.min(plan.known, Math.max(120, Math.ceil((Math.max(...shown) + 20) / 60) * 60), 240);
+  const C = 2 * Math.PI * CLOCK_R;
+  const arcs = phases
+    .filter((p) => p.from < span)
+    .map((p) => {
+      const len = ((Math.min(p.to, span) - p.from) / span) * C;
+      return `<circle r="${CLOCK_R}" fill="none" stroke="${p.green ? "#22c55e" : "#fecaca"}" stroke-width="12" stroke-dasharray="${len.toFixed(2)} ${C.toFixed(2)}" stroke-dashoffset="${(-(p.from / span) * C).toFixed(2)}" transform="rotate(-90)"/>`;
+    })
+    .join("");
+  const spot = (t) => {
+    const a = (Math.min(t, span) / span) * 2 * Math.PI;
+    return [(CLOCK_R * Math.sin(a)).toFixed(1), (-CLOCK_R * Math.cos(a)).toFixed(1)];
+  };
+  // 느린 걸음은 흐리게 (뛰면 잡을 때 걸으면 어디쯤인지)
+  const order = ["walk", "run", "sprint"];
+  const ghosts = plan.ok ? order.slice(0, order.indexOf(plan.pace)) : [];
+  const ghost = ghosts
+    .map((k) => {
+      const [x, y] = spot(plan.arrive[k]);
+      return `<circle cx="${x}" cy="${y}" r="9" fill="#fff" stroke="#d1d5db" stroke-width="2"/><text x="${x}" y="${+y + 4}" font-size="10" text-anchor="middle" opacity=".5">${PACE_ICON[k]}</text>`;
+    })
+    .join("");
+  const [mx, my] = spot(plan.arrive[plan.pace]);
+  const ring = !plan.ok ? "#dc2626" : plan.pace === "sprint" ? "#f59e0b" : "#16a34a";
+  const head = plan.green
+    ? '<circle cx="0" cy="-12" r="9" fill="#3a1d1d"/><circle cx="0" cy="12" r="9" fill="#22c55e"/><g fill="#fff"><circle cx="0" cy="6" r="2"/><path d="M-1 9 L2 9 L5 17 L3 18 L0 12 L-3 18 L-5 17 Z"/></g>'
+    : '<circle cx="0" cy="-12" r="9" fill="#ef4444"/><circle cx="0" cy="12" r="9" fill="#13301e"/><g fill="#fff"><circle cx="0" cy="-18" r="2"/><rect x="-2" y="-15" width="4" height="10" rx="1"/></g>';
+  return (
+    `<svg class="sc-ring" viewBox="0 0 220 160" width="220" height="160" aria-hidden="true"><g transform="translate(110 82)">` +
+    `<circle r="${CLOCK_R}" fill="none" stroke="#e5e7eb" stroke-width="12"/>${arcs}` +
+    `<path d="M0 -70 L-5 -78 L5 -78 Z" fill="#111827"/>` +
+    `<rect x="-15" y="-26" width="30" height="52" rx="7" fill="#1f2937"/>${head}${ghost}` +
+    `<circle cx="${mx}" cy="${my}" r="13" fill="#fff" stroke="${ring}" stroke-width="3"/>` +
+    `<text x="${mx}" y="${+my + 5}" font-size="14" text-anchor="middle">${PACE_ICON[plan.pace]}</text>` +
+    `</g></svg>`
+  );
+}
+
+const CAN_SAY = { walk: "걸어가도 건널 수 있어요", run: "뛰면 건널 수 있어요", sprint: "전속력이면 건널 수 있어요" };
+
+// 팝업 전체. 시계를 그릴 수 없으면 null (그때는 liveText)
+function clockText(state, left, me, c) {
+  if (!state?.live || !state.ahead?.length || left <= 0) return null;
+  const phases = [{ green: state.green, from: 0, to: left }];
+  for (const [green, sec] of state.ahead) {
+    const from = phases[phases.length - 1].to;
+    phases.push({ green, from, to: from + sec });
+  }
+  const plan = clockPlan(phases, me, c);
+  if (!plan) return null;
+  let big;
+  let sub;
+  if (plan.ok) {
+    big = `<div class="sc-big go">${CAN_SAY[plan.pace]}</div>`;
+    sub = `도착하면 초록불 ${secWords(plan.left)} 남아요`; // "빠듯해요 ·"는 뺐다 (2026-12-05 사용자)
+  } else {
+    big = `<div class="sc-big stop">${plan.green ? "도착하면 초록불이 끝나 가요" : "도착하면 빨간불이에요"}</div>`;
+    sub = plan.wait == null ? "" : `${secWords(plan.wait)} 기다리면 ${plan.green ? "다음 " : ""}초록불`;
+  }
+  const tag = slotText(state) || '<span class="sig-slot ok">실시간</span>';
+  return `<div class="sig-clock">${clockSvg(phases, plan)}${big}${sub ? `<div class="sc-sub">${sub}</div>` : ""}<div class="mark-live">${tag}</div></div>`;
+}
+
 // 신호등 횡단보도: 지도에 그리자마자 지금 신호를 받아 아이콘을 빨강·초록으로 칠한다 (2026-12-04 사용자 요청).
 // 서버는 바뀐 뒤의 색을 어림하지 않으므로, 남은 시간이 0이 되면(색이 바뀐다) 그때 한 번 다시 받는다.
 // 그사이 0~1초는 회색. 못 받았으면 회색으로 두고 1분 뒤 다시 묻는다. 앱이 뒤로 가 있으면 묻지 않는다.
 // 같은 구의 교차로는 서버가 5초 동안 한 번에 묶어 받는다(tdata-sgg). 실시간이 없는 곳(learned·clock)은 T Data를 부르지 않는다.
 // 팝업을 열면 1초마다 남은 시간을 줄여 보여 준다. 지도에서 지우면 stop()으로 멈춘다.
 // look(key, sec): 줄무늬 색(CROSS_LOOK의 열쇠)과 남은 초를 지도에 그린다. 1초마다 불린다
-function liveSignal(marker, c, look) {
+// where(): 지금 내 위치 { lat, lng } (모르면 null). 팝업의 신호 시계가 닿을 때를 셈한다
+function liveSignal(marker, c, look, where = () => null) {
   let state = null;
   let asking = false;
   let stopped = false;
@@ -418,7 +542,9 @@ function liveSignal(marker, c, look) {
     look(key, now === "unknown" ? null : Math.ceil(left()));
   };
   const render = () => {
-    if (marker.isPopupOpen()) marker.setPopupContent(liveText(state) ?? crossingText(c)); // 지금 신호를 모르면 주기만
+    if (!marker.isPopupOpen()) return;
+    const clock = state?.live ? clockText(state, left(), where(), c) : null;
+    marker.setPopupContent(clock ?? liveText(state) ?? crossingText(c)); // 지금 신호를 모르면 주기만
   };
   const later = (ms) => {
     clearTimeout(timer);
@@ -1044,7 +1170,7 @@ export default function MapView({
           else if (!isFar()) redraw(d);
         }
       };
-      if (c.kind !== "free" && !road && (c.itstId || c.learnedKey)) stops.push(liveSignal(d.marker, c, look));
+      if (c.kind !== "free" && !road && (c.itstId || c.learnedKey)) stops.push(liveSignal(d.marker, c, look, () => myPositionRef.current));
       d.marker.addTo(layer);
       redraw(d);
     }

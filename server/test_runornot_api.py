@@ -477,6 +477,19 @@ def test_signal_endpoint_tells_the_light_now(client):
     assert ("tdata", "2589") in client.calls
 
 
+def test_ahead_lights_follow_the_timetable_after_the_light_now():
+    # 지도 팝업의 신호 시계: 지금 빨강 22초 남음, 시간표는 초록 30초·빨강 90초 되풀이 → 그 뒤 초록 30, 빨강 90, ...
+    def state_at(at):
+        x = (at + 98) % 120          # 지금(0초)은 바퀴의 98초째: 빨강(30~120초)이 22초 남았다
+        return {"green": True, "remainSec": 30 - x} if x < 30 else {"green": False, "remainSec": 120 - x}
+    got = runornot_api.ahead_lights(state_at, {"green": False, "remainSec": 22.0}, 0.0)
+    assert [g for g, _ in got[:3]] == [True, False, True]
+    assert got[0][1] == pytest.approx(30, abs=0.6) and got[1][1] == pytest.approx(90, abs=0.6)
+    # 시간표가 받은 지금 불과 어긋나면 쓰지 않는다
+    assert runornot_api.ahead_lights(state_at, {"green": True, "remainSec": 10.0}, 0.0) is None
+    assert runornot_api.ahead_lights(lambda at: None, {"green": False, "remainSec": 22.0}, 0.0) is None
+
+
 def test_signal_endpoint_refuses_unknown_intersections(client):
     assert client.get("/api/signal", params={"itst": "9999", **ENDS}).status_code == 404
     assert client.get("/api/signal", params={"itst": "abc", **ENDS}).status_code == 422

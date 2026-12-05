@@ -839,6 +839,46 @@ def light_now(row: dict, got: float, center: tuple[float, float], ends: tuple, n
     return {"green": signal.is_green, "remainSec": round(max(0.0, remain), 1), "code": code}
 
 
+AHEAD_SEC = 240.0   # 지금 불 뒤로 이만큼까지의 신호를 미리 계산한다 (지도 팝업의 신호 시계, 2026-12-05)
+
+
+def ahead_lights(state_at, light: dict, now: float, span_sec: float = AHEAD_SEC) -> list | None:
+    """지금 불(light: {"green", "remainSec"})이 끝난 뒤의 불들 [[초록인가, 길이(초)], ...] — 화면이 "내가 닿을 때의 불"을 그린다.
+
+    state_at(at) → 그 시각의 불 {"green", "remainSec"} 또는 None (시간표 계산이다). 지금 시각의 계산이 받은 지금 불과
+    어긋나면(색이 다르거나 남은 시간이 3초 넘게 다르면) 시간표가 맞지 않는 것이라 None. 계산이 끊기면 거기까지만.
+    """
+    first = state_at(now)
+    if first is None or first["green"] != light["green"] or abs(first["remainSec"] - light["remainSec"]) > 3.0:
+        return None
+    out: list = []
+    t = now + light["remainSec"]
+    for _ in range(16):
+        if t - now >= span_sec:
+            break
+        got = state_at(t + 0.5)   # 바뀐 순간 바로 뒤의 불
+        if got is None:
+            break
+        length = 0.5 + max(0.0, got["remainSec"])
+        if out and out[-1][0] == got["green"]:
+            out[-1][1] = round(out[-1][1] + length, 1)
+        else:
+            out.append([got["green"], round(length, 1)])
+        t += length
+    return out or None
+
+
+def _clock_ahead(item, center, ends, light: dict, now: float) -> list | None:
+    """신호 시간표로 계산한 앞으로의 불 (ahead_lights). 시간표가 없으면 None."""
+    def state_at(at: float):
+        row = clock_row(item.name, at, item.itst_id)
+        return None if row is None else light_now(row, at, center, ends, at)
+    try:
+        return ahead_lights(state_at, light, now)
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
 class Spot(BaseModel):
     lat: float = Field(ge=33.0, le=39.0)        # 한국 안의 좌표만 받는다
     lng: float = Field(ge=124.0, le=132.0)
@@ -883,7 +923,7 @@ async def signal_learned(key: str = Query(pattern=r"^[0-9A-Za-z가-힣@.,-]{1,60
     if got is None:
         return {"live": False, "reason": "no-countdown"}
     return {"live": True, "green": got["green"], "remainSec": got["remainSec"], "pattern": None, "source": "learned",
-            "slot": signal_taps.slot(key, now)}
+            "slot": signal_taps.slot(key, now), "ahead": ahead_lights(lambda at: signal_taps.light(key, at), got, now)}
 
 
 @router.get("/api/signal")
@@ -893,7 +933,10 @@ async def signal_now(itst: str = Query(pattern=r"^[0-9]{1,10}$"),
     """지도에서 누른 신호등 횡단보도의 지금 신호. 화면이 팝업을 열 때 한 번, 남은 시간이 0이 되면 다시 묻는다.
 
     받는 것   itst(교차로 번호), 건너는 길의 처음(a)과 끝(b). 지도의 횡단보도 표시(walkroute.crossing_mark)에 있는 값이다
-    돌려주는 것 {"live": true, "green": false, "remainSec": 18.0, "pattern": [[22, 62], ...] 또는 null}
+    돌려주는 것 {"live": true, "green": false, "remainSec": 18.0, "pattern": [[22, 62], ...] 또는 null,
+                 "ahead": [[true, 30.0], [false, 90.0], ...] 또는 null}
+                ahead: 지금 불이 끝난 뒤 약 4분 동안의 불(ahead_lights). 시간표로 계산하고, 시간표가 없으면 재 둔 한 바퀴로.
+                모르면 null. 화면의 신호 시계가 "내가 닿을 때의 불"을 그린다 (2026-12-05)
                 시간표로 계산했으면 source "clock"과 함께 slot {"from": "19:30", "to": "21:00"}(지난 기록 시간표가 이어지는
                 동안, 경찰청 시간표면 null)과 check {"how": "time" | "color", "at": 에포크 초}(최근 3시간 안에 실시간으로
                 맞았던 때, 아직 확인 전이면 null) (signal_clock.explain, 2026-12-05)
@@ -911,7 +954,8 @@ async def signal_now(itst: str = Query(pattern=r"^[0-9]{1,10}$"),
         light = light_now(checked, now, (item.lat, item.lng), ends, now)
         if light is not None:
             return {"live": True, "green": light["green"], "remainSec": light["remainSec"], "pattern": None,
-                    "source": "clock", **signal_clock.explain(item.itst_id, light["code"], now)}
+                    "source": "clock", **signal_clock.explain(item.itst_id, light["code"], now),
+                    "ahead": _clock_ahead(item, (item.lat, item.lng), ends, light, now)}
     async with httpx.AsyncClient(timeout=TIMEOUT_SEC, follow_redirects=False) as client:
         got_row = await usable_signal(client, itst)
     now = time.time()
@@ -932,7 +976,16 @@ async def signal_now(itst: str = Query(pattern=r"^[0-9]{1,10}$"),
                 reason = "no-countdown"
             return {"live": False, "reason": reason}
         return {"live": True, "green": light["green"], "remainSec": light["remainSec"], "pattern": None,
-                "source": "clock", **signal_clock.explain(item.itst_id, light["code"], now)}
+                "source": "clock", **signal_clock.explain(item.itst_id, light["code"], now),
+                "ahead": _clock_ahead(item, (item.lat, item.lng), ends, light, now)}
     pattern = get_pattern(signal_store(), itst, light["code"], now)
+    ahead = _clock_ahead(item, (item.lat, item.lng), ends, light, now)
+    if ahead is None and pattern and len(pattern) == 1:   # 시간표가 없으면 재 둔 한 바퀴(초록, 빨강)를 되풀이한다
+        g, r = pattern[0]
+        ahead, left, green = [], AHEAD_SEC, not light["green"]
+        while left > 0 and g > 0 and r > 0:
+            ahead.append([green, float(g if green else r)])
+            left -= g if green else r
+            green = not green
     return {"live": True, "green": light["green"], "remainSec": light["remainSec"],
-            "pattern": [[g, r] for g, r in pattern] if pattern else None, "source": "live"}
+            "pattern": [[g, r] for g, r in pattern] if pattern else None, "source": "live", "ahead": ahead or None}

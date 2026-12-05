@@ -918,6 +918,35 @@ body {
   color: #92400e;
 }
 
+/* 팝업의 신호 시계 (MapView.jsx의 clockText): 고리 + 나를 주어로 한 큰 한 줄 + 작은 한 줄 + 출처 태그 */
+.sig-clock {
+  width: 220px;
+  margin: -4px -6px 0;
+}
+.sig-clock .sc-ring {
+  display: block;
+}
+.sig-clock .sc-big {
+  margin: 0 6px;
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1.3;
+}
+.sig-clock .sc-big.go {
+  color: #16a34a;
+}
+.sig-clock .sc-big.stop {
+  color: #dc2626;
+}
+.sig-clock .sc-sub {
+  margin: 3px 6px 8px;
+  color: #4b5563;
+  font-size: 13px;
+}
+.sig-clock .mark-live {
+  margin: 0 6px;
+}
+
 /* 저절로 경로·탈 버스가 바뀌었을 때 잠깐 뜨는 한 줄 (TripCard.jsx의 flash) */
 .trip-flash {
   margin: 8px 0 0;
