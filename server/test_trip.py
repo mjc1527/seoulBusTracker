@@ -992,7 +992,7 @@ def test_walking_route_counts_crossings_whose_signal_is_unknown(client, monkeypa
 
 
 def test_walking_route_does_not_count_road_crossings_as_crosswalks(client, monkeypatch):
-    # 횡단보도 없이 차도를 건너는 곳(지도의 회색 점선, kind "road")은 횡단보도로 세지 않는다 (2026-12-05 숭실대 → 정보과학관:
+    # 지도에 회색 점선으로 그리는 건넘(kind "road"·"free")은 횡단보도로 세지 않는다 (2026-12-05 숭실대 → 정보과학관:
     # 신호등 횡단보도 1곳 + 점선 1곳을 "횡단보도 2곳"이라 했다)
     import runornot_api as ron
     from test_walkroute import ROUTE
@@ -1005,7 +1005,7 @@ def test_walking_route_does_not_count_road_crossings_as_crosswalks(client, monke
     def one_and_road(*a, **k):
         my, g = real(*a, **k)
         g["crosswalks"] = []
-        g["crossings"] = [{"kind": "road", "atM": 120}, {"kind": "signal", "atM": 151}]
+        g["crossings"] = [{"kind": "road"}, {"kind": "free", "atM": 220}, {"kind": "signal", "atM": 256}]
         return my, g
     monkeypatch.setattr(ron, "ground_times", one_and_road)
     got = client.post("/api/trip", json={"lat": 37.49620, "lng": 126.95750, "destLat": 37.49519, "destLng": 126.95710}).json()

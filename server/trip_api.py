@@ -449,9 +449,10 @@ async def _walk_only(start: tuple[float, float], dest: tuple[float, float], now:
         "waitSec": round(max(0.0, total - plain)),
         # 지도에 그리는 건넘(신호등·신호등 없음·신호 모름) 모두를 센다. 신호를 아는 것(crosswalks)만 세면
         # 신호 모름 둘을 건너며 대기 약 2분을 더하고도 "건너는 횡단보도 없음"이라고 했다 (2026-12-05 숭실대 → 스타벅스 숭실대입구역점)
-        # 횡단보도 없이 차도를 건너는 곳(kind "road", 지도의 회색 점선)은 횡단보도가 아니라 세지 않는다 (2026-12-05 사용자:
-        # 숭실대 → 정보과학관에서 사당로 점선까지 세어 "횡단보도 2곳"이라 했다. 실제로 건너는 횡단보도는 1곳)
-        "crosswalkCount": max(sum(1 for c in g["crossings"] or () if c.get("kind") != "road"), len(g["crosswalks"])),
+        # 지도에 회색 점선으로 그리는 건넘(kind "road" 차도 건넘, "free" 신호등 없는 건넘)은 세지 않는다 (2026-12-05 사용자:
+        # "점선은 횡단보도로 치지 마". 숭실대 → 정보과학관에서 사당로 북쪽 17 m 점선까지 세어 "횡단보도 2곳"이라 했다)
+        "crosswalkCount": max(sum(1 for c in g["crossings"] or () if c.get("kind") not in ("road", "free")),
+                              len(g["crosswalks"])),
         "unknownSignals": g["unknownSignals"],
         "source": g["walkSource"],
         "path": g["walkPath"],
