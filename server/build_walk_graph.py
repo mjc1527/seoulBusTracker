@@ -597,7 +597,7 @@ def plaza_links(lat: list, lng: list, rings: list, uses: dict, buildings: list |
     return out
 
 
-BUILDING_MIN_M2 = 500.0   # 이보다 큰 건물만 도로망 파일에 넣는다 (안에서 출발하면 입구로 나가게, osmwalk) — 작은 건물은 어느 쪽 길이든 몇 m 차이
+BUILDING_MIN_M2 = 200.0   # 이보다 큰 건물만 도로망 파일에 넣는다 (안에서 출발하면 입구로 나가게, 지도에 파랗게 칠하게, osmwalk). 2026-12-05 500 → 200: 숭실대 연구관(466 m²)·글로벌브레인홀(448 m²) 안에서 건물로 못 알아봄. 더 작은 집은 어느 쪽 길이든 몇 m 차이
 NOT_ENTRANCE = ("no", "emergency", "service", "garage", "staircase")   # 걸어서 드나드는 입구가 아닌 것
 
 
