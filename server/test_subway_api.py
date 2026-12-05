@@ -126,3 +126,29 @@ def test_station_name_that_answered_is_remembered(monkeypatch):
     subway_api.ron._cache.clear()
     asyncio.run(subway_api.fetch_station_trains(None, "7", "숭실대입구"))
     assert len(calls) == 3 and calls[-1].endswith("%EC%97%AD")  # 답한 이름만 부른다
+
+
+def test_station_walk_picks_the_exit_with_the_shortest_walk(monkeypatch):
+    # 2026-12-05 숭실대입구: 역 가운데로 받은 길은 사당로로 내려가 1번 출구(637 m)로 갔는데, 3번 출구는 학교를 지나 515 m.
+    # 출구마다 우리 도로망으로 길을 구해 땅 위 + 역 안(출구 ↔ 가운데)이 가장 짧은 출구를 쓴다
+    station = (37.496258, 126.953649)
+    e1, e3 = sd.Exit(37.4951391, 126.9544107, "1"), sd.Exit(37.4959585, 126.9541188, "3")
+    lengths = {e1: 608.0, e3: 515.0}
+
+    def walk_of(m):
+        return {"type": "FeatureCollection", "features": [{"type": "Feature", "geometry": {
+            "type": "LineString", "coordinates": [[126.9585, 37.4963], [126.954, 37.496]]},
+            "properties": {"index": 0, "distance": m, "facilityType": "11"}}]}
+
+    async def osm(start, end):
+        return walk_of(next(m for e, m in lengths.items() if (e.lat, e.lng) == end))
+
+    async def no_fetch(*a, **k):
+        raise AssertionError("역 가운데로 길을 받지 않는다")
+
+    monkeypatch.setattr(subway_api, "data", lambda: SimpleNamespace(exits=[e1, e3]))
+    monkeypatch.setattr(subway_api.ron, "WALK_FIRST", "osm")
+    monkeypatch.setattr(subway_api.ron, "osm_walk", osm)
+    monkeypatch.setattr(subway_api.ron, "fetch_walk", no_fetch)
+    walk, gate = asyncio.run(subway_api.station_walk(None, (37.4963, 126.9585), station))
+    assert gate == e3 and walk["features"][0]["properties"]["distance"] == 515.0

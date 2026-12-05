@@ -261,6 +261,30 @@ async def answer_for(client: httpx.AsyncClient, leg, start: tuple[float, float],
     return answer
 
 
+EXITS_TRIED = 6   # 우리 도로망으로 길을 견줘 볼 출구 수 (place에 가까운 것부터)
+
+
+async def best_exit_walk(place: tuple[float, float], station: tuple[float, float], exits: list, at_end: bool = True):
+    """출구마다 우리 도로망(osmwalk, TMAP 아님)으로 걷는 길을 구해, 땅 위 거리 + 역 안(출구 ↔ 역 가운데 직선)이 가장 짧은
+    출구와 그 길. 하나도 못 구하면 None (그때는 예전처럼 역 가운데로 받은 길을 출구에서 끊는다).
+    2026-12-05 숭실대입구: 역 가운데가 상도로 건너편이라, 가운데로 받은 길이 학교를 두고 사당로로 내려가 1·2번 출구로 갔다
+    (637 m, 건넘 셋). 학교를 가로질러 3번 출구로 가면 515 m에 건넘이 없다."""
+    from geometry import distance_m
+    near = sorted(exits, key=lambda e: distance_m(place[0], place[1], e.lat, e.lng))[:EXITS_TRIED]
+    walks = []   # 차례로 (도로망을 처음 읽을 때 여러 스레드가 한꺼번에 읽지 않게)
+    for e in near:
+        walks.append(await (ron.osm_walk(place, (e.lat, e.lng)) if at_end else ron.osm_walk((e.lat, e.lng), place)))
+    best = None
+    for e, w in zip(near, walks):
+        r = parse_tmap_route(w) if w else None
+        if r is None:
+            continue
+        score = r.flat_m + underground_m(station, e)
+        if best is None or score < best[0]:
+            best = (score, w, e)
+    return (best[1], best[2]) if best else None
+
+
 async def station_walk(client: httpx.AsyncClient, place: tuple[float, float], station: tuple[float, float],
                        at_end: bool = True):
     """place에서 역으로(at_end) 또는 역에서 place로 걷는 길(TMAP 응답 또는 None)과 들어가는(나오는) 출구(Exit 또는 None).
@@ -271,6 +295,10 @@ async def station_walk(client: httpx.AsyncClient, place: tuple[float, float], st
     """
     d = data()
     exits = sd.exits_near(d.exits if d else None, station)
+    if exits and ron.WALK_FIRST == "osm":
+        best = await best_exit_walk(place, station, exits, at_end)
+        if best is not None:
+            return best
     walk = await (ron.fetch_walk(client, place, station) if at_end else ron.fetch_walk(client, station, place))
     if walk is None or not exits:
         return walk, None

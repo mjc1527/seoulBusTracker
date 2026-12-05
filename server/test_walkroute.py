@@ -574,3 +574,18 @@ def test_crosswalk_facing_another_way_is_not_this_crossing():
     signal = side._replace(has_signal=True, green_sec=20.0, red_sec=60.0)
     assert match_crossing(north_south, [signal]) is None
     assert match_crossing(north_south, [signal._replace(axis_deg=175.0)]) is not None
+
+
+def test_short_crossing_without_signal_data_does_not_wait():
+    # 좁은 건넘(12 m 이하)인데 자료가 있는 곳이고 둘레 30 m 안에 같은 방향 보행등 줄이 없으면 기다리지 않는다
+    # (2026-12-05 숭실대 서쪽 단지 입구: OSM 횡단보도 점뿐인데 "신호를 알 수 없어요"로 어림 기다림을 더했다)
+    from walkroute import short_free
+    lat, lng = 37.4956475, 126.9553531
+    short = Crossing(100.0, 10.0, ((lat, lng - 0.00005), (lat, lng + 0.00005)))
+    far_row = CrosswalkInfo("x", "", lat + 0.0008, lng, 10.0, True, 20, 40)   # 90 m 북쪽: 자료가 있는 곳
+    assert short_free(short, [far_row])
+    assert not short_free(short, [])                                                    # 자료가 없는 곳은 모른다
+    near_sig = CrosswalkInfo("y", "", lat + 0.0001, lng, 10.0, True, 20, 40)          # 11 m 곁 보행등 줄
+    assert not short_free(short, [far_row, near_sig])
+    long = Crossing(100.0, 20.0, ((lat, lng - 0.0001), (lat, lng + 0.0001)))
+    assert not short_free(long, [far_row])                                              # 넓은 길은 그대로

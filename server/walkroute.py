@@ -463,6 +463,22 @@ def pole_ends_near(crossing: Crossing, infos: list[CrosswalkInfo], max_m: float 
     return any(i.pole_ends and min(distance_m(a, b, i.lat, i.lng) for a, b in spots) <= max_m for i in infos)
 
 
+SHORT_FREE_M = 12.0     # 이보다 짧은 건넘(2차로 이하 골목·단지 입구)은 보행등 자료가 없으면 기다리지 않는다
+COVERED_M = 150.0       # 둘레 이 안에 횡단보도 자료가 한 줄이라도 있으면 자료가 있는 곳(서울)으로 본다
+
+
+def short_free(crossing: Crossing, infos: list[CrosswalkInfo]) -> bool:
+    """좁은 길을 건너는데, 자료가 있는 곳이면서 같은 방향으로 건너는 보행등 줄(30 m 안)·양 끝 보행등 면이 없나.
+    서울 횡단보도 자료는 보행등 유무를 모두 적어 두어, 그런 줄이 없는 좁은 건넘은 신호 없이 건넌다고 본다.
+    (2026-12-05 숭실대 서쪽 단지 입구: OSM 횡단보도 점만 있고 자료는 없는데 "신호를 알 수 없어요"로 어림 기다림을 더했다)"""
+    if not crossing.path or crossing.length_m <= 0 or crossing.length_m > SHORT_FREE_M:
+        return False
+    mid = _middle(crossing)
+    if mid is None or not any(distance_m(mid[0], mid[1], i.lat, i.lng) <= COVERED_M for i in infos):
+        return False   # 자료가 없는 곳(서울 밖)은 모른다
+    return match_crossing(crossing, infos) is None and not pole_ends_near(crossing, infos)
+
+
 def crosswalks_on_route(
     route: WalkRoute, infos: list[CrosswalkInfo], signals: dict[str, Signal] | None = None
 ) -> tuple[list[Crosswalk], int]:
@@ -677,7 +693,9 @@ def crosswalks_with_signals(
             if info is None:
                 # 신호 교차로가 곁에 있는데 계산에 쓸 값을 얻지 못했거나, 자료에 아무 줄도 없으면 신호를 알 수 없는 것이다.
                 # 자료에 신호등이 없는 줄만 있고 신호 교차로도 없으면 기다리지 않는 횡단보도다.
-                if (item is not None or match_crossing(crossing, infos, signal_only=False) is None
+                if short_free(crossing, infos):
+                    _add_mark(marks, crossing, "free")   # 좁은 길(골목·단지 입구)을 건너는데 둘레에 보행등 자료가 없다
+                elif (item is not None or match_crossing(crossing, infos, signal_only=False) is None
                         or pole_ends_near(crossing, infos)):
                     unknown += 1
                     unknown_here(item)
