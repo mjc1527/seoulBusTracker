@@ -325,9 +325,10 @@ def _osm_wait(crossing_wait, intersections):
     return wait
 
 
-async def osm_walk(start: tuple[float, float], end: tuple[float, float]) -> dict | None:
+async def osm_walk(start: tuple[float, float], end: tuple[float, float], signals: bool = True) -> dict | None:
     """OpenStreetMap 도로망으로 직접 계산한 걷는 길 (osmwalk.py). 걷는 길은 이것을 먼저 쓴다 (fetch_walk).
     답은 TMAP과 같은 모양이다. 횡단보도마다 닿는 시각의 신호를 신호 시계로 물어 길을 고른다 (signal_clock.crossing_wait).
+    signals=False면 신호를 보지 않고 가장 짧은 길 (plain_walk가 견줄 때 쓴다).
     numpy나 도로망 파일(WALK_GRAPH, 기본 deploy-data/walk_graph.npz)이 없으면 None."""
     try:
         import osmwalk
@@ -336,9 +337,9 @@ async def osm_walk(start: tuple[float, float], end: tuple[float, float]) -> dict
         return None
     mid_lat, mid_lng = (start[0] + end[0]) / 2, (start[1] + end[1]) / 2
     infos = crosswalks_near(f"osm:{mid_lat:.3f},{mid_lng:.3f}", mid_lat, mid_lng)
-    wait = _osm_wait(crossing_wait, signal_intersections())
+    wait = _osm_wait(crossing_wait, signal_intersections()) if signals else None
     try:
-        return await asyncio.to_thread(osmwalk.walk, start, end, time.time(), wait, infos)
+        return await asyncio.to_thread(osmwalk.walk, start, end, time.time() if signals else None, wait, infos)
     except Exception as e:   # 직접 계산이 잘못돼도 답은 낸다 (걷는 길 없이)
         # 메시지에는 좌표가 들어갈 수 있어 남기지 않고, 고칠 곳을 찾게 터진 자리(파일:줄)만 남긴다
         tb = traceback.extract_tb(e.__traceback__)
@@ -392,6 +393,36 @@ async def green_walk(start: tuple[float, float], end: tuple[float, float], walk_
     if not walk_json or is_osm(walk_json):
         return None
     return await osm_walk(start, end)
+
+
+def _line(walk_json) -> list:
+    """걷는 길의 좌표 (두 길이 같은지 견줄 때)."""
+    out = []
+    for f in (walk_json or {}).get("features") or ():
+        g = f.get("geometry") or {}
+        if g.get("type") == "LineString":
+            out.extend(tuple(c) for c in g.get("coordinates") or ())
+    return out
+
+
+async def plain_walk(start: tuple[float, float], end: tuple[float, float], walk_json) -> dict | None:
+    """도로망 길(walk_json)은 신호를 넣어 고른 길이다. 그와 견줄, 신호를 보지 않은 가장 짧은 도로망 길 (2026-12-06).
+    두 길이 같으면 견줄 것이 없어 None. TMAP 길이거나 길이 없으면 None (그때는 green_walk가 견준다)."""
+    if not walk_json or not is_osm(walk_json):
+        return None
+    plain = await osm_walk(start, end, signals=False)
+    if not plain or _line(plain) == _line(walk_json):
+        return None
+    return plain
+
+
+def mark_green(chosen: dict, plain: dict | None) -> dict:
+    """신호를 넣어 고른 도로망 길의 답(chosen)이 신호를 안 본 가장 짧은 길의 답(plain)보다 나으면 greenRoute를 단다.
+    길은 바꾸지 않는다 (이미 신호를 넣어 고른 길이다). 화면은 "횡단보도 신호에 걸리지 않아요"로 알린다."""
+    if plain is not None and greener(plain, chosen):
+        log.info("green route kept plain=%s green=%s", plain.get("answer"), chosen.get("answer"))
+        return {**chosen, "greenRoute": True}
+    return chosen
 
 
 def pick_green(base: dict, alt: dict | None) -> dict:
@@ -822,6 +853,16 @@ async def run_or_not(ask: Ask) -> dict:
             await _gather_signals(client, more, received, now)
             asked = asked + more
             answer = pick_green(answer, build_answer(stop, start, arrival_items, alt_json, infos, intersections, store,
+                                                     received, now, ask.exitSec))
+        # 우리 도로망 길이면: 신호를 안 본 가장 짧은 길과 견줘, 신호 덕에 나아졌으면 알린다 (이미 "걸으세요"여도 본다)
+        plain_json = await plain_walk(start, (stop.lat, stop.lng), walk_json)
+        plain_route = parse_tmap_route(plain_json) if plain_json else None
+        if plain_route is not None:
+            more = [i for i in intersections_on_route(plain_route, intersections, infos=infos)[:MAX_SIGNAL_INTERSECTIONS]
+                    if i.itst_id not in received]
+            await _gather_signals(client, more, received, now)
+            asked = asked + more
+            answer = mark_green(answer, build_answer(stop, start, arrival_items, plain_json, infos, intersections, store,
                                                      received, now, ask.exitSec))
     # 무엇으로 계산했는지를 남긴다. 위치와 정류소는 남기지 않는다.
     usable = sum(1 for got, row in received.values() if pedestrian_readings(row, got))
