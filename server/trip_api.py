@@ -666,6 +666,10 @@ async def frontier_again(ask: FrontierAsk) -> dict:
     if green is not None:
         first = ron.pick_green(first, ron.build_answer(stop, start, arrivals.get(leg.route_id), green, infos, inters,
                                                        store, {}, now, ask.exitSec))
+    plain = await ron.plain_walk(start, (stop.lat, stop.lng), walk)   # 우리 도로망 길: 신호 덕을 봤는지 (ron.mark_green)
+    if plain is not None:
+        first = ron.mark_green(first, ron.build_answer(stop, start, arrivals.get(leg.route_id), plain, infos, inters,
+                                                       store, {}, now, ask.exitSec))
     ctx = None
     if any(l.mode == "subway" for c in cands for l in c.legs):   # 버스에서 내려 지하철로 갈아타는 후보
         async with httpx.AsyncClient(timeout=ron.TIMEOUT_SEC, follow_redirects=False) as client:
